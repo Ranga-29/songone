@@ -1,0 +1,1009 @@
+package org.songsync.mobile;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.function.BooleanSupplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Fetches and parses time-synced (.lrc) and plain lyrics from LRCLIB (no API key required)
+ * and verifies track duration compatibility against studio metadata.
+ */
+final class LyricsService {
+    private static final int RESPONSE_LIMIT = 512 * 1024;
+    private static final String USER_AGENT = "song-sync/0.12 (https://github.com/song-sync)";
+    private static final Pattern LRC_TAG = Pattern.compile("\\[([^\\]]+)\\]");
+    private static final Pattern LRC_TIME = Pattern.compile(
+        "^(?:(\\d+):)?(\\d{1,3}):(\\d{2})(?:[.:](\\d{1,3}))?$"
+    );
+    private static final Pattern INLINE_WORD_TIME = Pattern.compile("<((?:\\d+:)?\\d{1,3}:\\d{2}(?:[.:]\\d{1,3})?)>");
+    private static final Set<String> ENGLISH_STOPWORDS = new HashSet<>(Arrays.asList(
+        "the", "and", "you", "i", "to", "a", "of", "in", "is", "it", "my", "me", "we",
+        "on", "for", "love", "not", "that", "this", "be", "all", "so", "with", "your",
+        "but", "just", "are", "do", "what", "when", "if", "have", "she", "he", "they",
+        "was", "were", "will", "can", "cant", "dont", "im", "youre", "from", "like", "know"
+    ));
+    private static final Pattern SOURCE_CREDIT = Pattern.compile(
+        "\\s*\\(from\\s+[\"“]([^\"”]+)[\"”]\\)\\s*$", Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern EDITION_SUFFIX = Pattern.compile(
+        "\\s*(?:\\([^)]*(?:remaster(?:ed)?|version|mix|edit|mono|stereo|feat\\.?|ft\\.?|with\\s+[^)]+|explicit|clean|\\b\\d{4}\\b)[^)]*\\)"
+            + "|\\[[^\\]]*(?:remaster(?:ed)?|version|mix|edit|audio|video|explicit|clean|\\b\\d{4}\\b)[^\\]]*\\]"
+            + "|-\\s*(?:(?:\\d{4}\\s+)?remaster(?:ed)?(?:\\s+\\d{4})?|(?:single|album|mono|stereo|original|soundtrack|radio)\\s*(?:version|mix|edit)?|mono|stereo|\\d{4}))\\s*$",
+        Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern FILE_EXT = Pattern.compile(
+        "\\.(?:mp3|m4a|m4b|aac|flac|wav|wave|ogg|oga|opus|wma|mp4|webm)$",
+        Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern TRACK_PREFIX = Pattern.compile("^\\d{1,3}[\\s._-]+");
+    private static final Pattern FEAT_SPLIT = Pattern.compile(
+        "\\s*(?:,|&|\\bfeat\\.?\\b|\\bft\\.?\\b|\\bwith\\b)\\s*",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    static final class Line {
+        static final class Word {
+            final int timeMs;
+            final int startChar;
+            final int endChar;
+
+            Word(int timeMs, int startChar, int endChar) {
+                this.timeMs = timeMs;
+                this.startChar = startChar;
+                this.endChar = endChar;
+            }
+        }
+
+        final int timeMs;
+        final String text;
+        final List<Word> words;
+
+        Line(int timeMs, String text) {
+            this(timeMs, text, Collections.<Word>emptyList());
+        }
+
+        Line(int timeMs, String text, List<Word> words) {
+            this.timeMs = timeMs;
+            this.text = text;
+            this.words = words == null ? Collections.<Word>emptyList() : Collections.unmodifiableList(words);
+        }
+    }
+
+    static final class WordSpan {
+        final int activeStart;
+        final int activeEnd;
+
+        WordSpan(int activeStart, int activeEnd) {
+            this.activeStart = activeStart;
+            this.activeEnd = activeEnd;
+        }
+    }
+
+    static final class Translation {
+        final String sourceLanguage;
+        final List<String> syncedLines;
+        final String plainText;
+
+        Translation(String sourceLanguage, List<String> syncedLines, String plainText) {
+            this.sourceLanguage = sourceLanguage == null ? "" : sourceLanguage;
+            this.syncedLines = syncedLines == null ? Collections.<String>emptyList() : Collections.unmodifiableList(syncedLines);
+            this.plainText = plainText == null ? "" : plainText;
+        }
+    }
+
+    static final class Candidate {
+        final String title;
+        final String artist;
+        final int durationSec;
+        final boolean instrumental;
+        final String plainLyrics;
+        final String syncedLyrics;
+
+        Candidate(
+            String title,
+            String artist,
+            int durationSec,
+            boolean instrumental,
+            String plainLyrics,
+            String syncedLyrics
+        ) {
+            this.title = title == null ? "" : title.trim();
+            this.artist = artist == null ? "" : artist.trim();
+            this.durationSec = Math.max(0, durationSec);
+            this.instrumental = instrumental;
+            this.plainLyrics = plainLyrics == null ? "" : plainLyrics.trim();
+            this.syncedLyrics = syncedLyrics == null ? "" : syncedLyrics.trim();
+        }
+
+        boolean hasAnyLyrics() {
+            return instrumental || !syncedLyrics.isEmpty() || !plainLyrics.isEmpty();
+        }
+    }
+
+    static final class Lyrics {
+        final String title;
+        final String artist;
+        final int durationSec;
+        final boolean instrumental;
+        final List<Line> synced;
+        final String plain;
+        final String source;
+
+        Lyrics(
+            String title,
+            String artist,
+            int durationSec,
+            boolean instrumental,
+            List<Line> synced,
+            String plain,
+            String source
+        ) {
+            this.title = title == null ? "" : title;
+            this.artist = artist == null ? "" : artist;
+            this.durationSec = Math.max(0, durationSec);
+            this.instrumental = instrumental;
+            this.synced = synced == null ? Collections.emptyList() : Collections.unmodifiableList(synced);
+            this.plain = plain == null ? "" : plain;
+            this.source = source == null ? "" : source;
+        }
+
+        boolean hasSynced() {
+            return !synced.isEmpty();
+        }
+
+        int activeIndexAt(int positionMs) {
+            if (synced.isEmpty()) return -1;
+            int low = 0;
+            int high = synced.size() - 1;
+            int best = -1;
+            while (low <= high) {
+                int mid = (low + high) >>> 1;
+                if (synced.get(mid).timeMs <= positionMs) {
+                    best = mid;
+                    low = mid + 1;
+                } else {
+                    high = mid - 1;
+                }
+            }
+            return best;
+        }
+
+        Boolean durationCheckMatches(int audioDurationMs) {
+            if (durationSec <= 0 || audioDurationMs <= 0) return null;
+            long diffSec = Math.abs(durationSec - Math.round(audioDurationMs / 1000.0));
+            return Boolean.valueOf(diffSec <= 12);
+        }
+
+        String statusLabel(int audioDurationMs, boolean liveSyncActive) {
+            if (instrumental) return "Lyrics · instrumental";
+            if (hasSynced()) {
+                Boolean match = durationCheckMatches(audioDurationMs);
+                if (Boolean.FALSE.equals(match)) {
+                    return "Lyrics · synced (track length differs)";
+                }
+                return liveSyncActive ? "Lyrics · live sync" : "Lyrics · synced";
+            }
+            if (!plain.isEmpty()) return "Lyrics · unsynced";
+            return "No lyrics found";
+        }
+
+        WordSpan wordHighlightAt(int lineIndex, int positionMs) {
+            if (lineIndex < 0 || lineIndex >= synced.size()) return new WordSpan(0, 0);
+            Line line = synced.get(lineIndex);
+            String text = line.text;
+            if (text.isEmpty() || "♪".equals(text)) {
+                return new WordSpan(0, text.length());
+            }
+            if (line.words.size() >= 2) {
+                if (positionMs < line.words.get(0).timeMs) {
+                    Line.Word first = line.words.get(0);
+                    return positionMs >= line.timeMs
+                        ? new WordSpan(first.startChar, first.endChar)
+                        : new WordSpan(0, 0);
+                }
+                Line.Word chosen = line.words.get(0);
+                for (Line.Word w : line.words) {
+                    if (w.timeMs <= positionMs) chosen = w;
+                    else break;
+                }
+                return new WordSpan(chosen.startChar, chosen.endChar);
+            }
+            List<int[]> tokens = splitWordTokens(text);
+            if (tokens.isEmpty()) return new WordSpan(0, text.length());
+            int nextMs = (lineIndex + 1 < synced.size())
+                ? synced.get(lineIndex + 1).timeMs
+                : line.timeMs + 4000;
+            int rawGapMs = Math.max(500, nextMs - line.timeMs);
+            int estimatedSingMs = Math.min(rawGapMs, Math.max(1100, Math.min(8000, text.length() * 92)));
+            int vocalWindowMs = Math.max(400, (int) Math.round(Math.min(rawGapMs * 0.90, estimatedSingMs)));
+            double frac = Math.max(0.0, Math.min(0.9999, (positionMs - line.timeMs) / (double) vocalWindowMs));
+            double totalWeight = 0.0;
+            double[] weights = new double[tokens.size()];
+            for (int i = 0; i < tokens.size(); i++) {
+                int len = tokens.get(i)[1] - tokens.get(i)[0];
+                weights[i] = Math.max(1.5, len + 1.2);
+                totalWeight += weights[i];
+            }
+            double target = frac * totalWeight;
+            double acc = 0.0;
+            int chosenIdx = tokens.size() - 1;
+            for (int i = 0; i < tokens.size(); i++) {
+                acc += weights[i];
+                if (target < acc) {
+                    chosenIdx = i;
+                    break;
+                }
+            }
+            int[] tok = tokens.get(chosenIdx);
+            return new WordSpan(tok[0], tok[1]);
+        }
+
+        private static List<int[]> splitWordTokens(String text) {
+            List<int[]> out = new ArrayList<>();
+            int n = text.length();
+            int i = 0;
+            while (i < n) {
+                while (i < n && Character.isWhitespace(text.charAt(i))) i++;
+                if (i >= n) break;
+                int start = i;
+                while (i < n && !Character.isWhitespace(text.charAt(i))) i++;
+                out.add(new int[] {start, i});
+            }
+            return out;
+        }
+    }
+
+    static List<Line> parseLrc(String lrcText) {
+        if (lrcText == null || lrcText.trim().isEmpty()) return Collections.emptyList();
+        String[] rawLines = lrcText.replace("\r\n", "\n").replace('\r', '\n').split("\n");
+        int offsetMs = 0;
+        List<Line> parsed = new ArrayList<>();
+        for (String rawLine : rawLines) {
+            String line = rawLine.trim();
+            if (line.isEmpty()) continue;
+            Matcher tagMatcher = LRC_TAG.matcher(line);
+            List<Integer> timestamps = new ArrayList<>();
+            int lastEnd = 0;
+            while (tagMatcher.find()) {
+                if (tagMatcher.start() > lastEnd
+                    && !line.substring(lastEnd, tagMatcher.start()).trim().isEmpty()) {
+                    break;
+                }
+                String tag = tagMatcher.group(1).trim();
+                lastEnd = tagMatcher.end();
+                String lower = tag.toLowerCase(Locale.ROOT);
+                if (lower.startsWith("offset:")) {
+                    try {
+                        offsetMs = Integer.parseInt(tag.substring(7).trim());
+                    } catch (NumberFormatException ignored) {
+                    }
+                    continue;
+                }
+                Integer timeMs = parseLrcTimestamp(tag);
+                if (timeMs != null) {
+                    timestamps.add(timeMs);
+                }
+            }
+            if (timestamps.isEmpty()) continue;
+            ParsedBody body = parseInlineWords(line.substring(lastEnd));
+            for (Integer t : timestamps) {
+                int rawTime = t.intValue();
+                List<Line.Word> lineWords = Collections.emptyList();
+                if (body.words.size() >= 2 && Math.abs(rawTime - body.words.get(0).timeMs) <= 1500) {
+                    lineWords = body.words;
+                }
+                parsed.add(new Line(rawTime, body.text, lineWords));
+            }
+        }
+        if (offsetMs != 0 && !parsed.isEmpty()) {
+            List<Line> shifted = new ArrayList<>(parsed.size());
+            for (Line l : parsed) {
+                List<Line.Word> shiftedWords = l.words;
+                if (!l.words.isEmpty()) {
+                    shiftedWords = new ArrayList<>(l.words.size());
+                    for (Line.Word w : l.words) {
+                        shiftedWords.add(new Line.Word(Math.max(0, w.timeMs - offsetMs), w.startChar, w.endChar));
+                    }
+                }
+                shifted.add(new Line(Math.max(0, l.timeMs - offsetMs), l.text, shiftedWords));
+            }
+            parsed = shifted;
+        }
+        Collections.sort(parsed, new Comparator<Line>() {
+            @Override
+            public int compare(Line a, Line b) {
+                return Integer.compare(a.timeMs, b.timeMs);
+            }
+        });
+        List<Line> cleaned = new ArrayList<>(parsed.size());
+        for (int i = 0; i < parsed.size(); i++) {
+            Line l = parsed.get(i);
+            if (l.text.isEmpty()) {
+                if (!cleaned.isEmpty() && !"♪".equals(cleaned.get(cleaned.size() - 1).text)
+                    && i + 1 < parsed.size() && parsed.get(i + 1).timeMs - l.timeMs >= 4000) {
+                    cleaned.add(new Line(l.timeMs, "♪"));
+                }
+            } else {
+                cleaned.add(l);
+            }
+        }
+        return cleaned;
+    }
+
+    private static Integer parseLrcTimestamp(String tag) {
+        Matcher m = LRC_TIME.matcher(tag);
+        if (!m.matches()) return null;
+        try {
+            int hours = m.group(1) != null ? Integer.parseInt(m.group(1)) : 0;
+            int minutes = Integer.parseInt(m.group(2));
+            int seconds = Integer.parseInt(m.group(3));
+            String frac = m.group(4);
+            int millis = 0;
+            if (frac != null) {
+                if (frac.length() == 1) millis = Integer.parseInt(frac) * 100;
+                else if (frac.length() == 2) millis = Integer.parseInt(frac) * 10;
+                else millis = Integer.parseInt(frac);
+            }
+            return Integer.valueOf(((hours * 60 + minutes) * 60 + seconds) * 1000 + millis);
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
+
+    static String cleanTitle(String raw) {
+        if (raw == null) return "";
+        String s = FILE_EXT.matcher(raw.trim()).replaceAll("");
+        s = SOURCE_CREDIT.matcher(s).replaceAll("").trim();
+        while (true) {
+            String next = EDITION_SUFFIX.matcher(s).replaceAll("").trim();
+            if (next.equals(s) || next.isEmpty()) break;
+            s = next;
+        }
+        return s;
+    }
+
+    static String cleanArtist(String raw) {
+        if (raw == null) return "";
+        String trimmed = raw.trim();
+        String[] parts = FEAT_SPLIT.split(trimmed, 2);
+        return parts.length > 0 && !parts[0].trim().isEmpty() ? parts[0].trim() : trimmed;
+    }
+
+    static String[] parseTitleArtistFromFilename(String displayName) {
+        if (displayName == null) return new String[]{"", ""};
+        String base = FILE_EXT.matcher(displayName.trim()).replaceAll("");
+        base = TRACK_PREFIX.matcher(base).replaceFirst("").trim();
+        int sep = base.indexOf(" - ");
+        if (sep > 0 && sep + 3 < base.length()) {
+            String left = base.substring(0, sep).trim();
+            String right = base.substring(sep + 3).trim();
+            return new String[]{cleanTitle(right), cleanArtist(left)};
+        }
+        return new String[]{cleanTitle(base), ""};
+    }
+
+    static Candidate pickBestCandidate(
+        List<Candidate> candidates, String queryTitle, String queryArtist, int durationSec
+    ) {
+        return pickBestCandidate(candidates, queryTitle, queryArtist, durationSec, "");
+    }
+
+    static Candidate pickBestCandidate(
+        List<Candidate> candidates,
+        String queryTitle,
+        String queryArtist,
+        int durationSec,
+        String queryContext
+    ) {
+        if (candidates == null || candidates.isEmpty()) return null;
+        String normTitle = normalize(cleanTitle(queryTitle));
+        String normArtist = normalize(cleanArtist(queryArtist));
+        String mergedArtist = mergeInitials(normArtist);
+        String mergedCandidateHint = queryTitle + " " + queryArtist + " " + (queryContext == null ? "" : queryContext);
+        int queryScripts = detectNonLatinScripts(mergedCandidateHint);
+        int titleWordCount = meaningfulWords(normTitle);
+        Candidate best = null;
+        int bestScore = Integer.MIN_VALUE;
+        for (Candidate c : candidates) {
+            if (!c.hasAnyLyrics()) continue;
+            String cTitle = normalize(cleanTitle(c.title));
+            String cArtist = normalize(c.artist);
+            String cMergedArtist = mergeInitials(cArtist);
+
+            boolean exactTitle = !normTitle.isEmpty() && cTitle.equals(normTitle);
+            boolean boundarySubTitle = !normTitle.isEmpty() && normTitle.length() >= 4 && cTitle.length() >= 4
+                && ((" " + cTitle + " ").contains(" " + normTitle + " ")
+                    || (" " + normTitle + " ").contains(" " + cTitle + " "));
+            int titleHits = countWordMatches(normTitle, cTitle);
+            boolean strongOverlap = titleWordCount > 0 && titleHits > 0
+                && (titleWordCount == 1
+                    ? titleHits == 1
+                    : titleHits * 5 >= titleWordCount * 3);
+            boolean titleMatch = exactTitle || boundarySubTitle || strongOverlap;
+            if (!normTitle.isEmpty() && !titleMatch) continue;
+
+            boolean artistMatch = true;
+            if (!normArtist.isEmpty()) {
+                boolean exactArtist = cArtist.equals(normArtist) || cMergedArtist.equals(mergedArtist);
+                boolean subArtist = normArtist.length() >= 4 && cArtist.length() >= 4
+                    && ((" " + cArtist + " ").contains(" " + normArtist + " ")
+                        || (" " + normArtist + " ").contains(" " + cArtist + " "));
+                boolean tokenArtist = hasSignificantArtistMatch(normArtist, cArtist)
+                    || hasSignificantArtistMatch(mergedArtist, cMergedArtist);
+                artistMatch = exactArtist || subArtist || tokenArtist;
+                boolean strongDurationExactTitle = exactTitle && durationSec > 0 && c.durationSec > 0
+                    && Math.abs(c.durationSec - durationSec) <= 3;
+                if (!artistMatch && !strongDurationExactTitle) {
+                    continue;
+                }
+            }
+
+            if (!isScriptCompatible(queryScripts, c, exactTitle && artistMatch)) {
+                continue;
+            }
+
+            int score = 0;
+            if (!c.syncedLyrics.isEmpty()) score += 20;
+            else if (!c.plainLyrics.isEmpty()) score += 6;
+            if (exactTitle) score += 14;
+            else if (boundarySubTitle) score += 9;
+            else if (strongOverlap) score += 7;
+
+            if (!normArtist.isEmpty() && artistMatch) {
+                score += 12;
+            }
+            if (durationSec > 0 && c.durationSec > 0) {
+                int diff = Math.abs(c.durationSec - durationSec);
+                if (diff <= 4) score += 12;
+                else if (diff <= 10) score += 6;
+                else if (diff > 25) score -= 18;
+            }
+            if (score > bestScore) {
+                bestScore = score;
+                best = c;
+            }
+        }
+        return bestScore >= 14 ? best : null;
+    }
+
+    static Lyrics toLyrics(Candidate candidate, String source) {
+        if (candidate == null || !candidate.hasAnyLyrics()) return null;
+        List<Line> lines = parseLrc(candidate.syncedLyrics);
+        return new Lyrics(
+            candidate.title,
+            candidate.artist,
+            candidate.durationSec,
+            candidate.instrumental,
+            lines,
+            candidate.plainLyrics,
+            source
+        );
+    }
+
+    static Lyrics fetch(
+        String rawTitle,
+        String rawArtist,
+        int durationSec,
+        String fallbackPlain,
+        BooleanSupplier active
+    ) {
+        String title = cleanTitle(rawTitle);
+        String artist = cleanArtist(rawArtist);
+        if (active.getAsBoolean() && !title.isEmpty()) {
+            try {
+                if (!artist.isEmpty()) {
+                    Candidate rawExact = requestGet(title, artist, durationSec);
+                    Candidate exact = pickBestCandidate(
+                        rawExact == null ? Collections.<Candidate>emptyList() : Collections.singletonList(rawExact),
+                        title, artist, durationSec, fallbackPlain);
+                    if (exact != null && (!exact.syncedLyrics.isEmpty() || exact.instrumental)) {
+                        return toLyrics(exact, "lrclib");
+                    }
+                    List<Candidate> byFields = requestSearch(
+                        "track_name=" + enc(title) + "&artist_name=" + enc(artist));
+                    Candidate best = pickBestCandidate(byFields, title, artist, durationSec, fallbackPlain);
+                    if (best != null && (!best.syncedLyrics.isEmpty() || best.instrumental)) {
+                        return toLyrics(best, "lrclib");
+                    }
+                    if (exact != null && exact.hasAnyLyrics()) {
+                        return toLyrics(exact, "lrclib");
+                    }
+                    if (best != null) {
+                        return toLyrics(best, "lrclib");
+                    }
+                }
+                if (active.getAsBoolean()) {
+                    String q = artist.isEmpty() ? title : (title + " " + artist);
+                    List<Candidate> byQuery = requestSearch("q=" + enc(q));
+                    Candidate best = pickBestCandidate(byQuery, title, artist, durationSec, fallbackPlain);
+                    if (best != null) {
+                        return toLyrics(best, "lrclib");
+                    }
+                }
+            } catch (IOException | JSONException ignored) {
+                // Fall back to Shazam lyrics if available.
+            }
+        }
+        if (fallbackPlain != null && !fallbackPlain.trim().isEmpty()) {
+            return new Lyrics(
+                title, artist, durationSec, false, Collections.<Line>emptyList(),
+                fallbackPlain.trim(), "shazam"
+            );
+        }
+        return null;
+    }
+
+    private static Candidate requestGet(String title, String artist, int durationSec)
+        throws IOException, JSONException {
+        String url = "https://lrclib.net/api/get?track_name=" + enc(title)
+            + "&artist_name=" + enc(artist);
+        if (durationSec > 0) {
+            url += "&duration=" + durationSec;
+        }
+        String body = httpGet(URI.create(url));
+        if (body == null) return null;
+        return parseCandidate(new JSONObject(body));
+    }
+
+    private static List<Candidate> requestSearch(String query) throws IOException, JSONException {
+        String body = httpGet(URI.create("https://lrclib.net/api/search?" + query));
+        if (body == null) return Collections.emptyList();
+        JSONArray array = new JSONArray(body);
+        List<Candidate> out = new ArrayList<>(array.length());
+        for (int i = 0; i < array.length(); i++) {
+            JSONObject obj = array.optJSONObject(i);
+            if (obj != null) out.add(parseCandidate(obj));
+        }
+        return out;
+    }
+
+    private static Candidate parseCandidate(JSONObject obj) {
+        return new Candidate(
+            obj.optString("trackName"),
+            obj.optString("artistName"),
+            (int) Math.round(obj.optDouble("duration", 0.0)),
+            obj.optBoolean("instrumental", false),
+            obj.isNull("plainLyrics") ? "" : obj.optString("plainLyrics"),
+            obj.isNull("syncedLyrics") ? "" : obj.optString("syncedLyrics")
+        );
+    }
+
+    private static String httpGet(URI uri) throws IOException {
+        HttpURLConnection connection = (HttpURLConnection) uri.toURL().openConnection();
+        connection.setConnectTimeout(5000);
+        connection.setReadTimeout(7000);
+        connection.setInstanceFollowRedirects(true);
+        connection.setRequestProperty("User-Agent", USER_AGENT);
+        try {
+            int code = connection.getResponseCode();
+            if (code == HttpURLConnection.HTTP_NOT_FOUND) return null;
+            if (code != HttpURLConnection.HTTP_OK) {
+                throw new IOException("LRCLIB HTTP " + code);
+            }
+            ByteArrayOutputStream result = new ByteArrayOutputStream();
+            try (InputStream input = connection.getInputStream()) {
+                byte[] buffer = new byte[8192];
+                int count;
+                while ((count = input.read(buffer)) != -1) {
+                    if (result.size() + count > RESPONSE_LIMIT) break;
+                    result.write(buffer, 0, count);
+                }
+            }
+            return result.toString("UTF-8");
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    private static String enc(String value) throws IOException {
+        return URLEncoder.encode(value, "UTF-8");
+    }
+
+    private static String normalize(String text) {
+        if (text == null) return "";
+        String lower = text.toLowerCase(Locale.ROOT).replace("'", "").replace("’", "");
+        StringBuilder sb = new StringBuilder(lower.length());
+        boolean space = true;
+        for (int i = 0; i < lower.length(); i++) {
+            char ch = lower.charAt(i);
+            if (Character.isLetterOrDigit(ch)) {
+                sb.append(ch);
+                space = false;
+            } else if (!space) {
+                sb.append(' ');
+                space = true;
+            }
+        }
+        return sb.toString().trim();
+    }
+
+    private static int meaningfulWords(String s) {
+        if (s == null || s.isEmpty()) return 0;
+        int count = 0;
+        for (String w : s.split(" ")) {
+            if (!w.isEmpty()) count++;
+        }
+        return count;
+    }
+
+    private static int countWordMatches(String query, String candidate) {
+        if (query == null || query.isEmpty() || candidate == null || candidate.isEmpty()) return 0;
+        String[] qa = query.split(" ");
+        String[] ca = candidate.split(" ");
+        int hits = 0;
+        for (String x : qa) {
+            if (x.length() < 2) continue;
+            for (String y : ca) {
+                if (x.equals(y)) {
+                    hits++;
+                    break;
+                }
+            }
+        }
+        return hits;
+    }
+
+    private static boolean hasSignificantArtistMatch(String queryArtist, String candArtist) {
+        if (queryArtist.isEmpty() || candArtist.isEmpty()) return false;
+        String[] qa = queryArtist.split(" ");
+        String[] ca = candArtist.split(" ");
+        for (String x : qa) {
+            if (x.length() < 3) continue;
+            for (String y : ca) {
+                if (x.equals(y)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static String mergeInitials(String name) {
+        if (name == null || name.isEmpty()) return "";
+        String[] parts = name.split(" ");
+        StringBuilder out = new StringBuilder(name.length());
+        int i = 0;
+        while (i < parts.length) {
+            if (parts[i].length() == 1 && i + 1 < parts.length && parts[i + 1].length() == 1) {
+                StringBuilder run = new StringBuilder(parts[i]);
+                while (i + 1 < parts.length && parts[i + 1].length() == 1) {
+                    i++;
+                    run.append(parts[i]);
+                }
+                if (out.length() > 0) out.append(' ');
+                out.append(run);
+            } else {
+                if (out.length() > 0) out.append(' ');
+                out.append(parts[i]);
+            }
+            i++;
+        }
+        return out.toString();
+    }
+
+    private static final int SCRIPT_ARABIC = 1;
+    private static final int SCRIPT_TAMIL = 1 << 1;
+    private static final int SCRIPT_INDIC_OTHER = 1 << 2;
+    private static final int SCRIPT_CYRILLIC = 1 << 3;
+    private static final int SCRIPT_CJK = 1 << 4;
+    private static final int SCRIPT_HANGUL = 1 << 5;
+    private static final int SCRIPT_THAI = 1 << 6;
+    private static final int SCRIPT_HEBREW = 1 << 7;
+
+    private static int scriptBit(int cp) {
+        if ((cp >= 0x0600 && cp <= 0x06FF) || (cp >= 0x0750 && cp <= 0x077F)
+            || (cp >= 0x08A0 && cp <= 0x08FF) || (cp >= 0xFB50 && cp <= 0xFDFF)
+            || (cp >= 0xFE70 && cp <= 0xFEFF)) {
+            return SCRIPT_ARABIC;
+        }
+        if (cp >= 0x0B80 && cp <= 0x0BFF) return SCRIPT_TAMIL;
+        if ((cp >= 0x0900 && cp <= 0x0B7F) || (cp >= 0x0C00 && cp <= 0x0DFF)) {
+            return SCRIPT_INDIC_OTHER;
+        }
+        if (cp >= 0x0400 && cp <= 0x052F) return SCRIPT_CYRILLIC;
+        if ((cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3040 && cp <= 0x30FF)) {
+            return SCRIPT_CJK;
+        }
+        if ((cp >= 0xAC00 && cp <= 0xD7AF) || (cp >= 0x1100 && cp <= 0x11FF)) {
+            return SCRIPT_HANGUL;
+        }
+        if (cp >= 0x0E00 && cp <= 0x0E7F) return SCRIPT_THAI;
+        if (cp >= 0x0590 && cp <= 0x05FF) return SCRIPT_HEBREW;
+        return 0;
+    }
+
+    private static int detectNonLatinScripts(String text) {
+        if (text == null || text.isEmpty()) return 0;
+        int mask = 0;
+        for (int i = 0; i < text.length(); ) {
+            int cp = text.codePointAt(i);
+            i += Character.charCount(cp);
+            mask |= scriptBit(cp);
+        }
+        return mask;
+    }
+
+    private static boolean isScriptCompatible(
+        int queryScripts, Candidate candidate, boolean strongExactMetaMatch
+    ) {
+        String sample = candidate.syncedLyrics.isEmpty() ? candidate.plainLyrics : candidate.syncedLyrics;
+        if (sample.isEmpty()) sample = candidate.title + " " + candidate.artist;
+        int totalLetters = 0;
+        int candMask = 0;
+        int foreignCount = 0;
+        int limit = Math.min(sample.length(), 1500);
+        for (int i = 0; i < limit; ) {
+            int cp = sample.codePointAt(i);
+            i += Character.charCount(cp);
+            if (!Character.isLetter(cp)) continue;
+            totalLetters++;
+            int bit = scriptBit(cp);
+            if (bit != 0) {
+                candMask |= bit;
+                if ((queryScripts & bit) == 0) {
+                    foreignCount++;
+                }
+            }
+        }
+        if (candMask == 0 || totalLetters == 0) return true;
+        // If query explicitly had non-Latin script (e.g. Tamil), reject completely different scripts (e.g. Arabic).
+        if (queryScripts != 0 && (queryScripts & candMask) == 0 && foreignCount >= 8) {
+            return false;
+        }
+        // If candidate lyrics are heavily written in Arabic/Cyrillic/CJK/etc. while query had none
+        // of that script (e.g. transliterated Tamil track), only keep if title+artist both matched exactly.
+        int foreignMask = candMask & ~queryScripts;
+        int strictScripts = SCRIPT_ARABIC | SCRIPT_CYRILLIC | SCRIPT_CJK
+            | SCRIPT_HANGUL | SCRIPT_THAI | SCRIPT_HEBREW;
+        if ((foreignMask & strictScripts) != 0 && foreignCount >= 8 && foreignCount * 4 >= totalLetters) {
+            return strongExactMetaMatch;
+        }
+        return true;
+    }
+
+    private static final class ParsedBody {
+        final String text;
+        final List<Line.Word> words;
+
+        ParsedBody(String text, List<Line.Word> words) {
+            this.text = text;
+            this.words = words;
+        }
+    }
+
+    private static ParsedBody parseInlineWords(String rawBody) {
+        if (rawBody == null || rawBody.isEmpty()) {
+            return new ParsedBody("", Collections.<Line.Word>emptyList());
+        }
+        Matcher m = INLINE_WORD_TIME.matcher(rawBody);
+        StringBuilder sb = new StringBuilder(rawBody.length());
+        List<Line.Word> rawWords = new ArrayList<>();
+        int cursor = 0;
+        Integer activeTagMs = null;
+        int activeStart = 0;
+        while (m.find()) {
+            String segment = rawBody.substring(cursor, m.start());
+            if (!segment.isEmpty()) {
+                sb.append(segment);
+            }
+            if (activeTagMs != null && sb.length() > activeStart) {
+                rawWords.add(new Line.Word(activeTagMs.intValue(), activeStart, sb.length()));
+            }
+            Integer parsedMs = parseLrcTimestamp(m.group(1));
+            activeTagMs = parsedMs;
+            activeStart = sb.length();
+            cursor = m.end();
+        }
+        if (cursor < rawBody.length()) {
+            sb.append(rawBody.substring(cursor));
+        }
+        if (activeTagMs != null && sb.length() > activeStart) {
+            rawWords.add(new Line.Word(activeTagMs.intValue(), activeStart, sb.length()));
+        }
+        String rawJoined = sb.toString();
+        int leadingTrim = 0;
+        while (leadingTrim < rawJoined.length() && Character.isWhitespace(rawJoined.charAt(leadingTrim))) {
+            leadingTrim++;
+        }
+        int trailingEnd = rawJoined.length();
+        while (trailingEnd > leadingTrim && Character.isWhitespace(rawJoined.charAt(trailingEnd - 1))) {
+            trailingEnd--;
+        }
+        String text = rawJoined.substring(leadingTrim, trailingEnd);
+        if (rawWords.size() < 2) {
+            return new ParsedBody(text, Collections.<Line.Word>emptyList());
+        }
+        List<Line.Word> adjusted = new ArrayList<>(rawWords.size());
+        for (Line.Word w : rawWords) {
+            int s = w.startChar - leadingTrim;
+            int e = w.endChar - leadingTrim;
+            while (s < e && s >= 0 && s < text.length() && Character.isWhitespace(text.charAt(s))) s++;
+            while (e > s && e - 1 < text.length() && Character.isWhitespace(text.charAt(e - 1))) e--;
+            s = Math.max(0, Math.min(text.length(), s));
+            e = Math.max(s, Math.min(text.length(), e));
+            if (e > s) {
+                adjusted.add(new Line.Word(w.timeMs, s, e));
+            }
+        }
+        return new ParsedBody(text, adjusted);
+    }
+
+    static boolean shouldOfferEnglishSubtitles(Lyrics lyrics) {
+        if (lyrics == null || lyrics.instrumental) return false;
+        StringBuilder sample = new StringBuilder();
+        if (lyrics.hasSynced()) {
+            for (int i = 0; i < lyrics.synced.size() && sample.length() < 1200; i++) {
+                String t = lyrics.synced.get(i).text;
+                if (!"♪".equals(t) && !t.isEmpty()) {
+                    if (sample.length() > 0) sample.append(' ');
+                    sample.append(t);
+                }
+            }
+        } else if (!lyrics.plain.isEmpty()) {
+            sample.append(lyrics.plain, 0, Math.min(lyrics.plain.length(), 1200));
+        }
+        String text = sample.toString();
+        if (text.isEmpty()) return false;
+        if (detectNonLatinScripts(text) != 0) return true;
+        int diacritics = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if (ch > 127 && Character.isLetter(ch)) diacritics++;
+        }
+        if (diacritics >= 3) return true;
+        String[] words = normalize(text).split(" ");
+        int totalWords = 0;
+        int stopHits = 0;
+        for (String w : words) {
+            if (w.isEmpty()) continue;
+            totalWords++;
+            if (ENGLISH_STOPWORDS.contains(w)) stopHits++;
+        }
+        return totalWords >= 8 && (stopHits * 100) < (totalWords * 9);
+    }
+
+    static Translation translateToEnglish(Lyrics lyrics, BooleanSupplier keepRunning) throws IOException {
+        if (!shouldOfferEnglishSubtitles(lyrics)) return null;
+        if (lyrics.hasSynced()) {
+            List<Line> synced = lyrics.synced;
+            List<String> translatedSynced = new ArrayList<>(synced.size());
+            for (int i = 0; i < synced.size(); i++) translatedSynced.add("");
+            String detectedLang = "";
+            int idx = 0;
+            while (idx < synced.size()) {
+                if (keepRunning != null && !keepRunning.getAsBoolean()) return null;
+                List<Integer> batchIndices = new ArrayList<>();
+                StringBuilder batchText = new StringBuilder();
+                while (idx < synced.size()) {
+                    String lineText = synced.get(idx).text.replace('\n', ' ').trim();
+                    if (lineText.isEmpty() || "♪".equals(lineText)) {
+                        idx++;
+                        continue;
+                    }
+                    int addedLen = lineText.length() + (batchText.length() > 0 ? 1 : 0);
+                    if (batchText.length() > 0 && batchText.length() + addedLen > 820) {
+                        break;
+                    }
+                    if (batchText.length() > 0) batchText.append('\n');
+                    batchText.append(lineText);
+                    batchIndices.add(idx);
+                    idx++;
+                }
+                if (batchIndices.isEmpty()) break;
+                TranslatedChunk chunk = translateChunk(batchText.toString());
+                if (chunk == null) return null;
+                if (detectedLang.isEmpty() && !chunk.sourceLang.isEmpty()) {
+                    detectedLang = chunk.sourceLang;
+                }
+                String[] parts = chunk.translated.split("\n", -1);
+                if (parts.length == batchIndices.size()) {
+                    for (int k = 0; k < batchIndices.size(); k++) {
+                        translatedSynced.set(batchIndices.get(k), parts[k].trim());
+                    }
+                } else {
+                    for (int pos = 0; pos < batchIndices.size(); pos++) {
+                        if (keepRunning != null && !keepRunning.getAsBoolean()) return null;
+                        int targetIdx = batchIndices.get(pos);
+                        TranslatedChunk single = translateChunk(synced.get(targetIdx).text.replace('\n', ' ').trim());
+                        if (single != null) {
+                            if (detectedLang.isEmpty() && !single.sourceLang.isEmpty()) {
+                                detectedLang = single.sourceLang;
+                            }
+                            translatedSynced.set(targetIdx, single.translated.replace('\n', ' ').trim());
+                        }
+                    }
+                }
+            }
+            if ("en".equalsIgnoreCase(detectedLang)) return null;
+            int differing = 0;
+            for (int i = 0; i < synced.size(); i++) {
+                String orig = synced.get(i).text.trim();
+                String tr = translatedSynced.get(i).trim();
+                if (!orig.isEmpty() && !"♪".equals(orig) && !tr.isEmpty() && !orig.equalsIgnoreCase(tr)) {
+                    differing++;
+                }
+            }
+            if (differing == 0) return null;
+            return new Translation(detectedLang, translatedSynced, "");
+        }
+        String[] plainLines = lyrics.plain.replace("\r\n", "\n").replace('\r', '\n').split("\n", -1);
+        StringBuilder plainOut = new StringBuilder();
+        String detectedLang = "";
+        int i = 0;
+        while (i < plainLines.length) {
+            if (keepRunning != null && !keepRunning.getAsBoolean()) return null;
+            StringBuilder batch = new StringBuilder();
+            while (i < plainLines.length) {
+                int added = plainLines[i].length() + (batch.length() > 0 ? 1 : 0);
+                if (batch.length() > 0 && batch.length() + added > 820) break;
+                if (batch.length() > 0) batch.append('\n');
+                batch.append(plainLines[i]);
+                i++;
+            }
+            TranslatedChunk chunk = translateChunk(batch.toString());
+            if (chunk == null) return null;
+            if (detectedLang.isEmpty() && !chunk.sourceLang.isEmpty()) {
+                detectedLang = chunk.sourceLang;
+            }
+            if (plainOut.length() > 0) plainOut.append('\n');
+            plainOut.append(chunk.translated.trim());
+        }
+        if ("en".equalsIgnoreCase(detectedLang)) return null;
+        String translatedPlain = plainOut.toString().trim();
+        if (translatedPlain.isEmpty() || translatedPlain.equalsIgnoreCase(lyrics.plain.trim())) return null;
+        return new Translation(detectedLang, Collections.<String>emptyList(), translatedPlain);
+    }
+
+    private static final class TranslatedChunk {
+        final String sourceLang;
+        final String translated;
+
+        TranslatedChunk(String sourceLang, String translated) {
+            this.sourceLang = sourceLang;
+            this.translated = translated;
+        }
+    }
+
+    private static TranslatedChunk translateChunk(String text) throws IOException {
+        if (text == null || text.trim().isEmpty()) return new TranslatedChunk("", "");
+        URI uri = URI.create(
+            "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=" + enc(text)
+        );
+        String body = httpGet(uri);
+        if (body == null || body.isEmpty()) return null;
+        try {
+            JSONArray root = new JSONArray(body);
+            JSONArray segments = root.optJSONArray(0);
+            if (segments == null) return null;
+            StringBuilder out = new StringBuilder();
+            for (int i = 0; i < segments.length(); i++) {
+                JSONArray seg = segments.optJSONArray(i);
+                if (seg != null && !seg.isNull(0)) {
+                    out.append(seg.optString(0));
+                }
+            }
+            String src = root.length() > 2 && !root.isNull(2) ? root.optString(2, "") : "";
+            return new TranslatedChunk(src, out.toString());
+        } catch (JSONException ignored) {
+            return null;
+        }
+    }
+
+    private LyricsService() { }
+}

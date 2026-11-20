@@ -1,0 +1,48 @@
+# Song Sync 0.19 for Android
+
+This preview runs on 64-bit Android 8.0 or later.
+
+- **Home** identifies nearby songs and gives you shortcuts to choose a file, paste a direct audio link, or open audio setup.
+- **Now Playing** opens from the mini-player. It uses full-screen cover art when available from the file or online match. Drag down from the artwork or top bar, or tap the top chevron, to return to your previous tab. You can identify and sync another song from this screen. Doing so ends the current sync session. The bottom row opens **Lyrics**, **Audio output**, and **Sync controls**.
+- **Library** lets you choose a recording or paste a direct audio link and shows the currently loaded recording.
+- **Settings** contains audio output, speaker calibration, and diagnostics.
+
+## Identify and sync online
+
+1. While a song is playing nearby, tap **Identify & sync** from **Home** or **Now Playing** and allow microphone access.
+2. Keep the source playing. Song-sync starts listening immediately (and keeps recording continuously during lookup/download for faster lock), sends an anti-aliased fingerprint to the unofficial Shazam service, and finds a studio video link while filtering out live/concert versions.
+3. The built-in downloader fetches a fast playable stream first so sync starts right away (filtering out live/concert versions and retrying cleaned titles for older tracks), then upgrades in the background to high-quality audio seamlessly synced to playback.
+4. Keep the app open while listening: song-sync pauses automatically if the music stops, re-locks if you seek to another part of the song, reuses already-downloaded audio if the same track is identified again, and scans for the next song automatically when the track ends or sync stays lost for 20–28 seconds. Tap **Lyrics** in Now Playing for synced lyrics from LRCLIB or Shazam.
+
+The app needs an internet connection for lookup and downloads. The downloader runs inside the APK with no extra app, PC, account, or API key. Use it with recordings you are allowed to download. Sync depends on a matching recording with a playable stream. You can open the suggested video, choose a file, or use a direct HTTPS audio link if the download is unavailable. Files are temporary. Automatic next-song playback is future mobile work.
+
+## Sync a recording offline
+
+1. Install `song-sync-preview.apk` on your Android device.
+2. Open **Library**, tap **Choose audio file**, and select a local recording between 6 seconds and 8 minutes.
+3. Play the same recording on another device. Tap **Listen** and allow microphone access.
+4. Use headphones for best results, or open **Settings** and tap **Calibrate speaker** once in a quiet room when syncing through the phone's built-in speakers. Keep Song Sync open. In **Sync controls**, **Pause sync** freezes timing changes while audio keeps playing. **25 ms earlier** and **25 ms later** change the manual offset. Tap **Reset** to return to 0 ms.
+
+Microphone and playback timing still need testing on physical Android devices, especially with Bluetooth headphones.
+
+## Log a sync issue & Developer mode
+
+In **Now Playing**, open **Sync controls** or **More options** and tap **Mark sync issue** when playback sounds out of sync. In **Settings**, toggle **Developer mode** to record sync and unsync timings (`unsync_duration_ms`), auto-pauses, seeks, and download or lookup events live on screen and in the log. Use **Export sync log** to save `song-sync-log.jsonl` or **Clear logs** in Developer mode. The log contains track positions and timing errors and contains no audio.
+
+## Adding mobile features
+
+`MobileUi.java` provides the tabs, layout, and shared controls. `MainActivity.java` builds each screen in its own `build...Screen` method and connects controls to the existing audio and sync actions. New controls can be added to the relevant screen using the shared layouts and styles. A new top-level screen can be added through `MobileUi.Tab` and `MobileUi.screen`.
+
+## Build on Windows
+
+Install Python 3.11 or later. Set `JAVA_HOME` to a JDK (17 or later) and `ANDROID_HOME` to an Android SDK with Platform 35 and Build-Tools 35.0.1. From the repository root run:
+
+```powershell
+pwsh -NoProfile -File android/build.ps1
+```
+
+The script downloads checksum-pinned dependencies and builds a locally signed APK at `dist/android/song-sync-preview.apk`. Its signing key is for local preview builds and lives in the ignored `build/android` folder.
+
+The mobile fingerprint implementation is adapted from the MIT-licensed [shazamio-core](https://github.com/shazamio/shazamio-core). The lookup uses the same request format as [ShazamIO](https://github.com/shazamio/ShazamIO).
+
+The standalone downloader uses [yt-dlp](https://github.com/yt-dlp/yt-dlp), [yt-dlp-ejs](https://github.com/yt-dlp/ejs), [Chaquopy](https://github.com/chaquo/chaquopy), and [QuickJS-ng](https://github.com/quickjs-ng/quickjs). It selects an existing audio stream and performs no recompression. FFmpeg is not bundled.

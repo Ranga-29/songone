@@ -1,0 +1,647 @@
+import importlib
+import json
+import sys
+import threading
+import time
+from pathlib import Path
+from types import ModuleType
+
+
+def _load_embedded_downloader(monkeypatch):
+    if "yt_dlp" not in sys.modules:
+        yt_dlp = ModuleType("yt_dlp")
+        yt_dlp_utils = ModuleType("yt_dlp.utils")
+
+        class DownloadError(Exception):
+            pass
+
+        def match_filter_func(_spec):
+            return lambda _info, *, incomplete=False: None
+
+        class StubYoutubeDL:
+            def __init__(self, _opts):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def download(self, _urls):
+                return 0
+
+            def extract_info(self, _query, download=False):
+                return {"entries": []}
+
+        yt_dlp.YoutubeDL = StubYoutubeDL
+        yt_dlp_utils.DownloadError = DownloadError
+        yt_dlp_utils.match_filter_func = match_filter_func
+        monkeypatch.setitem(sys.modules, "yt_dlp", yt_dlp)
+        monkeypatch.setitem(sys.modules, "yt_dlp.utils", yt_dlp_utils)
+
+    android_dir = str(Path(__file__).resolve().parent.parent / "android")
+    if android_dir not in sys.path:
+        monkeypatch.syspath_prepend(android_dir)
+    sys.modules.pop("embedded_downloader", None)
+    return importlib.import_module("embedded_downloader")
+
+
+class _FakeState:
+    def __init__(self, active=True, lookup_fn=None):
+        self.active = active
+        self.stages = []
+        self._lookup_fn = lookup_fn
+
+    def isActive(self):
+        return self.active
+
+    def stage(self, message):
+        self.stages.append(message)
+
+    def lookupVideo(self):
+        return self._lookup_fn() if self._lookup_fn else None
+
+
+def test_fetch_runs_direct_and_search_simultaneously_search_wins_fast(tmp_path, monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    direct_url = "https://www.youtube.com/watch?v=direct00001"
+    search_url = "https://www.youtube.com/watch?v=search00002"
+    target = tmp_path / "out.audio"
+    quickjs = tmp_path / "qjs"
+    quickjs.write_bytes(b"")
+
+    both_started = threading.Barrier(2, timeout=2.0)
+
+    class FakeYoutubeDL:
+        def __init__(self, opts):
+            self.outtmpl = opts["outtmpl"]
+            self.hook = opts["progress_hooks"][0]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def download(self, links):
+            link = links[0]
+            both_started.wait()
+            if link == direct_url:
+                # Simulate a slow/stalled direct download that checks cancellation ticks.
+                deadline = time.monotonic() + 2.5
+                while time.monotonic() < deadline:
+                    self.hook({"downloaded_bytes": 1024})
+                    time.sleep(0.05)
+                return
+            out = Path(self.outtmpl.replace("%(ext)s", "m4a"))
+            out.write_bytes(b"search-audio-bytes")
+
+    monkeypatch.setattr(ed, "YoutubeDL", FakeYoutubeDL)
+    monkeypatch.setattr(ed, "search", lambda title, artist, is_active=None: [search_url])
+
+    started = time.monotonic()
+    raw = ed.fetch(direct_url, "Free Bird", "Lynyrd Skynyrd", target, quickjs, _FakeState())
+    elapsed = time.monotonic() - started
+
+    assert json.loads(raw) == {"video": search_url}
+    assert target.read_bytes() == b"search-audio-bytes"
+    assert elapsed < 1.0
+
+
+def test_fetch_runs_lookup_video_in_parallel_with_search_when_url_missing(tmp_path, monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    looked_up_url = "https://www.youtube.com/watch?v=direct00003"
+    search_url = "https://www.youtube.com/watch?v=search00004"
+    target = tmp_path / "out.audio"
+    quickjs = tmp_path / "qjs"
+    quickjs.write_bytes(b"")
+
+    search_started = threading.Event()
+    direct_started = threading.Event()
+
+    def slow_lookup():
+        # Search should already be running before Shazam's video lookup returns.
+        assert search_started.wait(timeout=1.5)
+        return looked_up_url
+
+    class FakeYoutubeDL:
+        def __init__(self, opts):
+            self.outtmpl = opts["outtmpl"]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def download(self, links):
+            link = links[0]
+            if link == looked_up_url:
+                direct_started.set()
+                out = Path(self.outtmpl.replace("%(ext)s", "m4a"))
+                out.write_bytes(b"direct-audio-bytes")
+
+    def fake_search(title, artist, is_active=None):
+        search_started.set()
+        assert direct_started.wait(timeout=1.5)
+        time.sleep(0.2)
+        return [search_url]
+
+    monkeypatch.setattr(ed, "YoutubeDL", FakeYoutubeDL)
+    monkeypatch.setattr(ed, "search", fake_search)
+
+    raw = ed.fetch(
+        None, "Dreams", "Fleetwood Mac", target, quickjs, _FakeState(lookup_fn=slow_lookup)
+    )
+    assert json.loads(raw) == {"video": looked_up_url}
+    assert target.read_bytes() == b"direct-audio-bytes"
+
+
+def test_fetch_returns_error_when_both_methods_fail(tmp_path, monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    target = tmp_path / "out.audio"
+    quickjs = tmp_path / "qjs"
+    quickjs.write_bytes(b"")
+
+    class FailingYoutubeDL:
+        def __init__(self, _opts):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def download(self, _links):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(ed, "YoutubeDL", FailingYoutubeDL)
+    monkeypatch.setattr(
+        ed, "search", lambda title, artist, is_active=None: ["https://www.youtube.com/watch?v=search00005"]
+    )
+
+    raw = ed.fetch(
+        "https://www.youtube.com/watch?v=direct00006",
+        "Dreams",
+        "Fleetwood Mac",
+        target,
+        quickjs,
+        _FakeState(),
+    )
+    assert "error" in json.loads(raw)
+    assert not target.exists()
+
+
+def test_fetch_filters_live_concert_direct_and_prefers_studio_topic(tmp_path, monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    target = tmp_path / "out.audio"
+    quickjs = tmp_path / "qjs"
+    quickjs.write_bytes(b"")
+    downloaded_links = []
+
+    class FilteringYoutubeDL:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def download(self, links):
+            downloaded_links.extend(links)
+            match_filter = self.opts["match_filter"]
+            info = (
+                {
+                    "title": "Dreams (Live at The Forum 1977)",
+                    "channel": "Classic Live Vault",
+                    "description": "Recorded live in concert.",
+                    "was_live": False,
+                }
+                if "direct00007" in links[0]
+                else {
+                    "title": "Dreams",
+                    "channel": "Fleetwood Mac - Topic",
+                    "description": "Provided to YouTube by Warner Records.",
+                    "was_live": False,
+                }
+            )
+            reason = match_filter(info, incomplete=False)
+            if reason:
+                return 0
+            out = Path(self.opts["outtmpl"].replace("%(ext)s", "m4a"))
+            out.write_bytes(b"studio-audio-bytes")
+            return 0
+
+    monkeypatch.setattr(ed, "YoutubeDL", FilteringYoutubeDL)
+
+    entries = [
+        {"id": "livevid0001", "title": "Fleetwood Mac - Dreams (Tiny Desk Concert)", "channel": "NPR Music"},
+        {"id": "waslive0002", "title": "Dreams", "channel": "Fleetwood Mac", "was_live": True},
+        {"id": "mvvid000003", "title": "Fleetwood Mac - Dreams (Official Music Video)", "channel": "Fleetwood Mac"},
+        {"id": "topic000004", "title": "Dreams", "channel": "Fleetwood Mac - Topic"},
+    ]
+    ranked = ed.ranked_videos("Dreams (2004 Remaster)", "Fleetwood Mac", entries)
+    assert ranked == [
+        "https://www.youtube.com/watch?v=topic000004",
+        "https://www.youtube.com/watch?v=mvvid000003",
+    ]
+    monkeypatch.setattr(ed, "_run_search", lambda _q: entries)
+
+    raw = ed.fetch(
+        "https://www.youtube.com/watch?v=direct00007",
+        "Dreams",
+        "Fleetwood Mac",
+        target,
+        quickjs,
+        _FakeState(),
+    )
+    assert json.loads(raw) == {"video": "https://www.youtube.com/watch?v=topic000004"}
+    assert target.read_bytes() == b"studio-audio-bytes"
+    assert "https://www.youtube.com/watch?v=direct00007" in downloaded_links
+
+
+def test_search_normalizes_older_tracks_and_uses_audio_fallback(monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    seen_queries = []
+
+    def fake_search(query):
+        seen_queries.append(query)
+        if len(seen_queries) == 3:
+            return [
+                {
+                    "id": "oldsong0001",
+                    "title": "Mere Sapno Ki Rani | Kishore Kumar | Aradhana",
+                    "channel": "Saregama - Topic",
+                },
+            ]
+        return []
+
+    monkeypatch.setattr(ed, "_run_search", fake_search)
+    links = ed.search(
+        "Mere Sapno Ki Rani (From \"Aradhana\") - Single Version (1969)",
+        "Kishore Kumar feat. R. D. Burman",
+    )
+    assert links == ["https://www.youtube.com/watch?v=oldsong0001"]
+    assert len(seen_queries) == 3
+    assert seen_queries[2].endswith("audio")
+
+    # Parenthetical alternate title + initial merging ("R. D. Burman") should also match.
+    frank = ed.ranked_videos(
+        "Fly Me to the Moon (In Other Words) (2008 Remastered)",
+        "Frank Sinatra",
+        [
+            {"id": "sinatra0001", "title": "Frank Sinatra - Fly Me To The Moon", "channel": "Frank Sinatra - Topic"},
+        ],
+    )
+    assert frank == ["https://www.youtube.com/watch?v=sinatra0001"]
+    rd = ed.ranked_videos(
+        "Mehbooba Mehbooba",
+        "R. D. Burman",
+        [
+            {"id": "rdburman001", "title": "Mehbooba Mehbooba - RD Burman", "channel": "Universal Music India"},
+        ],
+    )
+    assert rd == ["https://www.youtube.com/watch?v=rdburman001"]
+
+
+def test_fetch_downloads_first_search_query_lazily_without_extra_searches(tmp_path, monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    target = tmp_path / "out.audio"
+    quickjs = tmp_path / "qjs"
+    quickjs.write_bytes(b"")
+    queries_run = []
+
+    def fake_run_search(query):
+        queries_run.append(query)
+        return [{"id": "fast0000001", "title": "Vaseegara", "channel": "Harris Jayaraj - Topic"}]
+
+    class FastYoutubeDL:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def download(self, _links):
+            out = Path(self.opts["outtmpl"].replace("%(ext)s", "m4a"))
+            out.write_bytes(b"fast-m4a-bytes")
+            return 0
+
+    monkeypatch.setattr(ed, "_run_search", fake_run_search)
+    monkeypatch.setattr(ed, "YoutubeDL", FastYoutubeDL)
+
+    raw = ed.fetch(
+        None,
+        "Vaseegara",
+        "Harris Jayaraj",
+        target,
+        quickjs,
+        _FakeState(),
+    )
+    assert json.loads(raw) == {"video": "https://www.youtube.com/watch?v=fast0000001"}
+    assert len(queries_run) == 1
+    assert target.read_bytes() == b"fast-m4a-bytes"
+
+
+def test_fetch_hq_downloads_high_quality_format_for_selected_video(tmp_path, monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    target = tmp_path / "hq.audio"
+    quickjs = tmp_path / "qjs"
+    quickjs.write_bytes(b"")
+    seen_opts = {}
+
+    class HqYoutubeDL:
+        def __init__(self, opts):
+            seen_opts.update(opts)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def download(self, _links):
+            out = Path(seen_opts["outtmpl"].replace("%(ext)s", "m4a"))
+            out.write_bytes(b"hq-m4a-bytes")
+            return 0
+
+    monkeypatch.setattr(ed, "YoutubeDL", HqYoutubeDL)
+    raw = ed.fetch_hq(
+        "https://www.youtube.com/watch?v=fast0000001",
+        "Vaseegara",
+        "Harris Jayaraj",
+        target,
+        quickjs,
+        _FakeState(),
+    )
+    assert json.loads(raw) == {"video": "https://www.youtube.com/watch?v=fast0000001"}
+    assert seen_opts["format"] == ed.HQ_PLAYABLE
+    assert target.read_bytes() == b"hq-m4a-bytes"
+
+
+def test_fetch_retries_transient_failure_and_allows_expected_phonk_slowed(tmp_path, monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    target = tmp_path / "retry.audio"
+    quickjs = tmp_path / "qjs"
+    quickjs.write_bytes(b"")
+    attempts = [0]
+
+    class FlakyYoutubeDL:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def download(self, _links):
+            attempts[0] += 1
+            if attempts[0] == 1:
+                raise RuntimeError("transient TLS timeout")
+            out = Path(self.opts["outtmpl"].replace("%(ext)s", "m4a"))
+            out.write_bytes(b"recovered-bytes")
+            return 0
+
+    monkeypatch.setattr(ed, "YoutubeDL", FlakyYoutubeDL)
+    monkeypatch.setattr(ed, "_iter_search", lambda *_args, **_kwargs: iter([]))
+
+    raw = ed.fetch(
+        "https://www.youtube.com/watch?v=phonk000001",
+        "Sahara (Slowed)",
+        "Hensonn",
+        target,
+        quickjs,
+        _FakeState(),
+    )
+    assert json.loads(raw) == {"video": "https://www.youtube.com/watch?v=phonk000001"}
+    assert attempts[0] == 2
+    assert target.read_bytes() == b"recovered-bytes"
+
+    slowed_ranked = ed.ranked_videos(
+        "Sahara (Slowed)",
+        "Hensonn",
+        [{"id": "phonk000001", "title": "Hensonn - Sahara (Slowed)", "channel": "Hensonn - Topic"}],
+    )
+    assert slowed_ranked == ["https://www.youtube.com/watch?v=phonk000001"]
+
+
+def test_fetch_surfaces_error_uses_fallback_client_and_ignores_spam_tags(tmp_path, monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    target = tmp_path / "fallback.audio"
+    quickjs = tmp_path / "qjs"
+    quickjs.write_bytes(b"")
+    seen_opts = []
+
+    class RetryYoutubeDL:
+        def __init__(self, opts):
+            self.opts = opts
+            seen_opts.append(opts)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def download(self, _links):
+            reason = self.opts["match_filter"](
+                {
+                    "title": "Official Audio Song",
+                    "channel": "Sony Music South",
+                    "channel_is_verified": True,
+                    "tags": ["ringtone", "remix", "live", "jukebox"],
+                    "description": "Recorded live promo audio launch",
+                    "was_live": False,
+                },
+                incomplete=False,
+            )
+            assert reason is None
+            if "http_chunk_size" not in self.opts:
+                raise RuntimeError("HTTP Error 403: Forbidden")
+            out = Path(self.opts["outtmpl"].replace("%(ext)s", "m4a"))
+            # Fragmented MP4 styp header should be accepted cleanly.
+            out.write_bytes(b"\x00\x00\x00\x18stypmsdh\x00\x00\x00\x00" + b"\x00" * 64)
+            return 0
+
+    monkeypatch.setattr(ed, "YoutubeDL", RetryYoutubeDL)
+    monkeypatch.setattr(ed, "_iter_search", lambda *_args, **_kwargs: iter([]))
+
+    raw = ed.fetch(
+        "https://www.youtube.com/watch?v=styp0000001",
+        "Official Audio Song",
+        "",
+        target,
+        quickjs,
+        _FakeState(),
+    )
+    assert json.loads(raw) == {"video": "https://www.youtube.com/watch?v=styp0000001"}
+    assert len(seen_opts) == 2
+    assert "http_chunk_size" not in seen_opts[0]
+    assert seen_opts[0]["throttledratelimit"] == 49152
+    assert seen_opts[1]["http_chunk_size"] == 1048576
+    assert seen_opts[1]["source_address"] == "0.0.0.0"
+    assert seen_opts[0]["extractor_args"]["youtube"]["player_client"] == ["visionos", "android_vr"]
+    assert seen_opts[1]["extractor_args"]["youtube"]["player_client"] == ["tv_samsung", "android_vr", "web"]
+    assert ed.ranked_videos(
+        "Solo Title Track",
+        "",
+        [{"id": "solo0000001", "title": "Solo Title Track (Official Audio)", "channel": "Artist - Topic"}],
+    ) == ["https://www.youtube.com/watch?v=solo0000001"]
+
+    # When every attempt raises, surface concrete error detail cleanly.
+    class AlwaysFailYoutubeDL:
+        def __init__(self, _opts):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def download(self, _links):
+            raise RuntimeError("HTTP Error 403: Forbidden")
+
+    target_fail = tmp_path / "fail.audio"
+    monkeypatch.setattr(ed, "YoutubeDL", AlwaysFailYoutubeDL)
+    fail_raw = ed.fetch(
+        "https://www.youtube.com/watch?v=fail0000002",
+        "Official Audio Song",
+        "Artist",
+        target_fail,
+        quickjs,
+        _FakeState(),
+    )
+    fail_err = json.loads(fail_raw)["error"]
+    assert "HTTP Error 403: Forbidden" in fail_err
+
+    # When the fetch deadline expires with no recorded error, surface the last active phase.
+    class SlowYoutubeDL:
+        def __init__(self, _opts):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def download(self, _links):
+            import time
+
+            time.sleep(0.25)
+            return 1
+
+    monkeypatch.setattr(ed, "YoutubeDL", SlowYoutubeDL)
+    monkeypatch.setattr(ed, "MAX_FETCH_BUDGET_S", 0.05)
+    timeout_raw = ed.fetch(
+        "https://www.youtube.com/watch?v=slow0000003",
+        "Official Audio Song",
+        "Artist",
+        tmp_path / "slow.audio",
+        quickjs,
+        _FakeState(),
+    )
+    timeout_err = json.loads(timeout_raw)["error"]
+    assert "timed out at dl:slow0000003:extract" in timeout_err
+
+
+def test_stall_watchdog_starts_after_first_payload_chunk(tmp_path, monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    quickjs = tmp_path / "qjs"
+    quickjs.write_bytes(b"")
+    clock = [0.0]
+    seen_fallback = []
+
+    class FakeMonotonic:
+        @staticmethod
+        def monotonic():
+            return clock[0]
+
+    monkeypatch.setattr(ed.time, "monotonic", FakeMonotonic.monotonic)
+    monkeypatch.setattr(ed, "_iter_search", lambda *_args, **_kwargs: iter([]))
+
+    class SlowExtractThenStallYDL:
+        def __init__(self, opts):
+            self.opts = opts
+            seen_fallback.append("http_chunk_size" in opts)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def download(self, _links):
+            hook = self.opts["progress_hooks"][0]
+            # Slow extract (> 8s) before the first byte arrives must NOT trigger a 0% stall.
+            clock[0] += 12.0
+            hook({"status": "downloading", "downloaded_bytes": 1024, "total_bytes": 3_000_000})
+            if "http_chunk_size" not in self.opts:
+                # Stalling after the first byte (< 32 KiB in >= 8s) must trigger fallback.
+                clock[0] += 8.5
+                hook({"status": "downloading", "downloaded_bytes": 2048, "total_bytes": 3_000_000})
+                raise AssertionError("Expected DownloadError on post-first-byte stall")
+            out = Path(self.opts["outtmpl"].replace("%(ext)s", "m4a"))
+            out.write_bytes(b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00" + b"\x00" * 64)
+            return 0
+
+    monkeypatch.setattr(ed, "YoutubeDL", SlowExtractThenStallYDL)
+    raw = ed.fetch(
+        "https://www.youtube.com/watch?v=trn00000004",
+        "Training Season",
+        "Dua Lipa",
+        tmp_path / "trn.audio",
+        quickjs,
+        _FakeState(),
+    )
+    assert json.loads(raw) == {"video": "https://www.youtube.com/watch?v=trn00000004"}
+    assert seen_fallback == [False, True]
+
+
+def test_ranked_videos_deprioritizes_upscaled_video_songs_below_lyric_and_song_uploads(
+    monkeypatch,
+):
+    ed = _load_embedded_downloader(monkeypatch)
+    entries = [
+        {
+            "id": "0vDAGh2ZW6w",
+            "title": (
+                "Marana Mass 8K/4K 60FPS Video Song | Petta | Rajinikanth | Anirudh Ravichander"
+            ),
+            "channel": "Sony Music South",
+            "channel_is_verified": True,
+            "duration": 228,
+        },
+        {
+            "id": "vSqO5il8ujQ",
+            "title": "Petta - Marana Mass Tamil Lyric | Rajinikanth | Anirudh Ravichander",
+            "channel": "Sony Music South",
+            "channel_is_verified": True,
+            "duration": 220,
+        },
+        {
+            "id": "dar6845tzSM",
+            "title": "Petta - Marana Mass Tamil Song | Rajinikanth | Anirudh Ravichander",
+            "channel": "SonyMusicSouthVEVO",
+            "channel_is_verified": True,
+            "duration": 218,
+        },
+    ]
+    ranked = ed.ranked_videos('Marana Mass (From "Petta")', "Anirudh Ravichander", entries)
+    ids = [link.rsplit("v=", 1)[-1] for link in ranked]
+    assert ids[0] == "vSqO5il8ujQ"
+    assert ids.index("dar6845tzSM") < ids.index("0vDAGh2ZW6w")
+
+
+
+

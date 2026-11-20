@@ -1,0 +1,19 @@
+Standalone downloader
+
+The APK includes the Chaquopy 17.0.0 Android Python 3.13 runtime distributed in
+dev.ffmpegkit-maintained:yt-dlp-android:2.0.2. song-sync replaces the embedded
+application module and Python packages. It does not include that project's
+Java downloader wrapper or FFmpeg.
+
+Runtime source: https://github.com/chaquo/chaquopy
+Runtime distribution: https://github.com/ffmpegkit-maintained/yt-dlp-android
+CPython: https://github.com/python/cpython/tree/3.13
+
+The APK includes the QuickJS-ng 0.18.0 command-line runtime and shared library
+from the Termux project. Running the bundled files does not require Termux.
+
+QuickJS-ng: https://github.com/quickjs-ng/quickjs/tree/v0.18.0
+Package source: https://github.com/termux/termux-packages/tree/master/packages/quickjs-ng
+
+yt-dlp 2026.10.26 and yt-dlp-ejs 0.8.0 retain their original distribution
+metadata and notices inside assets/chaquopy/requirements-common.imy.
