@@ -366,9 +366,7 @@ class _AudioCandidate:
         return align_excerpt(self.filtered, filtered_query, comparison_rate, threshold)
 
 
-ProgressiveAudioLookup = Callable[
-    [Callable[[float], Recording | None]], Song | LookupResult | None
-]
+ProgressiveAudioLookup = Callable[[Callable[[float], Recording | None]], Song | LookupResult | None]
 
 
 def listen(
@@ -832,7 +830,13 @@ def _listen_while_capturing(
                     if len(cands) > 1:
                         pending_chorus = (match.song, reference, cands, recording.started_at)
                         sm.transition(SyncState.MATCH_CANDIDATE)
-            if result is None and indexed and not quiet and not version_unverified and pending_chorus is None:
+            if (
+                result is None
+                and indexed
+                and not quiet
+                and not version_unverified
+                and pending_chorus is None
+            ):
                 comparison = _compare_library(recording, settings, stop)
                 song, result, reference = comparison or (None, None, None)
                 if comparison is not None:
@@ -1112,9 +1116,8 @@ def _listen_while_capturing(
                 seek_applied = True
                 sm.record_correction(now_wall, alignment_error_ms, large_seek=True)
             else:
-                if (
-                    abs_err_s > settings.correction_threshold
-                    and sm.can_correct(now_wall, alignment_error_ms)
+                if abs_err_s > settings.correction_threshold and sm.can_correct(
+                    now_wall, alignment_error_ms
                 ):
                     sm.record_correction(
                         now_wall,

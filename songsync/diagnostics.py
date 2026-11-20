@@ -131,9 +131,7 @@ class SessionLog:
         else:
             self._last_dedup_key = None
         summary_conf = (
-            confidence.get("alignment_confidence")
-            if isinstance(confidence, dict)
-            else confidence
+            confidence.get("alignment_confidence") if isinstance(confidence, dict) else confidence
         )
         self.write(
             event_type.lower(),

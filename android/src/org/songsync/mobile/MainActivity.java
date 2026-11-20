@@ -30,19 +30,15 @@ import android.os.Looper;
 import android.os.Process;
 import android.provider.OpenableColumns;
 import android.text.Editable;
-import android.text.InputType;
-import android.text.SpannableString;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextUtils;
 import android.text.TextWatcher;
-import android.text.style.BackgroundColorSpan;
 import android.text.style.ForegroundColorSpan;
 import android.text.style.RelativeSizeSpan;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
-import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
@@ -126,7 +122,7 @@ public final class MainActivity extends Activity {
     private MobileUi.Artwork identifyArtwork;
     private LinearLayout homeActivity;
     private View homeFile;
-    private View homeLink;
+    private HomeSongSearch songSearch;
     private TextView identifyStatus;
     private TextView settingsStatus;
     private TextView libraryRecording;
@@ -165,14 +161,27 @@ public final class MainActivity extends Activity {
     private TextView lyricsHeader;
     private Button lyricsSubtitleToggle;
     private TextView lyricsPrev;
-    private TextView lyricsCurrent;
+    private LyricSweepView lyricsCurrent;
+    private LinearLayout lyricRows;
+    private LinearLayout playerTrackDetails;
+    private Session lyricClockSession;
+    private int lastLyricPosition = -1;
+    private LyricsService.Lyrics displayedLyrics;
+    private LyricsService.Translation displayedTranslation;
+    private int displayedLyricIndex = Integer.MIN_VALUE;
+    private int displayedGuide;
+    private LyricsService.Lyrics guideLyrics, plainLyrics;
+    private LyricsService.Translation guideTranslation, plainTranslation;
+    private final LyricReading readings = new LyricReading();
+    private static final int ORIGINAL = 0, PRONUNCIATION = 1, TRANSLATION = 2;
+    private int preferredGuide = PRONUNCIATION, activeGuide, plainGuide = -1;
+    private boolean canRead, canTranslate;
     private TextView lyricsSubtitle;
     private TextView lyricsNext1;
     private TextView lyricsNext2;
     private TextView lyricsPlain;
     private ScrollView lyricsPlainScroll;
     private boolean lyricsVisible;
-    private boolean subtitlesEnabled = true;
     private volatile LyricsService.Lyrics activeLyrics;
     private volatile LyricsService.Translation activeLyricsTranslation;
     private volatile String lyricsStatusText = "";
@@ -517,6 +526,7 @@ public final class MainActivity extends Activity {
         }
         getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
+        preferredGuide = prefs().getInt("lyric_guide", PRONUNCIATION);
         devMode = prefs().getBoolean("dev_mode_logs", false);
         hqModeEnabled = prefs().getBoolean("hq_mode_enabled", true);
         try {
@@ -547,11 +557,20 @@ public final class MainActivity extends Activity {
         Tab initial = savedInstanceState == null ? Tab.IDENTIFY
             : Tab.valueOf(savedInstanceState.getString(UI_TAB, Tab.IDENTIFY.name()));
         mobile.show(initial);
+        if (initial == Tab.IDENTIFY && savedInstanceState != null && savedInstanceState.containsKey("home_search")) {
+            songSearch.restore(savedInstanceState.getString("home_search", ""),
+                savedInstanceState.getBoolean("search_from_library"));
+        }
         ui.post(progressTick);
     }
 
     private void buildHomeScreen() {
         LinearLayout content = mobile.screen(Tab.IDENTIFY, "Home");
+        LinearLayout homeDetails = mobile.column();
+        songSearch = new HomeSongSearch(this, mobile, content, homeDetails,
+            result -> syncSearchedTrack(result.track, result.durationMs));
+        mobile.onLeaveHome = songSearch::close;
+        mobile.append(content, homeDetails, 0);
         LinearLayout hero = mobile.homeHero();
         LinearLayout introduction = mobile.row();
         LinearLayout introductionText = mobile.column();
@@ -570,7 +589,7 @@ public final class MainActivity extends Activity {
         mobile.append(hero, online, 12);
         mobile.append(hero, mobile.caption("Online identification sends an audio fingerprint to Shazam.",
             12, MobileUi.MUTED), 9);
-        mobile.append(content, hero, 10);
+        mobile.append(homeDetails, hero, 16);
 
         homeActivity = mobile.panel();
         identifyStatus = mobile.caption("", 14, MobileUi.MUTED);
@@ -582,19 +601,16 @@ public final class MainActivity extends Activity {
         openVideo = mobile.button("Open YouTube", false, this::openVideo);
         openVideo.setVisibility(View.GONE);
         mobile.append(homeActivity, openVideo, 10);
-        mobile.append(content, homeActivity, 10);
+        mobile.append(homeDetails, homeActivity, 10);
         homeActivity.setVisibility(View.GONE);
 
-        mobile.section(content, "Quick actions", 22);
+        mobile.section(homeDetails, "Quick actions", 22);
         homeFile = mobile.shortcut(Action.FOLDER, "Choose audio file", "Sync a recording from your phone",
             this::pickAudio);
-        homeLink = mobile.shortcut(Action.SEARCH, "Search a song", "Find any song by name or artist and sync",
-            this::askForSongSearch);
         View audioSetup = mobile.shortcut(Action.OUTPUT, "Audio setup", "Output, audio quality and calibration",
             () -> mobile.show(Tab.SETTINGS));
-        mobile.append(content, homeFile, 8);
-        mobile.append(content, homeLink, 8);
-        mobile.append(content, audioSetup, 8);
+        mobile.append(homeDetails, homeFile, 8);
+        mobile.append(homeDetails, audioSetup, 8);
     }
 
     private void buildPlayerScreen() {
@@ -610,6 +626,8 @@ public final class MainActivity extends Activity {
         buildLyricsPanel(media);
         mobile.append(content, media, 0);
 
+        playerTrackDetails = mobile.column();
+        mobile.append(content, playerTrackDetails, 0);
         LinearLayout track = mobile.row();
         LinearLayout trackLabels = mobile.column();
         playerTitle = mobile.caption(NO_RECORDING, 27, Color.WHITE);
@@ -628,23 +646,23 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams moreParams = new LinearLayout.LayoutParams(mobile.dp(48), mobile.dp(48));
         moreParams.setMarginStart(mobile.dp(16));
         track.addView(playerMore, moreParams);
-        mobile.append(content, track, 8);
+        mobile.append(playerTrackDetails, track, 8);
         mobile.setPlayerDragAreas(playerArtSpace, trackLabels);
 
         status = mobile.caption(PLAYER_IDLE, 14, MobileUi.MUTED);
-        mobile.append(content, status, 8);
+        mobile.append(playerTrackDetails, status, 8);
 
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setProgressTintList(ColorStateList.valueOf(Color.WHITE));
         progress.setProgressBackgroundTintList(ColorStateList.valueOf(0x65ffffff));
         progress.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        mobile.append(content, progress, 12);
+        mobile.append(playerTrackDetails, progress, 12);
         position = mobile.caption("0:00", 13, MobileUi.MUTED);
         remaining = mobile.caption("−0:00", 13, MobileUi.MUTED);
         remaining.setGravity(Gravity.END);
         playerOffset = mobile.caption("", 12, Color.WHITE);
         playerOffset.setGravity(Gravity.CENTER);
-        mobile.actions(content, 3, position, playerOffset, remaining);
+        mobile.actions(playerTrackDetails, 3, position, playerOffset, remaining);
 
         LinearLayout footer = mobile.playerFooter();
         listen = mobile.actionButton("Listen", Action.PLAY, 22, true, this::toggleListening);
@@ -789,28 +807,30 @@ public final class MainActivity extends Activity {
         lyricsHeader = mobile.caption("Lyrics", 13, MobileUi.ACCENT);
         lyricsHeader.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         headerRow.addView(lyricsHeader, new LinearLayout.LayoutParams(0, -2, 1));
-        lyricsSubtitleToggle = mobile.button("Subtitles: EN · ON", false, this::toggleSubtitles);
+        lyricsSubtitleToggle = mobile.button("Original only", false, this::chooseLyricGuide);
         lyricsSubtitleToggle.setTextSize(12);
         lyricsSubtitleToggle.setPadding(mobile.dp(10), mobile.dp(4), mobile.dp(10), mobile.dp(4));
-        updateSubtitleControl();
         lyricsSubtitleToggle.setVisibility(View.GONE);
         headerRow.addView(lyricsSubtitleToggle, new LinearLayout.LayoutParams(-2, -2));
         mobile.append(lyricsCard, headerRow, 0);
 
-        lyricsPrev = mobile.caption("", 20, MobileUi.MUTED);
-        lyricsCurrent = mobile.caption("", 30, Color.WHITE);
+        lyricRows = mobile.column();
+        mobile.append(lyricsCard, lyricRows, 8);
+        lyricsPrev = mobile.caption("", 24, 0x99ffffff);
+        lyricsCurrent = new LyricSweepView(this);
         lyricsCurrent.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        lyricsSubtitle = mobile.caption("", 16, 0xffffb8c6);
-        lyricsSubtitle.setTypeface(Typeface.DEFAULT, Typeface.ITALIC);
-        lyricsNext1 = mobile.caption("", 23, MobileUi.MUTED);
-        lyricsNext2 = mobile.caption("", 21, MobileUi.MUTED);
+        lyricsSubtitle = mobile.caption("", 18, 0xffe5dfe6);
+        lyricsSubtitle.setTypeface(Typeface.DEFAULT, Typeface.NORMAL);
+        lyricsNext1 = mobile.caption("", 27, 0xa8ffffff);
+        lyricsNext2 = mobile.caption("", 25, 0x88ffffff);
         for (TextView line : new TextView[] {lyricsPrev, lyricsCurrent, lyricsSubtitle, lyricsNext1, lyricsNext2}) {
             if (line != lyricsCurrent) {
-                line.setMaxLines(line == lyricsSubtitle ? 3 : 3);
+                if (line != lyricsSubtitle) line.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+                line.setMaxLines(line == lyricsSubtitle ? 6 : 5);
                 line.setEllipsize(TextUtils.TruncateAt.END);
             }
             line.setVisibility(View.GONE);
-            mobile.append(lyricsCard, line, line == lyricsSubtitle ? 4 : 9);
+            mobile.append(lyricRows, line, line == lyricsSubtitle ? 2 : 12);
         }
         lyricsPlain = mobile.caption("", 19, Color.WHITE);
         lyricsPlainScroll = new ScrollView(this) {
@@ -846,7 +866,7 @@ public final class MainActivity extends Activity {
         mobile.section(content, "Add audio", 20);
         choose = mobile.button("Choose audio file", true, this::pickAudio);
         mobile.append(content, choose, 8);
-        audioLink = mobile.button("Search a song", false, this::askForSongSearch);
+        audioLink = mobile.button("Search a song", false, songSearch::openFromLibrary);
         mobile.append(content, audioLink, 8);
         viewLookup = mobile.button("View online activity", false, () -> mobile.show(Tab.IDENTIFY));
         viewLookup.setVisibility(View.GONE);
@@ -928,7 +948,7 @@ public final class MainActivity extends Activity {
         homeActivity.setVisibility(TextUtils.equals(message, PLAYER_IDLE)
             && onlineResult.getVisibility() != View.VISIBLE ? View.GONE : View.VISIBLE);
         homeFile.setEnabled(active == null);
-        homeLink.setEnabled(!calibrating);
+        songSearch.setEnabled(!calibrating);
         if (calibrating) showCalibrationStatus(message);
         setTextIfChanged(libraryRecording, selectedRecordingName);
         boolean lookingUp = active != null && active.file == null && !calibrating;
@@ -1032,6 +1052,7 @@ public final class MainActivity extends Activity {
     protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putString(UI_TAB, mobile.navigationTab().name());
+        songSearch.save(state);
     }
 
     @Override
@@ -1041,6 +1062,7 @@ public final class MainActivity extends Activity {
             else if (timingPanel.getVisibility() == View.VISIBLE) toggleTimingPanel();
             else mobile.dismissPlayer();
         } else if (mobile.currentTab() == Tab.IDENTIFY) {
+            if (songSearch.handleBack()) return;
             if (session != null && !calibrating) moveTaskToBack(true);
             else super.onBackPressed();
         } else mobile.show(Tab.IDENTIFY);
@@ -1091,7 +1113,7 @@ public final class MainActivity extends Activity {
             }
             identifyArtwork.setActive(session != null && session.file == null && !calibrating
                 && mobile.currentTab() == Tab.IDENTIFY);
-            int nextDelayMs = (mobile.currentTab() == Tab.PLAYER && (lyricsVisible || showingVisualizer))
+            int nextDelayMs = (mobile.currentTab() == Tab.PLAYER && (showingVisualizer || (lyricsVisible && activeLyrics != null && activeLyrics.hasSynced())))
                 ? 55
                 : 250;
             ui.postDelayed(this, nextDelayMs);
@@ -1168,16 +1190,54 @@ public final class MainActivity extends Activity {
         return 128;
     }
 
-    private void toggleSubtitles() {
-        subtitlesEnabled = !subtitlesEnabled;
-        updateSubtitleControl();
-        renderLyricsNow();
+    private void chooseLyricGuide() {
+        PopupMenu menu = new PopupMenu(this, lyricsSubtitleToggle);
+        if (canRead) menu.getMenu().add(1, PRONUNCIATION, 0, "Pronunciation");
+        if (canTranslate) menu.getMenu().add(1, TRANSLATION, 1, "English translation");
+        menu.getMenu().add(1, ORIGINAL, 2, "Original only");
+        menu.getMenu().setGroupCheckable(1, true, true);
+        menu.getMenu().findItem(activeGuide).setChecked(true);
+        menu.setOnMenuItemClickListener(item -> {
+            preferredGuide = item.getItemId();
+            prefs().edit().putInt("lyric_guide", preferredGuide).apply();
+            updateGuideChoice();
+            renderLyricsNow();
+            return true;
+        });
+        menu.show();
     }
 
-    private void updateSubtitleControl() {
-        lyricsSubtitleToggle.setText(subtitlesEnabled ? "Subtitles: EN · ON" : "Subtitles: EN · OFF");
-        lyricsSubtitleToggle.setContentDescription(
-            subtitlesEnabled ? "Turn English subtitles off" : "Turn English subtitles on");
+    private void updateLyricGuides(LyricsService.Lyrics lyrics, LyricsService.Translation translation) {
+        if (lyrics == guideLyrics && translation == guideTranslation) return;
+        if (lyrics != guideLyrics) {
+            canRead = false;
+            if (lyrics != null && !lyrics.instrumental) {
+                if (lyrics.hasSynced()) {
+                    for (LyricsService.Line line : lyrics.synced) {
+                        if (!readings.of(line.text).isEmpty()) { canRead = true; break; }
+                    }
+                } else {
+                    for (String line : lyrics.plain.split("\\n")) {
+                        if (!readings.of(line).isEmpty()) { canRead = true; break; }
+                    }
+                }
+            }
+        }
+        guideLyrics = lyrics;
+        guideTranslation = translation;
+        canTranslate = lyrics != null && translation != null && (lyrics.hasSynced()
+            ? !translation.syncedLines.isEmpty() : !translation.plainText.isEmpty() || !translation.plainTranslatedLines.isEmpty());
+        updateGuideChoice();
+    }
+
+    private void updateGuideChoice() {
+        activeGuide = preferredGuide;
+        if (activeGuide == PRONUNCIATION && !canRead) activeGuide = canTranslate ? TRANSLATION : ORIGINAL;
+        if (activeGuide == TRANSLATION && !canTranslate) activeGuide = canRead ? PRONUNCIATION : ORIGINAL;
+        String label = activeGuide == PRONUNCIATION ? "Pronunciation" : activeGuide == TRANSLATION ? "English translation" : "Original only";
+        lyricsSubtitleToggle.setText(label + " ▾");
+        lyricsSubtitleToggle.setContentDescription("Lyric guide, " + label + ". Change guide");
+        lyricsSubtitleToggle.setVisibility(canRead || canTranslate ? View.VISIBLE : View.GONE);
     }
 
     private void resetDisplayedTime() {
@@ -1195,10 +1255,14 @@ public final class MainActivity extends Activity {
     private void setLyricsVisible(boolean visible) {
         if (lyricsVisible == visible) return;
         lyricsVisible = visible;
+        if (!visible) clearLyricCue();
         lyricsToggle.setSelected(lyricsVisible);
         lyricsToggle.setContentDescription(lyricsVisible ? "Hide lyrics" : "Show lyrics");
         lyricsCard.setVisibility(lyricsVisible ? View.VISIBLE : View.GONE);
         playerArtSpace.setVisibility(lyricsVisible ? View.GONE : View.VISIBLE);
+        playerTrackDetails.setVisibility(visible ? View.GONE : View.VISIBLE);
+        mobile.setPlayerDragAreas(visible ? lyricRows : playerArtSpace, (View) playerTitle.getParent());
+        if (!visible) { lyricClockSession = null; lastLyricPosition = -1; }
         mobile.setLyricsShowing(lyricsVisible);
         if (lyricsVisible) {
             setTimingPanelVisible(false);
@@ -1376,9 +1440,14 @@ public final class MainActivity extends Activity {
                 active.shazamOffsetSec * 1000.0 + (System.nanoTime() - active.shazamClipStartNs) / 1_000_000.0);
         }
 
-        if (lyricsSubtitleToggle != null) {
-            boolean hasSub = translation != null && (!translation.syncedLines.isEmpty() || !translation.plainText.isEmpty());
-            lyricsSubtitleToggle.setVisibility(hasSub ? View.VISIBLE : View.GONE);
+        if (active != null && active == lyricClockSession && (active.paused || active.sourcePaused)
+            && lastLyricPosition >= 0) posMs = lastLyricPosition;
+        lyricClockSession = active;
+        lastLyricPosition = posMs;
+        updateLyricGuides(lyrics, translation);
+
+        if (lyrics == null || lyrics.instrumental || !lyrics.hasSynced() || posMs < 0 || "loading".equals(lyricsStatusText)) {
+            clearLyricCue();
         }
 
         if ("loading".equals(lyricsStatusText)) {
@@ -1408,83 +1477,87 @@ public final class MainActivity extends Activity {
             List<LyricsService.Line> lines = lyrics.synced;
             if (posMs < 0) {
                 setLyricLines("", "Waiting for sync…", null,
-                    lines.size() > 0 ? lines.get(0).text : "",
-                    lines.size() > 1 ? lines.get(1).text : "");
+                    lines.size() > 0 ? formatSyncedLineWithSub(lines.get(0).text, 0, translation) : "",
+                    lines.size() > 1 ? formatSyncedLineWithSub(lines.get(1).text, 1, translation) : "");
             } else {
                 int idx = lyrics.activeIndexAt(posMs);
-                boolean showSubs = subtitlesEnabled && translation != null && !translation.syncedLines.isEmpty();
-                CharSequence prev = idx > 0
-                    ? formatSyncedLineWithSub(lines.get(idx - 1).text, idx - 1, translation, showSubs) : "";
-                String cur = idx >= 0 ? lines.get(idx).text : "♪";
-                CharSequence styledCur = cur;
-                if (idx >= 0 && cur.length() > 0 && !"♪".equals(cur)) {
-                    LyricsService.WordSpan span = lyrics.wordHighlightAt(idx, posMs);
-                    SpannableString ss = new SpannableString(cur);
-                    int activeStart = Math.max(0, Math.min(cur.length(), span.activeStart));
-                    int activeEnd = Math.max(activeStart, Math.min(cur.length(), span.activeEnd));
-                    if (activeStart > 0) {
-                        ss.setSpan(new ForegroundColorSpan(Color.WHITE), 0, activeStart, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                boolean changed = displayedLyrics != lyrics || idx != displayedLyricIndex
+                    || displayedTranslation != translation || displayedGuide != activeGuide;
+                if (changed) {
+                    boolean advance = displayedLyrics == lyrics && idx == displayedLyricIndex + 1;
+                    int travel = lyricsNext1.getTop() - lyricsCurrent.getTop();
+                    String cur = idx >= 0 ? lines.get(idx).text : "♪";
+                    CharSequence prev = idx > 0 ? formatSyncedLineWithSub(lines.get(idx - 1).text, idx - 1, translation) : "";
+                    CharSequence n1 = idx + 1 < lines.size() ? formatSyncedLineWithSub(lines.get(idx + 1).text, idx + 1, translation) : "";
+                    CharSequence n2 = idx + 2 < lines.size() ? formatSyncedLineWithSub(lines.get(idx + 2).text, idx + 2, translation) : "";
+                    setLyricLines(prev, cur, readingAndTranslation(cur, idx, translation), n1, n2);
+                    displayedLyrics = lyrics;
+                    displayedTranslation = translation;
+                    displayedLyricIndex = idx;
+                    displayedGuide = activeGuide;
+                    lyricRows.animate().cancel();
+                    lyricRows.setTranslationY(0f);
+                    if (advance && mobile.motionEnabled() && travel > 0 && mobile.currentTab() == Tab.PLAYER) {
+                        lyricRows.setTranslationY(Math.min(travel, mobile.dp(48)));
+                        lyricRows.animate().translationY(0f).setDuration(260)
+                            .setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
                     }
-                    if (activeEnd > activeStart) {
-                        ss.setSpan(new ForegroundColorSpan(0xffffe066), activeStart, activeEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                        ss.setSpan(new BackgroundColorSpan(0x52ff5474), activeStart, activeEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                    }
-                    if (activeEnd < cur.length()) {
-                        ss.setSpan(new ForegroundColorSpan(0x52ffffff), activeEnd, cur.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                    }
-                    styledCur = ss;
                 }
-                String sub = "";
-                if (showSubs && idx >= 0 && idx < translation.syncedLines.size()) {
-                    sub = translation.syncedLines.get(idx);
-                    if (sub.equalsIgnoreCase(cur.trim())) sub = "";
-                }
-                CharSequence n1 = idx + 1 < lines.size()
-                    ? formatSyncedLineWithSub(lines.get(idx + 1).text, idx + 1, translation, showSubs) : "";
-                CharSequence n2 = (!showSubs && idx + 2 < lines.size()) ? lines.get(idx + 2).text : "";
-                setLyricLines(prev, styledCur, sub, n1, n2);
+                boolean playing = active == null || (!active.paused && !active.sourcePaused);
+                float rate = playing ? (started && activePlayer != null ? activePlayer.currentSpeed : 1f) : 0f;
+                lyricsCurrent.follow(idx < 0 || "♪".equals(lines.get(idx).text) ? null : lyrics.cueAt(idx), posMs, rate);
                 logLyricsSyncSample(active, activePlayer, lyrics, posMs, audioDurMs, idx);
             }
             return;
         }
         setLyricLines("", "", null, "", "");
-        CharSequence plainDisplay = buildInterleavedPlainLyrics(lyrics, translation);
-        if (!TextUtils.equals(lyricsPlain.getText(), plainDisplay.toString())) {
-            lyricsPlain.setText(plainDisplay);
+        if (plainLyrics != lyrics || plainTranslation != translation || plainGuide != activeGuide) {
+            lyricsPlain.setText(buildInterleavedPlainLyrics(lyrics, translation));
             lyricsPlainScroll.scrollTo(0, 0);
+            plainLyrics = lyrics;
+            plainTranslation = translation;
+            plainGuide = activeGuide;
         }
         lyricsPlainScroll.setVisibility(View.VISIBLE);
     }
 
-    private static CharSequence formatSyncedLineWithSub(
-        String orig, int lineIdx, LyricsService.Translation tr, boolean showSubs
+    private CharSequence formatSyncedLineWithSub(
+        String orig, int lineIdx, LyricsService.Translation tr
     ) {
-        if (!showSubs || orig == null || orig.isEmpty() || "♪".equals(orig)
-            || tr == null || lineIdx < 0 || lineIdx >= tr.syncedLines.size()) {
-            return orig == null ? "" : orig;
-        }
-        String sub = tr.syncedLines.get(lineIdx).trim();
-        if (sub.isEmpty() || sub.equalsIgnoreCase(orig.trim())) {
-            return orig;
-        }
+        String sub = readingAndTranslation(orig, lineIdx, tr);
+        if (sub.isEmpty()) return orig;
         SpannableStringBuilder ssb = new SpannableStringBuilder(orig);
         int subStart = ssb.length() + 1;
         ssb.append('\n').append(sub);
         ssb.setSpan(new RelativeSizeSpan(0.76f), subStart, ssb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        ssb.setSpan(new ForegroundColorSpan(0xd8ffb8c6), subStart, ssb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        ssb.setSpan(new ForegroundColorSpan(0x99ffffff), subStart, ssb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         return ssb;
+    }
+
+    private String readingAndTranslation(String text, int index, LyricsService.Translation tr) {
+        if (activeGuide == PRONUNCIATION) return readings.of(text);
+        if (activeGuide != TRANSLATION || tr == null || index < 0 || index >= tr.syncedLines.size()) return "";
+        String line = tr.syncedLines.get(index).trim();
+        return line.equalsIgnoreCase(text) ? "" : line;
+    }
+
+    private void clearLyricCue() {
+        if (displayedLyrics != null) {
+            displayedLyrics = null;
+            lyricsCurrent.follow(null, 0, 0);
+            lyricRows.animate().cancel();
+            lyricRows.setTranslationY(0f);
+        }
     }
 
     private CharSequence buildInterleavedPlainLyrics(
         LyricsService.Lyrics lyrics, LyricsService.Translation translation
     ) {
-        if (!subtitlesEnabled || translation == null) {
-            return lyrics.plain;
-        }
-        List<String> trLines = translation.plainTranslatedLines;
-        if (trLines.isEmpty()) {
-            if (translation.plainText.isEmpty()) return lyrics.plain;
-            trLines = Arrays.asList(translation.plainText.replace("\r\n", "\n").replace('\r', '\n').split("\n", -1));
+        if (activeGuide == ORIGINAL) return lyrics.plain;
+        List<String> trLines = Collections.emptyList();
+        if (activeGuide == TRANSLATION && translation != null) {
+            trLines = translation.plainTranslatedLines;
+            if (trLines.isEmpty()) trLines = Arrays.asList(translation.plainText.replace("\r\n", "\n").replace('\r', '\n').split("\n", -1));
         }
         String[] origLines = lyrics.plain.replace("\r\n", "\n").replace('\r', '\n').split("\n", -1);
         SpannableStringBuilder out = new SpannableStringBuilder();
@@ -1497,12 +1570,12 @@ public final class MainActivity extends Activity {
             }
             if (out.length() > 0) out.append('\n');
             out.append(orig);
-            String tr = i < trLines.size() ? trLines.get(i).trim() : "";
+            String tr = activeGuide == PRONUNCIATION ? readings.of(orig) : i < trLines.size() ? trLines.get(i).trim() : "";
             if (!tr.isEmpty() && !tr.equalsIgnoreCase(orig)) {
                 int subStart = out.length() + 1;
                 out.append('\n').append(tr);
                 out.setSpan(new RelativeSizeSpan(0.84f), subStart, out.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                out.setSpan(new ForegroundColorSpan(0xffffb8c6), subStart, out.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                out.setSpan(new ForegroundColorSpan(0xffd6ced7), subStart, out.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             }
         }
         return out;
@@ -1512,17 +1585,7 @@ public final class MainActivity extends Activity {
         CharSequence prev, CharSequence current, String subtitle, CharSequence next1, CharSequence next2
     ) {
         setLineView(lyricsPrev, prev);
-        boolean lineTextChanged = !TextUtils.equals(lyricsCurrent.getText(), current == null ? "" : current.toString());
-        boolean becameVisible = current != null && current.length() > 0 && lyricsCurrent.getVisibility() != View.VISIBLE;
-        if (current == null || current.length() == 0) {
-            lyricsCurrent.setVisibility(View.GONE);
-        } else {
-            lyricsCurrent.setText(current);
-            lyricsCurrent.setVisibility(View.VISIBLE);
-            if ((lineTextChanged || becameVisible) && mobile.currentTab() == Tab.PLAYER) {
-                mobile.enter(lyricsCurrent, 5, 150);
-            }
-        }
+        setLineView(lyricsCurrent, current);
         setLineView(lyricsSubtitle, subtitle);
         setLineView(lyricsNext1, next1);
         setLineView(lyricsNext2, next2);
@@ -1653,7 +1716,7 @@ public final class MainActivity extends Activity {
         return changed;
     }
 
-    private static String clock(int milliseconds) {
+    static String clock(int milliseconds) {
         int seconds = Math.max(0, milliseconds / 1000);
         return String.format(Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60);
     }
@@ -2744,99 +2807,8 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void askForSongSearch() {
-        if (calibrating) return;
-        LinearLayout body = mobile.column();
-        body.setPadding(mobile.dp(20), mobile.dp(8), mobile.dp(20), mobile.dp(4));
-
-        LinearLayout searchRow = mobile.row();
-        EditText input = new EditText(this);
-        input.setSingleLine();
-        input.setHint("Song name or artist");
-        input.setTextColor(Color.WHITE);
-        input.setHintTextColor(MobileUi.MUTED);
-        input.setInputType(InputType.TYPE_CLASS_TEXT);
-        searchRow.addView(input, new LinearLayout.LayoutParams(0, -2, 1));
-        Button searchBtn = mobile.button("Search", true, () -> { });
-        LinearLayout.LayoutParams btnParams = new LinearLayout.LayoutParams(-2, -2);
-        btnParams.setMarginStart(mobile.dp(8));
-        searchRow.addView(searchBtn, btnParams);
-        body.addView(searchRow, new LinearLayout.LayoutParams(-1, -2));
-
-        TextView searchStatus = mobile.caption("Search any song by title or artist, then tap to sync.", 13, MobileUi.MUTED);
-        mobile.append(body, searchStatus, 10);
-
-        ScrollView resultsScroll = new ScrollView(this) {
-            @Override
-            protected void onMeasure(int widthSpec, int heightSpec) {
-                super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(mobile.dp(290), MeasureSpec.AT_MOST));
-            }
-        };
-        LinearLayout resultsList = mobile.column();
-        resultsScroll.addView(resultsList);
-        mobile.append(body, resultsScroll, 6);
-
-        AlertDialog dialog = new AlertDialog.Builder(this)
-            .setTitle("Search a song")
-            .setView(body)
-            .setNegativeButton("Cancel", null)
-            .create();
-
-        final int[] searchSeq = {0};
-        Runnable runSearch = () -> {
-            String query = input.getText().toString().trim();
-            if (query.isEmpty()) {
-                input.setError("Enter a song title or artist.");
-                return;
-            }
-            int seq = ++searchSeq[0];
-            searchBtn.setEnabled(false);
-            searchStatus.setText("Searching “" + query + "”…");
-            resultsList.removeAllViews();
-            Thread t = new Thread(() -> {
-                try {
-                    List<OnlineService.SearchResult> matches = OnlineService.searchTracks(query);
-                    ui.post(() -> {
-                        if (isDestroyed() || seq != searchSeq[0]) return;
-                        searchBtn.setEnabled(true);
-                        resultsList.removeAllViews();
-                        if (matches.isEmpty()) {
-                            searchStatus.setText("No matching songs found. Try another search.");
-                            return;
-                        }
-                        searchStatus.setText("Tap a song to download and sync:");
-                        for (OnlineService.SearchResult item : matches) {
-                            String meta = item.track.artist
-                                + (item.durationMs > 0 ? " · " + clock(item.durationMs) : "");
-                            LinearLayout tile = mobile.shortcut(Action.PLAY, item.track.title, meta, () -> {
-                                dialog.dismiss();
-                                syncSearchedTrack(item.track, item.durationMs);
-                            });
-                            mobile.append(resultsList, tile, 6);
-                        }
-                    });
-                } catch (IOException | RuntimeException error) {
-                    ui.post(() -> {
-                        if (isDestroyed() || seq != searchSeq[0]) return;
-                        searchBtn.setEnabled(true);
-                        searchStatus.setText("Search failed. Check your connection and try again.");
-                    });
-                }
-            }, "song-sync search");
-            t.setDaemon(true);
-            t.start();
-        };
-        searchBtn.setOnClickListener(v -> runSearch.run());
-        input.setOnEditorActionListener((v, actionId, event) -> {
-            runSearch.run();
-            return true;
-        });
-        dialog.show();
-    }
-
     private void syncSearchedTrack(OnlineService.Track picked, int durationMs) {
-        if (picked == null) return;
-        if (session != null) finishSession("Switching song…");
+        if (picked == null || calibrating) return;
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             pendingSearchTrack = picked;
             pendingSearchDurationMs = durationMs;
@@ -2849,6 +2821,7 @@ public final class MainActivity extends Activity {
         File cachedFile = cachedDownloadedFile;
         boolean sameCached = cachedTrack != null && picked.sameSong(cachedTrack)
             && cachedFile != null && cachedFile.isFile() && cachedFile.length() > 0;
+        if (session != null) finishSession("Switching song…");
         showTrack(picked);
         showTrackLabel(picked.displayName());
         fetchOnlineCover(picked.artwork);
@@ -5433,6 +5406,7 @@ public final class MainActivity extends Activity {
         }
         // Keep posted download cleanup callbacks, which discard results of cancelled sessions.
         ui.removeCallbacks(progressTick);
+        songSearch.destroy();
         if (isFinishing()) clearDownload();
         logWriter.shutdown();
         try {

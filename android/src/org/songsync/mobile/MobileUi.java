@@ -62,7 +62,7 @@ final class MobileUi {
     }
 
     enum Action {
-        PLAY, STOP, IDENTIFY, SEARCH, LYRICS, OUTPUT, TIMING, MORE, FOLDER, LINK, COLLAPSE
+        PLAY, STOP, IDENTIFY, SEARCH, CLEAR, LYRICS, OUTPUT, TIMING, MORE, FOLDER, LINK, COLLAPSE
     }
 
     private static final List<Tab> NAVIGATION_TABS = Arrays.asList(Tab.IDENTIFY, Tab.LIBRARY, Tab.SETTINGS);
@@ -79,6 +79,10 @@ final class MobileUi {
     private View playerTitleArea;
     private final FrameLayout pages;
     private final LinearLayout navigation;
+    private final View navigationDivider;
+    private TextView homeBrand;
+    private TextView homeTitle;
+    private boolean compactKeyboard;
     private final EnumMap<Tab, ScrollView> screens = new EnumMap<>(Tab.class);
     private final EnumMap<Tab, LinearLayout> tabs = new EnumMap<>(Tab.class);
     private final LinearLayout miniPlayer;
@@ -89,6 +93,7 @@ final class MobileUi {
     private final Button miniSync;
     private Bitmap currentCover;
     private Tab current = Tab.IDENTIFY;
+    Runnable onLeaveHome;
     private boolean miniAvailable;
     private boolean playerOpen;
     private boolean visualizerActive;
@@ -108,11 +113,14 @@ final class MobileUi {
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             if (Build.VERSION.SDK_INT >= 30) {
                 android.graphics.Insets bars = insets.getInsets(
-                    android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.displayCutout());
-                applyInsets(bars.left, bars.top, bars.right, bars.bottom);
+                    android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.displayCutout()
+                        | android.view.WindowInsets.Type.ime());
+                applyInsets(bars.left, bars.top, bars.right, bars.bottom,
+                    insets.isVisible(android.view.WindowInsets.Type.ime()));
             } else {
                 applyInsets(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
-                    insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+                    insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom(),
+                    insets.getSystemWindowInsetBottom() > insets.getStableInsetBottom() + dp(80));
             }
             return insets;
         });
@@ -162,9 +170,9 @@ final class MobileUi {
         base.addView(miniPlayer, miniParams);
         miniPlayer.setVisibility(View.GONE);
 
-        View divider = new View(activity);
-        divider.setBackgroundColor(BORDER);
-        base.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
+        navigationDivider = new View(activity);
+        navigationDivider.setBackgroundColor(BORDER);
+        base.addView(navigationDivider, new LinearLayout.LayoutParams(-1, dp(1)));
         navigation = row();
         navigation.setPadding(dp(8), dp(4), dp(8), dp(4));
         base.addView(navigation, new LinearLayout.LayoutParams(-1, -2));
@@ -186,7 +194,19 @@ final class MobileUi {
         activity.setContentView(root);
     }
 
-    private void applyInsets(int left, int top, int right, int bottom) {
+    private void applyInsets(int left, int top, int right, int bottom, boolean keyboard) {
+        int height = root.getHeight();
+        if (height == 0) height = dp(activity.getResources().getConfiguration().screenHeightDp);
+        boolean compact = keyboard && height - top - bottom < dp(400);
+        if (compactKeyboard != compact) {
+            compactKeyboard = compact;
+            int visibility = compact ? View.GONE : View.VISIBLE;
+            navigation.setVisibility(visibility);
+            navigationDivider.setVisibility(visibility);
+            miniPlayer.setVisibility(!compact && miniAvailable ? View.VISIBLE : View.GONE);
+            if (homeBrand != null) homeBrand.setVisibility(visibility);
+            if (homeTitle != null) homeTitle.setVisibility(visibility);
+        }
         base.setPadding(left, top, right, bottom);
         playerSheet.setPadding(left, top, right, bottom);
     }
@@ -206,6 +226,7 @@ final class MobileUi {
         if (tab == Tab.IDENTIFY) {
             TextView brand = caption("Song Sync", 15, ACCENT);
             brand.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            homeBrand = brand;
             append(content, brand, 0);
         }
         if (tab == Tab.PLAYER) {
@@ -217,6 +238,7 @@ final class MobileUi {
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         title.setLetterSpacing(-0.035f);
         if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
+        if (tab == Tab.IDENTIFY) homeTitle = title;
         append(content, title, 2);
         pages.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
         screens.put(tab, scroll);
@@ -227,7 +249,12 @@ final class MobileUi {
         tabView.setMinimumHeight(dp(52));
         tabView.setFocusable(true);
         tabView.setContentDescription(tab.label);
-        tabView.setOnClickListener(view -> show(tab));
+        tabView.setOnClickListener(view -> {
+            if (current == tab && !playerOpen) {
+                if (motionEnabled()) scroll.smoothScrollTo(0, 0);
+                else scroll.scrollTo(0, 0);
+            } else show(tab);
+        });
         Icon icon = new Icon(tab, MUTED);
         tabView.addView(icon, new LinearLayout.LayoutParams(dp(23), dp(23)));
         TextView tabTitle = caption(tab.label, 11, MUTED);
@@ -290,6 +317,7 @@ final class MobileUi {
     }
 
     private void show(Tab selected, int horizontalDirection) {
+        if (current == Tab.IDENTIFY && selected != Tab.IDENTIFY && onLeaveHome != null) onLeaveHome.run();
         if (selected == Tab.PLAYER) {
             presentPlayer();
             return;
@@ -395,8 +423,8 @@ final class MobileUi {
         miniTitle.setText(title);
         miniStatus.setText(status);
         miniOpen.setContentDescription("Open Now Playing. " + title + ". " + status);
-        boolean appeared = available && miniPlayer.getVisibility() != View.VISIBLE;
-        miniPlayer.setVisibility(available ? View.VISIBLE : View.GONE);
+        boolean appeared = available && !compactKeyboard && miniPlayer.getVisibility() != View.VISIBLE;
+        miniPlayer.setVisibility(available && !compactKeyboard ? View.VISIBLE : View.GONE);
         if (appeared && !playerOpen) enter(miniPlayer, 10, 180);
     }
 
@@ -812,7 +840,7 @@ final class MobileUi {
         }
     }
 
-    private static final class ActionDrawable extends Drawable {
+    static final class ActionDrawable extends Drawable {
         private final Action action;
         private final int size;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -859,6 +887,10 @@ final class MobileUi {
                 case SEARCH:
                     canvas.drawCircle(10.5f, 10.5f, 6.2f, paint);
                     canvas.drawLine(15.2f, 15.2f, 20.5f, 20.5f, paint);
+                    break;
+                case CLEAR:
+                    canvas.drawLine(6, 6, 18, 18, paint);
+                    canvas.drawLine(18, 6, 6, 18, paint);
                     break;
                 case LYRICS:
                     canvas.drawRoundRect(3, 4, 21, 18, 3, 3, paint);
@@ -1029,7 +1061,7 @@ final class MobileUi {
             canvas.drawColor(tone);
             if (cover != null) {
                 canvas.drawBitmap(cover, source, target, paint);
-            } else {
+            } else if (lyricsShade == 0) {
                 drawAudioVisualizer(canvas, getWidth(), getHeight());
             }
             paint.setShader(fade);
@@ -1112,7 +1144,7 @@ final class MobileUi {
         }
     }
 
-    private GradientDrawable surface(int fill, int stroke, int radius) {
+    GradientDrawable surface(int fill, int stroke, int radius) {
         GradientDrawable shape = new GradientDrawable();
         shape.setColor(fill);
         shape.setCornerRadius(dp(radius));
@@ -1126,7 +1158,7 @@ final class MobileUi {
         return shape;
     }
 
-    private RippleDrawable ripple(int fill, int stroke, int radius) {
+    RippleDrawable ripple(int fill, int stroke, int radius) {
         return new RippleDrawable(ColorStateList.valueOf(0x32ffffff), surface(fill, stroke, radius),
             surface(Color.WHITE, TRANSPARENT, radius));
     }

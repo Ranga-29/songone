@@ -77,7 +77,9 @@ def validate_downloaded_file(
     return IntegrityReport(True, fmt, size, file_sha256(path), None)
 
 
-def validate_decoded_duration(decoded_s: float, expected_s: float | None) -> tuple[bool, str | None]:
+def validate_decoded_duration(
+    decoded_s: float, expected_s: float | None
+) -> tuple[bool, str | None]:
     """Detect truncated or anomalously stretched/duplicated streams vs metadata duration."""
     if decoded_s < 6.0:
         return False, "duration_too_short"

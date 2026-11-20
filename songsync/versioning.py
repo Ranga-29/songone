@@ -40,7 +40,9 @@ _LYRIC_RE = re.compile(r"\b(?:lyric|lyrics|lyrical)\b")
 _MUSIC_VIDEO_RE = re.compile(
     r"\b(?:official music video|official video|music video|hd video|4k video)\b"
 )
-_STUDIO_RE = re.compile(r"\b(?:official audio|full song|audio song|topic|original motion picture)\b")
+_STUDIO_RE = re.compile(
+    r"\b(?:official audio|full song|audio song|topic|original motion picture)\b"
+)
 
 
 class VersionKind(StrEnum):
@@ -170,7 +172,12 @@ def _best_section_match(
     if hint_s is not None:
         # Handle 0..35s studio/dialogue bumpers on music videos/movie uploads.
         low_s = max(0.0, hint_s - 12.0)
-        span_s = max(0.0, min(len(reference) - len(slice_audio), round((hint_s + 40.0) * sample_rate)) / sample_rate - low_s)
+        span_s = max(
+            0.0,
+            min(len(reference) - len(slice_audio), round((hint_s + 40.0) * sample_rate))
+            / sample_rate
+            - low_s,
+        )
         if span_s >= 1.0:
             center = low_s + span_s / 2.0
             local = align_microphone(
@@ -233,15 +240,25 @@ def verify_version_audio(
     """Verify via split-section audio alignment that query belongs strictly to this recording."""
     if len(query) < round(2.0 * sample_rate) or len(reference) < len(query):
         return VersionVerification(
-            False, version_kind, None, 0.0, float("inf"), 1.0,
-            "VERSION_UNVERIFIED", "insufficient_audio_length",
+            False,
+            version_kind,
+            None,
+            0.0,
+            float("inf"),
+            1.0,
+            "VERSION_UNVERIFIED",
+            "insufficient_audio_length",
         )
 
     half = len(query) // 2
     if half >= round(2.0 * sample_rate):
         dt = half / sample_rate
         cands_a = _best_section_match(
-            reference, query[:half], sample_rate, hint_s=rough_offset_s, min_correlation=min_correlation
+            reference,
+            query[:half],
+            sample_rate,
+            hint_s=rough_offset_s,
+            min_correlation=min_correlation,
         )
         cands_b = _best_section_match(
             reference,
@@ -266,20 +283,43 @@ def verify_version_audio(
             offsets = tuple(round(item[1], 3) for item in consistent_pairs[:4])
             if ambiguous:
                 return VersionVerification(
-                    True, version_kind, best_offset, round(best_score, 4), round(err_ms, 2),
-                    1.0, "VERSION_VERIFIED", "repeated_section_candidates", True, offsets,
+                    True,
+                    version_kind,
+                    best_offset,
+                    round(best_score, 4),
+                    round(err_ms, 2),
+                    1.0,
+                    "VERSION_VERIFIED",
+                    "repeated_section_candidates",
+                    True,
+                    offsets,
                 )
             return VersionVerification(
-                True, version_kind, best_offset, round(best_score, 4), round(err_ms, 2),
-                1.0, "VERSION_VERIFIED", "multi_section_aligned", False, offsets,
+                True,
+                version_kind,
+                best_offset,
+                round(best_score, 4),
+                round(err_ms, 2),
+                1.0,
+                "VERSION_VERIFIED",
+                "multi_section_aligned",
+                False,
+                offsets,
             )
 
         if cands_a and cands_b:
-            best_pair_err = min(abs((b.offset - a.offset) - dt) * 1000.0 for a in cands_a for b in cands_b)
+            best_pair_err = min(
+                abs((b.offset - a.offset) - dt) * 1000.0 for a in cands_a for b in cands_b
+            )
             return VersionVerification(
-                False, version_kind, None,
-                round(max(a.correlation for a in cands_a), 4), round(best_pair_err, 2),
-                1.0, "VERSION_MISMATCH_SECTION", "inconsistent_cut_or_inserted_section",
+                False,
+                version_kind,
+                None,
+                round(max(a.correlation for a in cands_a), 4),
+                round(best_pair_err, 2),
+                1.0,
+                "VERSION_MISMATCH_SECTION",
+                "inconsistent_cut_or_inserted_section",
             )
 
     # Single-window fallback + tempo probe before rejecting
@@ -289,21 +329,39 @@ def verify_version_audio(
     )
     if full_hit is not None:
         return VersionVerification(
-            True, version_kind, full_hit.offset, round(full_hit.correlation, 4), 0.0,
-            1.0, "VERSION_VERIFIED", "full_window_aligned",
+            True,
+            version_kind,
+            full_hit.offset,
+            round(full_hit.correlation, 4),
+            0.0,
+            1.0,
+            "VERSION_VERIFIED",
+            "full_window_aligned",
         )
 
     tempo_hit = _detect_tempo_mismatch(reference, query, sample_rate, min_correlation)
     if tempo_hit is not None:
         ratio, corr = tempo_hit
         return VersionVerification(
-            False, VersionKind.SLOWED_SPED_UP, None, round(corr, 4), float("inf"),
-            round(ratio, 3), "VERSION_MISMATCH_TEMPO", f"tempo_ratio_{ratio:.2f}x",
+            False,
+            VersionKind.SLOWED_SPED_UP,
+            None,
+            round(corr, 4),
+            float("inf"),
+            round(ratio, 3),
+            "VERSION_MISMATCH_TEMPO",
+            f"tempo_ratio_{ratio:.2f}x",
         )
 
     return VersionVerification(
-        False, version_kind, None, 0.0, float("inf"), 1.0,
-        "VERSION_MISMATCH_AUDIO", "no_matching_audio_section",
+        False,
+        version_kind,
+        None,
+        0.0,
+        float("inf"),
+        1.0,
+        "VERSION_MISMATCH_AUDIO",
+        "no_matching_audio_section",
     )
 
 
@@ -359,7 +417,11 @@ def select_best_version(
         if not ver.compatible:
             rejected.append((cand.identifier, ver.reason))
             continue
-        meta_bonus = 0.08 if kind == VersionKind.STUDIO else (-0.04 if kind == VersionKind.MUSIC_VIDEO else 0.0)
+        meta_bonus = (
+            0.08
+            if kind == VersionKind.STUDIO
+            else (-0.04 if kind == VersionKind.MUSIC_VIDEO else 0.0)
+        )
         consistency_bonus = max(0.0, 0.05 * (1.0 - min(1.0, ver.section_consistency_ms / 140.0)))
         rank_score = ver.alignment_confidence + meta_bonus + consistency_bonus
         scored.append((rank_score, cand, ver))

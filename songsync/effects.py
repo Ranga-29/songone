@@ -239,9 +239,7 @@ def evaluate_vocal_isolation_feasibility(
 
     v_mono = np.mean(vocal_ref, axis=1) if vocal_ref.ndim == 2 else vocal_ref
     b_mono = np.mean(backing_ref, axis=1) if backing_ref.ndim == 2 else backing_ref
-    v_corr = float(
-        np.dot(est, v_mono) / (np.linalg.norm(est) * np.linalg.norm(v_mono) + 1e-12)
-    )
+    v_corr = float(np.dot(est, v_mono) / (np.linalg.norm(est) * np.linalg.norm(v_mono) + 1e-12))
     b_corr = float(
         abs(np.dot(est, b_mono) / (np.linalg.norm(est) * np.linalg.norm(b_mono) + 1e-12))
     )

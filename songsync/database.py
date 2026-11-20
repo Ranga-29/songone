@@ -71,10 +71,7 @@ def _signature(settings: FingerprintSettings) -> str:
 class Database:
     def __init__(self, connection: sqlite3.Connection) -> None:
         self.connection = connection
-        cols = {
-            row[1]
-            for row in self.connection.execute("PRAGMA table_info(songs)").fetchall()
-        }
+        cols = {row[1] for row in self.connection.execute("PRAGMA table_info(songs)").fetchall()}
         self._has_v15_cols = {"version_tag", "alt_titles_json", "film_album"} <= cols
 
     @staticmethod
@@ -133,7 +130,9 @@ class Database:
         film_album: str = "",
     ) -> int:
         vtag = version_tag or classify_version(title).value
-        alts_json = json.dumps(list(dict.fromkeys(str(t).strip() for t in alt_titles if t)), ensure_ascii=False)
+        alts_json = json.dumps(
+            list(dict.fromkeys(str(t).strip() for t in alt_titles if t)), ensure_ascii=False
+        )
         if not film_album:
             _, film_album = strip_edition_text(title)
         if self._has_v15_cols:

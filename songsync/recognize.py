@@ -85,26 +85,45 @@ def recognize_with_report(
                 same_song_alt_frames.append((other_score, round(other_frame * hop_s, 3)))
             continue
         other_song = version_songs.get(sid) or db.song(sid)
-        if other_song is not None and romanized_fold(strip_edition_text(other_song.title)[0]) == base_fold and base_fold:
+        if (
+            other_song is not None
+            and romanized_fold(strip_edition_text(other_song.title)[0]) == base_fold
+            and base_fold
+        ):
             version_songs[sid] = other_song
             continue
         if other_score > other_song_runner:
             other_song_runner = other_score
 
     same_song_alt_best = same_song_alt_frames[1][0] if len(same_song_alt_frames) > 1 else 0
-    runner_up = max(other_song_runner, same_song_alt_best if len(version_songs) == 1 and other_song_runner == 0 and same_song_alt_best == 0 else other_song_runner)
+    runner_up = max(
+        other_song_runner,
+        same_song_alt_best
+        if len(version_songs) == 1 and other_song_runner == 0 and same_song_alt_best == 0
+        else other_song_runner,
+    )
 
     if score < settings.min_hashes:
         return RecognitionReport(None, len(ranked), top_scores, "insufficient_hashes", quality)
     if score < settings.min_ratio * other_song_runner:
         return RecognitionReport(
-            None, len(ranked), top_scores, "insufficient_candidate_margin", quality,
+            None,
+            len(ranked),
+            top_scores,
+            "insufficient_candidate_margin",
+            quality,
             candidate_songs=tuple(version_songs.values()),
         )
-    confidence = _compute_id_confidence(score, other_song_runner, settings.min_hashes, settings.min_ratio)
+    confidence = _compute_id_confidence(
+        score, other_song_runner, settings.min_hashes, settings.min_ratio
+    )
     if confidence < settings.min_id_confidence and score < settings.min_hashes * 1.35:
         return RecognitionReport(
-            None, len(ranked), top_scores, "low_id_confidence", quality,
+            None,
+            len(ranked),
+            top_scores,
+            "low_id_confidence",
+            quality,
             candidate_songs=tuple(version_songs.values()),
         )
 

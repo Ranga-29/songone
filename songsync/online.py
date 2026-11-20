@@ -31,9 +31,7 @@ ALTERNATE_ALWAYS = re.compile(
     r"\b(?:cover|mashup|nightcore|equalizer|making video|reaction|8d audio|"
     r"stage performance|audio launch|success meet|jukebox|1 hour|teaser|promo|trailer|ringtone)\b"
 )
-ALTERNATE_CONDITIONAL_PHRASES = re.compile(
-    r"\b(?:sped up|slowed|bass boosted)\b"
-)
+ALTERNATE_CONDITIONAL_PHRASES = re.compile(r"\b(?:sped up|slowed|bass boosted)\b")
 ALTERNATE_CONDITIONAL = (
     "live",
     "concert",
@@ -234,9 +232,7 @@ def _merge_initials(name: str) -> str:
     return " ".join(out)
 
 
-def _has_forbidden_alternate(
-    extra: str, expected_words: set[str], expected_text: str = ""
-) -> bool:
+def _has_forbidden_alternate(extra: str, expected_words: set[str], expected_text: str = "") -> bool:
     if ALTERNATE_ALWAYS.search(extra):
         return True
     if any(
@@ -325,7 +321,10 @@ def _rank_videos(track: DiscoveredTrack, videos: Iterable[dict]) -> list[str]:
         )
         short_credit = any(f" {credit} " in name for credit in shortened)
         album_match = bool(
-            album and (f" {album} " in name or f" {romanized_fold(album)} " in f" {romanized_fold(name)} ")
+            album
+            and (
+                f" {album} " in name or f" {romanized_fold(album)} " in f" {romanized_fold(name)} "
+            )
         )
         verified = video.get("channel_is_verified") is True
         if not (artist_channel or exact_credit or (album_match and (short_credit or verified))):
@@ -479,13 +478,23 @@ def recognize_online_bounded(
     for idx, sec in enumerate(PROGRESSIVE_CHECK_SECONDS[: max(1, max_retries)]):
         if stop.is_set():
             return RecognitionOutcome(
-                RecognitionStatus.CANCELLED, None, attempt_id, elapsed_ms(),
-                retry_count, tuple(seen_candidates), "cancelled",
+                RecognitionStatus.CANCELLED,
+                None,
+                attempt_id,
+                elapsed_ms(),
+                retry_count,
+                tuple(seen_candidates),
+                "cancelled",
             )
         if (time.monotonic() - started) >= max_budget_s:
             return RecognitionOutcome(
-                RecognitionStatus.TIMEOUT, None, attempt_id, elapsed_ms(),
-                retry_count, tuple(seen_candidates), "budget_exhausted",
+                RecognitionStatus.TIMEOUT,
+                None,
+                attempt_id,
+                elapsed_ms(),
+                retry_count,
+                tuple(seen_candidates),
+                "budget_exhausted",
             )
         if on_stage is not None:
             on_stage(
@@ -498,8 +507,13 @@ def recognize_online_bounded(
         recording = read_seconds(sec)
         if recording is None or stop.is_set():
             return RecognitionOutcome(
-                RecognitionStatus.CANCELLED, None, attempt_id, elapsed_ms(),
-                retry_count, tuple(seen_candidates), "capture_stopped",
+                RecognitionStatus.CANCELLED,
+                None,
+                attempt_id,
+                elapsed_ms(),
+                retry_count,
+                tuple(seen_candidates),
+                "capture_stopped",
             )
         # If leading audio was quiet/unclear or a longer clip failed earlier, probe trailing slice on >=8s.
         samples = recording.samples
@@ -527,8 +541,13 @@ def recognize_online_bounded(
         retry_count += 1
         if stop.is_set():
             return RecognitionOutcome(
-                RecognitionStatus.CANCELLED, None, attempt_id, elapsed_ms(),
-                retry_count, tuple(seen_candidates), "cancelled",
+                RecognitionStatus.CANCELLED,
+                None,
+                attempt_id,
+                elapsed_ms(),
+                retry_count,
+                tuple(seen_candidates),
+                "cancelled",
             )
         if rec is not None:
             if not any(c.same_song(rec.track) for c in seen_candidates):
@@ -536,8 +555,13 @@ def recognize_online_bounded(
             agrees = tentative is not None and tentative.same_song(rec.track)
             if rec.confident or agrees:
                 return RecognitionOutcome(
-                    RecognitionStatus.MATCHED, rec.track, attempt_id, elapsed_ms(),
-                    retry_count, tuple(seen_candidates), None,
+                    RecognitionStatus.MATCHED,
+                    rec.track,
+                    attempt_id,
+                    elapsed_ms(),
+                    retry_count,
+                    tuple(seen_candidates),
+                    None,
                     1.0 if rec.confident else 0.82,
                 )
             if tentative is not None and not tentative.same_song(rec.track):
@@ -546,27 +570,52 @@ def recognize_online_bounded(
 
     if not saw_usable_audio:
         return RecognitionOutcome(
-            RecognitionStatus.POOR_AUDIO, None, attempt_id, elapsed_ms(),
-            retry_count, tuple(seen_candidates), "no_usable_audio",
+            RecognitionStatus.POOR_AUDIO,
+            None,
+            attempt_id,
+            elapsed_ms(),
+            retry_count,
+            tuple(seen_candidates),
+            "no_usable_audio",
         )
     if had_conflict:
         return RecognitionOutcome(
-            RecognitionStatus.AMBIGUOUS, None, attempt_id, elapsed_ms(),
-            retry_count, tuple(seen_candidates), "conflicting_uncorroborated_candidates",
+            RecognitionStatus.AMBIGUOUS,
+            None,
+            attempt_id,
+            elapsed_ms(),
+            retry_count,
+            tuple(seen_candidates),
+            "conflicting_uncorroborated_candidates",
         )
     if had_service_error is not None:
         return RecognitionOutcome(
-            RecognitionStatus.SERVICE_ERROR, None, attempt_id, elapsed_ms(),
-            retry_count, tuple(seen_candidates), had_service_error,
+            RecognitionStatus.SERVICE_ERROR,
+            None,
+            attempt_id,
+            elapsed_ms(),
+            retry_count,
+            tuple(seen_candidates),
+            had_service_error,
         )
     if (time.monotonic() - started) >= max_budget_s:
         return RecognitionOutcome(
-            RecognitionStatus.TIMEOUT, None, attempt_id, elapsed_ms(),
-            retry_count, tuple(seen_candidates), "timeout",
+            RecognitionStatus.TIMEOUT,
+            None,
+            attempt_id,
+            elapsed_ms(),
+            retry_count,
+            tuple(seen_candidates),
+            "timeout",
         )
     return RecognitionOutcome(
-        RecognitionStatus.NO_MATCH, None, attempt_id, elapsed_ms(),
-        retry_count, tuple(seen_candidates), "no_confident_match",
+        RecognitionStatus.NO_MATCH,
+        None,
+        attempt_id,
+        elapsed_ms(),
+        retry_count,
+        tuple(seen_candidates),
+        "no_confident_match",
     )
 
 
@@ -853,6 +902,4 @@ def fetch_mp3_parallel(
         if stop.is_set():
             worker_stop.set()
             return ""
-    raise AudioError(
-        errors[0] if errors else f"Converter on port {port} could not supply an MP3."
-    )
+    raise AudioError(errors[0] if errors else f"Converter on port {port} could not supply an MP3.")

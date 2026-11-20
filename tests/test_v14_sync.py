@@ -30,8 +30,13 @@ def _song_audio(seed: int, duration_s: float = 28.0) -> np.ndarray:
         amp = 0.08 + float(rng.random()) * 0.14
         t = np.arange(length, dtype=np.float32) / RATE
         env = 0.5 * (1.0 - np.cos(2.0 * np.pi * np.arange(length, dtype=np.float32) / length))
-        track[start : start + length] += amp * env * (
-            np.sin(2 * np.pi * freq * t) + 0.45 * np.sin(2 * np.pi * min(2600.0, 2.0 * freq) * t)
+        track[start : start + length] += (
+            amp
+            * env
+            * (
+                np.sin(2 * np.pi * freq * t)
+                + 0.45 * np.sin(2 * np.pi * min(2600.0, 2.0 * freq) * t)
+            )
         )
     track += 0.03 * np.sin(2 * np.pi * 110.0 * t_all)
     peak = float(np.max(np.abs(track)))
@@ -127,9 +132,7 @@ class _Player:
         return self.base_pos + (self.clock.now - self.started_at) if self.playing else 0.0
 
 
-def _build_fixture(
-    tmp_path: Path, *, seed: int = 11
-) -> tuple[np.ndarray, object, config.Settings]:
+def _build_fixture(tmp_path: Path, *, seed: int = 11) -> tuple[np.ndarray, object, config.Settings]:
     folder = tmp_path / f"music_{seed}"
     folder.mkdir(parents=True, exist_ok=True)
     track = _song_audio(seed, 30.0)
@@ -255,9 +258,7 @@ def test_delay_offsets_100ms_to_2000ms_recover_automatically(tmp_path: Path) -> 
         assert al_d is not None, f"Failed local wide tracking at delay={delay_ms}ms"
         obs_end_s = al_d.offset + 5.0
         align_err = sync_state.compute_alignment_error_ms(obs_end_s, out.position())
-        assert abs(abs(align_err) - delay_ms) <= 35.0, (
-            f"expected ~-{delay_ms}ms, got {align_err}"
-        )
+        assert abs(abs(align_err) - delay_ms) <= 35.0, f"expected ~-{delay_ms}ms, got {align_err}"
         assert align_err < 0.0
         detect_ms = (clock.now - t_inject) * 1000.0
 
@@ -398,10 +399,11 @@ def test_source_pause_and_resume_with_listen_loop(tmp_path: Path) -> None:
             stop.set()
         return stop.is_set()
 
-    with patch("songsync.player.RollingCapture", FakeMic), patch(
-        "songsync.player.Playback", FakePlayback
-    ), patch("songsync.player.time.perf_counter", side_effect=clock), patch.object(
-        stop, "wait", side_effect=fake_wait
+    with (
+        patch("songsync.player.RollingCapture", FakeMic),
+        patch("songsync.player.Playback", FakePlayback),
+        patch("songsync.player.time.perf_counter", side_effect=clock),
+        patch.object(stop, "wait", side_effect=fake_wait),
     ):
         player.listen(
             settings,

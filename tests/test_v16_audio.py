@@ -19,7 +19,7 @@ def _load_android_downloader():
         yt_dlp.YoutubeDL = object
         utils = types.ModuleType("yt_dlp.utils")
         utils.DownloadError = RuntimeError
-        utils.match_filter_func = lambda _expr: (lambda _info, incomplete=False: None)
+        utils.match_filter_func = lambda _expr: lambda _info, incomplete=False: None
         sys.modules["yt_dlp"] = yt_dlp
         sys.modules["yt_dlp.utils"] = utils
     path = Path(__file__).resolve().parents[1] / "android" / "embedded_downloader.py"
@@ -79,7 +79,9 @@ def test_mawwa_enthaina_label_channel_and_format_fix_plus_validation(tmp_path: P
     assert ranked == ["https://www.youtube.com/watch?v=label111111"]
     assert "[filesize<=?48M]" in ed.PLAYABLE
     assert "[protocol!*=m3u8][protocol!*=dash]" in ed.PLAYABLE
-    assert ed.options(tmp_path, tmp_path / "qjs", lambda _: None)["concurrent_fragment_downloads"] == 1
+    assert (
+        ed.options(tmp_path, tmp_path / "qjs", lambda _: None)["concurrent_fragment_downloads"] == 1
+    )
 
     # Corrupt HTML error page saved with .audio extension must fail integrity check cleanly.
     bad = tmp_path / "bad.audio"
@@ -90,7 +92,9 @@ def test_mawwa_enthaina_label_channel_and_format_fix_plus_validation(tmp_path: P
     # Valid M4A ftyp header passes size + container + SHA-256 verification.
     good = tmp_path / "good.m4a"
     good.write_bytes(b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00M4A mp42" + b"\x11" * 5000)
-    good_rep = download_manager.validate_downloaded_file(good, expected_size_bytes=good.stat().st_size)
+    good_rep = download_manager.validate_downloaded_file(
+        good, expected_size_bytes=good.stat().st_size
+    )
     assert good_rep.valid and good_rep.container_format == "mp4_m4a" and len(good_rep.sha256) == 64
 
 
@@ -139,7 +143,11 @@ def test_device_detection_calibration_isolation_and_eq_modes(tmp_path: Path) -> 
     )
     for val in (212.0, 206.0, 209.0):
         assert bt_prof.record_verified_measurement(
-            val, sync_verified=True, alignment_confidence=0.88, id_confidence=0.95, signal_usable=True
+            val,
+            sync_verified=True,
+            alignment_confidence=0.88,
+            id_confidence=0.95,
+            signal_usable=True,
         )
     assert not bt_prof.record_verified_measurement(
         335.0, sync_verified=True, alignment_confidence=0.88, id_confidence=0.95, signal_usable=True
@@ -147,7 +155,9 @@ def test_device_detection_calibration_isolation_and_eq_modes(tmp_path: Path) -> 
     assert 206.0 <= bt_prof.active_correction_ms() <= 212.0
 
     # Switching back to built-in speaker switches profile cleanly without reusing BT offset
-    spk_prof, switched = store.profile_for("built_in", device_profile.OutputDeviceType.BUILT_IN_SPEAKER)
+    spk_prof, switched = store.profile_for(
+        "built_in", device_profile.OutputDeviceType.BUILT_IN_SPEAKER
+    )
     assert switched and spk_prof.active_correction_ms() == 0
     store.save()
     store2 = device_profile.DeviceCalibrationStore(tmp_path / "devcal.json")
@@ -167,14 +177,20 @@ def test_device_detection_calibration_isolation_and_eq_modes(tmp_path: Path) -> 
     high_b = effects.BiquadShelfFilter(effects.AudioMode.BASS_FOCUS, fs, channels=1).process_block(
         high.copy()
     )
-    assert float(np.sqrt(np.mean(low_b[2000:] ** 2))) > float(np.sqrt(np.mean(high_b[2000:] ** 2))) * 1.4
+    assert (
+        float(np.sqrt(np.mean(low_b[2000:] ** 2)))
+        > float(np.sqrt(np.mean(high_b[2000:] ** 2))) * 1.4
+    )
 
     eq_treb = effects.BiquadShelfFilter(effects.AudioMode.TREBLE_FOCUS, fs, channels=1)
     high_t = eq_treb.process_block(high.copy())
     low_t = effects.BiquadShelfFilter(effects.AudioMode.TREBLE_FOCUS, fs, channels=1).process_block(
         low.copy()
     )
-    assert float(np.sqrt(np.mean(high_t[2000:] ** 2))) > float(np.sqrt(np.mean(low_t[2000:] ** 2))) * 1.4
+    assert (
+        float(np.sqrt(np.mean(high_t[2000:] ** 2)))
+        > float(np.sqrt(np.mean(low_t[2000:] ** 2))) * 1.4
+    )
     print(f"V16_BENCHMARK eq_500ms_cpu_ms={bass_ms:.2f}")
 
 

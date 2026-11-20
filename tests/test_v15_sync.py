@@ -30,7 +30,7 @@ def _load_embedded_downloader():
         yt_dlp.YoutubeDL = object
         utils = types.ModuleType("yt_dlp.utils")
         utils.DownloadError = RuntimeError
-        utils.match_filter_func = lambda _expr: (lambda _info, incomplete=False: None)
+        utils.match_filter_func = lambda _expr: lambda _info, incomplete=False: None
         sys.modules["yt_dlp"] = yt_dlp
         sys.modules["yt_dlp.utils"] = utils
     path = Path(__file__).resolve().parents[1] / "android" / "embedded_downloader.py"
@@ -54,8 +54,13 @@ def _song_audio(seed: int, duration_s: float = 30.0) -> np.ndarray:
         amp = 0.08 + float(rng.random()) * 0.14
         t = np.arange(length, dtype=np.float32) / RATE
         env = 0.5 * (1.0 - np.cos(2.0 * np.pi * np.arange(length, dtype=np.float32) / length))
-        track[start : start + length] += amp * env * (
-            np.sin(2 * np.pi * freq * t) + 0.45 * np.sin(2 * np.pi * min(2600.0, 2.0 * freq) * t)
+        track[start : start + length] += (
+            amp
+            * env
+            * (
+                np.sin(2 * np.pi * freq * t)
+                + 0.45 * np.sin(2 * np.pi * min(2600.0, 2.0 * freq) * t)
+            )
         )
     track += 0.03 * np.sin(2 * np.pi * 110.0 * t_all)
     peak = float(np.max(np.abs(track)))
@@ -81,10 +86,25 @@ def test_mazhai_vara_version_matching_and_incompatible_rejection(tmp_path: Path)
 
     # Case A: Extended intro vs Movie cut vs Slowed vs Live
     candidates = [
-        versioning.VersionCandidate("live_v", "Mazhai Vara (Live Concert)", live, versioning.VersionKind.LIVE),
-        versioning.VersionCandidate("movie_v", "Mazhai Vara (Movie Version)", movie_cut, versioning.VersionKind.MOVIE_VERSION),
-        versioning.VersionCandidate("slow_v", "Mazhai Vara (Slowed + Reverb)", slowed, versioning.VersionKind.SLOWED_SPED_UP),
-        versioning.VersionCandidate("ext_v", "Mazhai Vara (Extended Intro)", extended_intro, versioning.VersionKind.EXTENDED_INTRO, rough_offset_s=6.0),
+        versioning.VersionCandidate(
+            "live_v", "Mazhai Vara (Live Concert)", live, versioning.VersionKind.LIVE
+        ),
+        versioning.VersionCandidate(
+            "movie_v",
+            "Mazhai Vara (Movie Version)",
+            movie_cut,
+            versioning.VersionKind.MOVIE_VERSION,
+        ),
+        versioning.VersionCandidate(
+            "slow_v", "Mazhai Vara (Slowed + Reverb)", slowed, versioning.VersionKind.SLOWED_SPED_UP
+        ),
+        versioning.VersionCandidate(
+            "ext_v",
+            "Mazhai Vara (Extended Intro)",
+            extended_intro,
+            versioning.VersionKind.EXTENDED_INTRO,
+            rough_offset_s=6.0,
+        ),
     ]
     res = versioning.select_best_version(
         mic_query, candidates, RATE, expected_title="Mazhai Vara", min_correlation=0.25
@@ -130,11 +150,15 @@ def test_marana_mass_reference_validation_and_live_link_rejection(tmp_path: Path
             "duration": 216,
         },
     ]
-    ranked_android = ed.ranked_videos('Marana Mass (From "Petta")', "Anirudh Ravichander & SPB", entries)
+    ranked_android = ed.ranked_videos(
+        'Marana Mass (From "Petta")', "Anirudh Ravichander & SPB", entries
+    )
     assert ranked_android == ["https://www.youtube.com/watch?v=studio33333"]
 
     ranked_py = online._rank_videos(
-        online.DiscoveredTrack('Marana Mass (From "Petta")', "Anirudh Ravichander, S.P. Balasubrahmanyam", None),
+        online.DiscoveredTrack(
+            'Marana Mass (From "Petta")', "Anirudh Ravichander, S.P. Balasubrahmanyam", None
+        ),
         entries,
     )
     assert ranked_py == ["https://www.youtube.com/watch?v=studio33333"]
@@ -143,7 +167,9 @@ def test_marana_mass_reference_validation_and_live_link_rejection(tmp_path: Path
     studio_audio = _song_audio(201, 25.0)
     live_audio = _song_audio(202, 25.0)
     mic = studio_audio[5 * RATE : 11 * RATE]
-    live_ver = versioning.verify_version_audio(live_audio, mic, RATE, version_kind=versioning.VersionKind.UNKNOWN)
+    live_ver = versioning.verify_version_audio(
+        live_audio, mic, RATE, version_kind=versioning.VersionKind.UNKNOWN
+    )
     assert not live_ver.compatible
 
 
@@ -165,7 +191,9 @@ def test_boomi_enna_suthude_transliteration_and_metadata_ranking() -> None:
             "duration": 255,
         },
     ]
-    ranked = ed.ranked_videos('Boomi Enna Suthude (From "Ethir Neechal")', "Anirudh Ravichander", entries)
+    ranked = ed.ranked_videos(
+        'Boomi Enna Suthude (From "Ethir Neechal")', "Anirudh Ravichander", entries
+    )
     assert ranked == ["https://www.youtube.com/watch?v=valid222222"]
 
 
@@ -240,7 +268,13 @@ def test_oh_baby_girl_adaptive_shifted_window_timeout_retry_and_silence(tmp_path
     # 2. Unknown recording exits cleanly with NO_MATCH without hanging
     with patch("songsync.online.recognize_online_details", return_value=None):
         unk = online.recognize_online_bounded(
-            read_with_noisy_intro, rate, Path("python"), stop, attempt_id=11, max_budget_s=10.0, max_retries=3
+            read_with_noisy_intro,
+            rate,
+            Path("python"),
+            stop,
+            attempt_id=11,
+            max_budget_s=10.0,
+            max_retries=3,
         )
     assert unk.status == online.RecognitionStatus.NO_MATCH
     assert unk.retry_count == 3
@@ -252,8 +286,9 @@ def test_oh_baby_girl_adaptive_shifted_window_timeout_retry_and_silence(tmp_path
         clock_t[0] += 3.5
         return None
 
-    with patch("songsync.online.time.monotonic", side_effect=lambda: clock_t[0]), patch(
-        "songsync.online.recognize_online_details", side_effect=slow_recognize
+    with (
+        patch("songsync.online.time.monotonic", side_effect=lambda: clock_t[0]),
+        patch("songsync.online.recognize_online_details", side_effect=slow_recognize),
     ):
         timed_out = online.recognize_online_bounded(
             read_with_noisy_intro, rate, Path("python"), stop, attempt_id=12, max_budget_s=6.0
@@ -276,13 +311,23 @@ def test_oh_baby_girl_adaptive_shifted_window_timeout_retry_and_silence(tmp_path
     # 5. Ambiguous two conflicting low-confidence tracks exits AMBIGUOUS, never false MATCHED
     t1 = online.DiscoveredTrack("Track One", "Artist A", None, key="1")
     t2 = online.DiscoveredTrack("Track Two", "Artist B", None, key="2")
-    responses = iter([
-        online.Recognition(t1, 1, 0.02, 0.0, False),
-        online.Recognition(t2, 1, 0.02, 0.0, False),
-    ])
-    with patch("songsync.online.recognize_online_details", side_effect=lambda *a, **k: next(responses)):
+    responses = iter(
+        [
+            online.Recognition(t1, 1, 0.02, 0.0, False),
+            online.Recognition(t2, 1, 0.02, 0.0, False),
+        ]
+    )
+    with patch(
+        "songsync.online.recognize_online_details", side_effect=lambda *a, **k: next(responses)
+    ):
         ambig = online.recognize_online_bounded(
-            read_with_noisy_intro, rate, Path("python"), stop, attempt_id=14, max_budget_s=10.0, max_retries=2
+            read_with_noisy_intro,
+            rate,
+            Path("python"),
+            stop,
+            attempt_id=14,
+            max_budget_s=10.0,
+            max_retries=2,
         )
     assert ambig.status == online.RecognitionStatus.AMBIGUOUS
     assert ambig.track is None
@@ -321,7 +366,9 @@ def test_v15_catalog_multiversion_and_benchmarks(tmp_path: Path) -> None:
             rep = recognize_with_report(q, db, settings)
             assert rep.match is not None
             id_ok += 1
-            ver = versioning.verify_version_audio(studio, q, RATE, version_kind=versioning.VersionKind.STUDIO)
+            ver = versioning.verify_version_audio(
+                studio, q, RATE, version_kind=versioning.VersionKind.STUDIO
+            )
             latencies_ms.append((time.perf_counter() - t0) * 1000.0)
             if ver.compatible and ver.offset_s is not None:
                 ver_ok += 1

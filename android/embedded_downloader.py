@@ -23,9 +23,7 @@ ALTERNATE_ALWAYS = re.compile(
     r"teaser|promo|trailer|ringtone)\b"
 )
 MAX_FETCH_BUDGET_S = 40.0
-ALTERNATE_CONDITIONAL_PHRASES = re.compile(
-    r"\b(?:sped up|slowed|bass boosted)\b"
-)
+ALTERNATE_CONDITIONAL_PHRASES = re.compile(r"\b(?:sped up|slowed|bass boosted)\b")
 ALTERNATE_CONDITIONAL = (
     "live",
     "concert",
@@ -178,12 +176,27 @@ def _clean_error(err):
     return text[:140]
 
 
-def options(folder, quickjs, progress_hook, base_filter=None, high_quality=False, fallback=False, err_sink=None):
+def options(
+    folder,
+    quickjs,
+    progress_hook,
+    base_filter=None,
+    high_quality=False,
+    fallback=False,
+    err_sink=None,
+):
     if fallback:
-        yt_args = {"skip": ["translated_subs"], "player_client": ["tv_samsung", "android_vr", "web"]}
+        yt_args = {
+            "skip": ["translated_subs"],
+            "player_client": ["tv_samsung", "android_vr", "web"],
+        }
     else:
         yt_args = {"skip": ["translated_subs"], "player_client": ["visionos", "android_vr"]}
-    fmt = HQ_PLAYABLE if high_quality else (f"{PLAYABLE}/bestaudio/best[filesize<=?48M]" if fallback else PLAYABLE)
+    fmt = (
+        HQ_PLAYABLE
+        if high_quality
+        else (f"{PLAYABLE}/bestaudio/best[filesize<=?48M]" if fallback else PLAYABLE)
+    )
     opts = {
         "format": fmt,
         "format_sort": (
@@ -194,7 +207,8 @@ def options(folder, quickjs, progress_hook, base_filter=None, high_quality=False
         "outtmpl": str(folder / "track.%(ext)s"),
         "js_runtimes": {"quickjs": {"path": str(quickjs)}},
         "extractor_args": {"youtube": yt_args},
-        "match_filter": base_filter or match_filter_func(f"duration <= {MAX_DURATION_S} & !is_live"),
+        "match_filter": base_filter
+        or match_filter_func(f"duration <= {MAX_DURATION_S} & !is_live"),
         "concurrent_fragment_downloads": 1,
         "max_filesize": MAX_BYTES,
         "socket_timeout": 12 if high_quality else (7 if fallback else 5),
@@ -262,7 +276,11 @@ def title_matches_text(title_variants, padded_name):
 
 def classify_version_kind(video_title, channel="", tags=()):
     text = f" {normalized(' '.join([video_title, channel, *(str(t) for t in tags[:10])]))} "
-    if " official audio " in text or channel.endswith(" topic") or (" audio " in text and " video " not in text):
+    if (
+        " official audio " in text
+        or channel.endswith(" topic")
+        or (" audio " in text and " video " not in text)
+    ):
         return "studio"
     if " lyric " in text or " lyrics " in text or " lyrical " in text:
         return "lyric_video"
@@ -346,7 +364,10 @@ def _language_penalty(extra_words, expected_langs):
 
 def ranked_videos(title, artist, entries):
     title_variants, album = _title_variants(title)
-    names = {normalized(artist), *(normalized(name) for name in CREDIT_SEPARATOR.split(artist or ""))}
+    names = {
+        normalized(artist),
+        *(normalized(name) for name in CREDIT_SEPARATOR.split(artist or "")),
+    }
     for name in list(names):
         if name.startswith("the ") and len(name) > 4:
             names.add(name[4:])
@@ -363,10 +384,14 @@ def ranked_videos(title, artist, entries):
         short = " ".join(part for part in parts if len(part) > 1)
         if short != name and len(short) >= 4:
             shortened.add(short)
-    artist_channels = {name + suffix for name in compact for suffix in ("", "topic", "vevo", "official")}
+    artist_channels = {
+        name + suffix for name in compact for suffix in ("", "topic", "vevo", "official")
+    }
     expected_text = " ".join(title_variants)
     expected_words = set(expected_text.split())
-    expected_langs = LANGUAGE_TAGS & (expected_words | set(" ".join(names).split()) | set(album.split()))
+    expected_langs = LANGUAGE_TAGS & (
+        expected_words | set(" ".join(names).split()) | set(album.split())
+    )
 
     ranked = []
     for entry in entries:
@@ -394,12 +419,16 @@ def ranked_videos(title, artist, entries):
         if matched_title is None:
             continue
         exact_credit = any(
-            f" {credit} " in name or (len(credit) >= 4 and f" {romanized_fold(credit)} " in f" {romanized_fold(name)} ")
+            f" {credit} " in name
+            or (len(credit) >= 4 and f" {romanized_fold(credit)} " in f" {romanized_fold(name)} ")
             for credit in (names | compact)
         )
         short_credit = any(f" {credit} " in name for credit in shortened)
         album_match = bool(
-            album and (f" {album} " in name or f" {romanized_fold(album)} " in f" {romanized_fold(name)} ")
+            album
+            and (
+                f" {album} " in name or f" {romanized_fold(album)} " in f" {romanized_fold(name)} "
+            )
         )
         verified = entry.get("channel_is_verified") is True
         label_channel = any(compact_channel.startswith(lbl) for lbl in LABEL_CHANNELS)
@@ -426,10 +455,7 @@ def ranked_videos(title, artist, entries):
         )
         lyric_video = " lyric " in extra or " lyrics " in extra
         video_remaster = (
-            " video song " in extra
-            or " 4k " in extra
-            or " 8k " in extra
-            or " 60fps " in extra
+            " video song " in extra or " 4k " in extra or " 8k " in extra or " 60fps " in extra
         )
         music_video = (
             " official music video " in extra
@@ -722,7 +748,9 @@ def fetch(url, title, artist, target, quickjs, active, high_quality=False):
                             stall_state["bytes"] = done
                             stall_state["at"] = now
                         elif now - stall_state["at"] >= (10.0 if force_retry else 8.0):
-                            raise DownloadError(f"Stream stalled at {min(100, int(done * 100 / total)) if total > 0 else 0}%")
+                            raise DownloadError(
+                                f"Stream stalled at {min(100, int(done * 100 / total)) if total > 0 else 0}%"
+                            )
 
                 with YoutubeDL(
                     options(
@@ -744,7 +772,11 @@ def fetch(url, title, artist, target, quickjs, active, high_quality=False):
                 cand_title = meta.get("title", "")
                 cand_channel = meta.get("channel", "")
                 cand_tags = meta.get("tags", ())
-                version_kind = classify_version_kind(cand_title, cand_channel, cand_tags) if cand_title else "unknown"
+                version_kind = (
+                    classify_version_kind(cand_title, cand_channel, cand_tags)
+                    if cand_title
+                    else "unknown"
+                )
                 verifier = getattr(active, "verifyCandidate", None)
                 if verifier is not None and not high_quality:
                     # Serialize audio decode + Matcher verification across worker threads to avoid heap/CPU contention.
@@ -753,7 +785,9 @@ def fetch(url, title, artist, target, quickjs, active, high_quality=False):
                             return False
                         set_phase(f"verify:{vid}")
                         try:
-                            verdict = str(verifier(str(audio), link, version_kind, cand_title) or "")
+                            verdict = str(
+                                verifier(str(audio), link, version_kind, cand_title) or ""
+                            )
                         except Exception:
                             verdict = ""
                     if verdict.startswith("reject:"):
@@ -811,7 +845,9 @@ def fetch(url, title, artist, target, quickjs, active, high_quality=False):
                         return
                     if len(tried) == 1 and still_running():
                         with winner_lock:
-                            was_verified_reject = any(item.startswith(f"{link} ->") for item in rejected_candidates)
+                            was_verified_reject = any(
+                                item.startswith(f"{link} ->") for item in rejected_candidates
+                            )
                         if not was_verified_reject and download(link, force_retry=True):
                             return
                 if tried and still_running():
@@ -830,11 +866,19 @@ def fetch(url, title, artist, target, quickjs, active, high_quality=False):
         return json.dumps({"error": "HQ stream unavailable."}) if active.isActive() else None
 
     active.stage("Fetching audio from both sources… Keep the source playing.")
-    for worker_name, worker_fn in (("songsync-dl-direct", run_direct), ("songsync-dl-search", run_search)):
+    for worker_name, worker_fn in (
+        ("songsync-dl-direct", run_direct),
+        ("songsync-dl-search", run_search),
+    ):
         threading.Thread(target=worker_fn, name=worker_name, daemon=True).start()
 
     with winner_lock:
-        while not winner_event.is_set() and active.isActive() and remaining[0] > 0 and time.monotonic() < deadline:
+        while (
+            not winner_event.is_set()
+            and active.isActive()
+            and remaining[0] > 0
+            and time.monotonic() < deadline
+        ):
             done_cond.wait(timeout=0.1)
         if winner_event.is_set():
             return json.dumps({"video": winner["video"]})
@@ -842,9 +886,15 @@ def fetch(url, title, artist, target, quickjs, active, high_quality=False):
             return None
         phase_summary = ", ".join(active_phases.values())
         timeout_note = f"timed out at {phase_summary}" if phase_summary else "timed out"
-        detail = last_errors[-1] if last_errors else (timeout_note if time.monotonic() >= deadline else "")
+        detail = (
+            last_errors[-1]
+            if last_errors
+            else (timeout_note if time.monotonic() >= deadline else "")
+        )
     if detail:
-        return json.dumps({"error": f"No matching video supplied playable audio ({detail}). Try a link or file."})
+        return json.dumps(
+            {"error": f"No matching video supplied playable audio ({detail}). Try a link or file."}
+        )
     return json.dumps({"error": "No matching video supplied playable audio. Try a link or file."})
 
 

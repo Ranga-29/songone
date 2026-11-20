@@ -69,10 +69,16 @@ final class LyricsService {
     static final class Line {
         static final class Word {
             final int timeMs;
+            final int endMs;
             final int startChar;
             final int endChar;
 
             Word(int timeMs, int startChar, int endChar) {
+                this(timeMs, -1, startChar, endChar);
+            }
+
+            Word(int timeMs, int endMs, int startChar, int endChar) {
+                this.endMs = endMs;
                 this.timeMs = timeMs;
                 this.startChar = startChar;
                 this.endChar = endChar;
@@ -190,7 +196,7 @@ final class LyricsService {
 
         boolean hasWordTimings() {
             for (Line l : synced) {
-                if (l.words.size() >= 2) return true;
+                if (!l.words.isEmpty()) return true;
             }
             return false;
         }
@@ -231,70 +237,26 @@ final class LyricsService {
             return "No lyrics found";
         }
 
-        WordSpan wordHighlightAt(int lineIndex, int positionMs) {
-            if (lineIndex < 0 || lineIndex >= synced.size()) return new WordSpan(0, 0);
-            Line line = synced.get(lineIndex);
-            String text = line.text;
-            if (text.isEmpty() || "♪".equals(text)) {
-                return new WordSpan(0, text.length());
+        private int cachedLine = -1;
+        private LyricCue cachedCue;
+
+        LyricCue cueAt(int index) {
+            if (index < 0 || index >= synced.size()) return null;
+            if (index != cachedLine) {
+                int end = index + 1 < synced.size() ? synced.get(index + 1).timeMs : -1;
+                cachedCue = new LyricCue(synced.get(index), end);
+                cachedLine = index;
             }
-            if (line.words.size() >= 2) {
-                if (positionMs < line.words.get(0).timeMs) {
-                    Line.Word first = line.words.get(0);
-                    return positionMs >= line.timeMs
-                        ? new WordSpan(first.startChar, first.endChar)
-                        : new WordSpan(0, 0);
-                }
-                Line.Word chosen = line.words.get(0);
-                for (Line.Word w : line.words) {
-                    if (w.timeMs <= positionMs) chosen = w;
-                    else break;
-                }
-                return new WordSpan(chosen.startChar, chosen.endChar);
-            }
-            List<int[]> tokens = splitWordTokens(text);
-            if (tokens.isEmpty()) return new WordSpan(0, text.length());
-            int nextMs = (lineIndex + 1 < synced.size())
-                ? synced.get(lineIndex + 1).timeMs
-                : line.timeMs + 4000;
-            int rawGapMs = Math.max(500, nextMs - line.timeMs);
-            int estimatedSingMs = Math.min(rawGapMs, Math.max(1100, Math.min(8000, text.length() * 92)));
-            int vocalWindowMs = Math.max(400, (int) Math.round(Math.min(rawGapMs * 0.90, estimatedSingMs)));
-            double frac = Math.max(0.0, Math.min(0.9999, (positionMs - line.timeMs) / (double) vocalWindowMs));
-            double totalWeight = 0.0;
-            double[] weights = new double[tokens.size()];
-            for (int i = 0; i < tokens.size(); i++) {
-                int len = tokens.get(i)[1] - tokens.get(i)[0];
-                weights[i] = Math.max(1.5, len + 1.2);
-                totalWeight += weights[i];
-            }
-            double target = frac * totalWeight;
-            double acc = 0.0;
-            int chosenIdx = tokens.size() - 1;
-            for (int i = 0; i < tokens.size(); i++) {
-                acc += weights[i];
-                if (target < acc) {
-                    chosenIdx = i;
-                    break;
-                }
-            }
-            int[] tok = tokens.get(chosenIdx);
-            return new WordSpan(tok[0], tok[1]);
+            return cachedCue;
         }
 
-        private static List<int[]> splitWordTokens(String text) {
-            List<int[]> out = new ArrayList<>();
-            int n = text.length();
-            int i = 0;
-            while (i < n) {
-                while (i < n && Character.isWhitespace(text.charAt(i))) i++;
-                if (i >= n) break;
-                int start = i;
-                while (i < n && !Character.isWhitespace(text.charAt(i))) i++;
-                out.add(new int[] {start, i});
-            }
-            return out;
+        WordSpan wordHighlightAt(int lineIndex, int positionMs) {
+            LyricCue cue = cueAt(lineIndex);
+            LyricCue.Segment word = cue == null ? null : cue.at(positionMs);
+            return word == null || positionMs < word.startMs ? new WordSpan(0, 0)
+                : new WordSpan(word.first, word.limit);
         }
+
     }
 
     static List<Line> parseLrc(String lrcText) {
@@ -333,8 +295,13 @@ final class LyricsService {
             for (Integer t : timestamps) {
                 int rawTime = t.intValue();
                 List<Line.Word> lineWords = Collections.emptyList();
-                if (body.words.size() >= 2 && Math.abs(rawTime - body.words.get(0).timeMs) <= 1500) {
-                    lineWords = body.words;
+                if (!body.words.isEmpty()) {
+                    int shift = rawTime - timestamps.get(0);
+                    lineWords = new ArrayList<>(body.words.size());
+                    for (Line.Word word : body.words) {
+                        lineWords.add(new Line.Word(Math.max(0, word.timeMs + shift),
+                            word.endMs < 0 ? -1 : Math.max(0, word.endMs + shift), word.startChar, word.endChar));
+                    }
                 }
                 parsed.add(new Line(rawTime, body.text, lineWords));
             }
@@ -346,7 +313,8 @@ final class LyricsService {
                 if (!l.words.isEmpty()) {
                     shiftedWords = new ArrayList<>(l.words.size());
                     for (Line.Word w : l.words) {
-                        shiftedWords.add(new Line.Word(Math.max(0, w.timeMs - offsetMs), w.startChar, w.endChar));
+                        shiftedWords.add(new Line.Word(Math.max(0, w.timeMs - offsetMs),
+                            w.endMs < 0 ? -1 : Math.max(0, w.endMs - offsetMs), w.startChar, w.endChar));
                     }
                 }
                 shifted.add(new Line(Math.max(0, l.timeMs - offsetMs), l.text, shiftedWords));
@@ -853,10 +821,10 @@ final class LyricsService {
             if (!segment.isEmpty()) {
                 sb.append(segment);
             }
-            if (activeTagMs != null && sb.length() > activeStart) {
-                rawWords.add(new Line.Word(activeTagMs.intValue(), activeStart, sb.length()));
-            }
             Integer parsedMs = parseLrcTimestamp(m.group(1));
+            if (activeTagMs != null && sb.length() > activeStart) {
+                rawWords.add(new Line.Word(activeTagMs, parsedMs == null ? -1 : parsedMs, activeStart, sb.length()));
+            }
             activeTagMs = parsedMs;
             activeStart = sb.length();
             cursor = m.end();
@@ -877,7 +845,7 @@ final class LyricsService {
             trailingEnd--;
         }
         String text = rawJoined.substring(leadingTrim, trailingEnd);
-        if (rawWords.size() < 2) {
+        if (rawWords.isEmpty() || (rawWords.size() == 1 && rawWords.get(0).endMs < 0 && rawWords.get(0).startChar == 0)) {
             return new ParsedBody(text, Collections.<Line.Word>emptyList());
         }
         List<Line.Word> adjusted = new ArrayList<>(rawWords.size());
@@ -888,8 +856,10 @@ final class LyricsService {
             while (e > s && e - 1 < text.length() && Character.isWhitespace(text.charAt(e - 1))) e--;
             s = Math.max(0, Math.min(text.length(), s));
             e = Math.max(s, Math.min(text.length(), e));
+            if (!adjusted.isEmpty() && w.timeMs < adjusted.get(adjusted.size() - 1).timeMs)
+                return new ParsedBody(text, Collections.<Line.Word>emptyList());
             if (e > s) {
-                adjusted.add(new Line.Word(w.timeMs, s, e));
+                adjusted.add(new Line.Word(w.timeMs, w.endMs, s, e));
             }
         }
         return new ParsedBody(text, adjusted);

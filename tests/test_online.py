@@ -438,8 +438,16 @@ def test_listen_drives_progressive_lookup_checkpoints(tmp_path, monkeypatch):
 def test_video_ranking_filters_live_and_prefers_studio_over_music_video():
     track = DiscoveredTrack("Hotel California (2013 Remaster)", "Eagles", None)
     videos = [
-        {"id": "live1111111", "title": "Eagles - Hotel California (Live 1977)", "channel": "Eagles"},
-        {"id": "mv222222222", "title": "Eagles - Hotel California (Official Music Video)", "channel": "Eagles"},
+        {
+            "id": "live1111111",
+            "title": "Eagles - Hotel California (Live 1977)",
+            "channel": "Eagles",
+        },
+        {
+            "id": "mv222222222",
+            "title": "Eagles - Hotel California (Official Music Video)",
+            "channel": "Eagles",
+        },
         {"id": "topic333333", "title": "Hotel California", "channel": "Eagles - Topic"},
         {"id": "live4444444", "title": "Hotel California", "channel": "Eagles", "was_live": True},
     ]
@@ -501,4 +509,3 @@ def test_find_videos_normalizes_older_tracks_and_uses_audio_fallback(monkeypatch
     assert links == ["https://www.youtube.com/watch?v=oldies12345"]
     assert len(queries) == 3
     assert queries[2].endswith("audio")
-

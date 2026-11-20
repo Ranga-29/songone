@@ -179,7 +179,9 @@ def test_fetch_returns_error_when_both_methods_fail(tmp_path, monkeypatch):
 
     monkeypatch.setattr(ed, "YoutubeDL", FailingYoutubeDL)
     monkeypatch.setattr(
-        ed, "search", lambda title, artist, is_active=None: ["https://www.youtube.com/watch?v=search00005"]
+        ed,
+        "search",
+        lambda title, artist, is_active=None: ["https://www.youtube.com/watch?v=search00005"],
     )
 
     raw = ed.fetch(
@@ -239,9 +241,17 @@ def test_fetch_filters_live_concert_direct_and_prefers_studio_topic(tmp_path, mo
     monkeypatch.setattr(ed, "YoutubeDL", FilteringYoutubeDL)
 
     entries = [
-        {"id": "livevid0001", "title": "Fleetwood Mac - Dreams (Tiny Desk Concert)", "channel": "NPR Music"},
+        {
+            "id": "livevid0001",
+            "title": "Fleetwood Mac - Dreams (Tiny Desk Concert)",
+            "channel": "NPR Music",
+        },
         {"id": "waslive0002", "title": "Dreams", "channel": "Fleetwood Mac", "was_live": True},
-        {"id": "mvvid000003", "title": "Fleetwood Mac - Dreams (Official Music Video)", "channel": "Fleetwood Mac"},
+        {
+            "id": "mvvid000003",
+            "title": "Fleetwood Mac - Dreams (Official Music Video)",
+            "channel": "Fleetwood Mac",
+        },
         {"id": "topic000004", "title": "Dreams", "channel": "Fleetwood Mac - Topic"},
     ]
     ranked = ed.ranked_videos("Dreams (2004 Remaster)", "Fleetwood Mac", entries)
@@ -282,7 +292,7 @@ def test_search_normalizes_older_tracks_and_uses_audio_fallback(monkeypatch):
 
     monkeypatch.setattr(ed, "_run_search", fake_search)
     links = ed.search(
-        "Mere Sapno Ki Rani (From \"Aradhana\") - Single Version (1969)",
+        'Mere Sapno Ki Rani (From "Aradhana") - Single Version (1969)',
         "Kishore Kumar feat. R. D. Burman",
     )
     assert links == ["https://www.youtube.com/watch?v=oldsong0001"]
@@ -294,7 +304,11 @@ def test_search_normalizes_older_tracks_and_uses_audio_fallback(monkeypatch):
         "Fly Me to the Moon (In Other Words) (2008 Remastered)",
         "Frank Sinatra",
         [
-            {"id": "sinatra0001", "title": "Frank Sinatra - Fly Me To The Moon", "channel": "Frank Sinatra - Topic"},
+            {
+                "id": "sinatra0001",
+                "title": "Frank Sinatra - Fly Me To The Moon",
+                "channel": "Frank Sinatra - Topic",
+            },
         ],
     )
     assert frank == ["https://www.youtube.com/watch?v=sinatra0001"]
@@ -302,7 +316,11 @@ def test_search_normalizes_older_tracks_and_uses_audio_fallback(monkeypatch):
         "Mehbooba Mehbooba",
         "R. D. Burman",
         [
-            {"id": "rdburman001", "title": "Mehbooba Mehbooba - RD Burman", "channel": "Universal Music India"},
+            {
+                "id": "rdburman001",
+                "title": "Mehbooba Mehbooba - RD Burman",
+                "channel": "Universal Music India",
+            },
         ],
     )
     assert rd == ["https://www.youtube.com/watch?v=rdburman001"]
@@ -490,11 +508,21 @@ def test_fetch_surfaces_error_uses_fallback_client_and_ignores_spam_tags(tmp_pat
     assert seen_opts[1]["http_chunk_size"] == 1048576
     assert seen_opts[1]["source_address"] == "0.0.0.0"
     assert seen_opts[0]["extractor_args"]["youtube"]["player_client"] == ["visionos", "android_vr"]
-    assert seen_opts[1]["extractor_args"]["youtube"]["player_client"] == ["tv_samsung", "android_vr", "web"]
+    assert seen_opts[1]["extractor_args"]["youtube"]["player_client"] == [
+        "tv_samsung",
+        "android_vr",
+        "web",
+    ]
     assert ed.ranked_videos(
         "Solo Title Track",
         "",
-        [{"id": "solo0000001", "title": "Solo Title Track (Official Audio)", "channel": "Artist - Topic"}],
+        [
+            {
+                "id": "solo0000001",
+                "title": "Solo Title Track (Official Audio)",
+                "channel": "Artist - Topic",
+            }
+        ],
     ) == ["https://www.youtube.com/watch?v=solo0000001"]
 
     # When every attempt raises, surface concrete error detail cleanly.
@@ -641,7 +669,3 @@ def test_ranked_videos_deprioritizes_upscaled_video_songs_below_lyric_and_song_u
     ids = [link.rsplit("v=", 1)[-1] for link in ranked]
     assert ids[0] == "vSqO5il8ujQ"
     assert ids.index("dar6845tzSM") < ids.index("0vDAGh2ZW6w")
-
-
-
-
