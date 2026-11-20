@@ -24,3 +24,5 @@ music/
 *.wma
 *.m4b
 *.alac
+
+song-sync-log*
