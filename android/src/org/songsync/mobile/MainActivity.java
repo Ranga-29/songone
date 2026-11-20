@@ -4050,30 +4050,12 @@ public final class MainActivity extends Activity {
 
             boolean speakerHold = false;
             double speakerHoldScore = 0.0;
-            double tailResRmsPre = residualRms;
-            double tailResPeakPre = 0.0;
-            boolean tailResMeasured = false;
-            if (aecActive && last != null && trackInput.length > 0) {
-                int resTailLen = Math.min(trackInput.length, (3 * Matcher.RATE) / 2);
-                int resTailStart = trackInput.length - resTailLen;
-                float[] resTailSlice = resTailStart > 0
-                    ? Arrays.copyOfRange(trackInput, resTailStart, trackInput.length)
-                    : trackInput;
-                double sumTail = 0.0;
-                for (float s : resTailSlice) sumTail += (double) s * s;
-                tailResRmsPre = Math.sqrt(sumTail / Math.max(1, resTailSlice.length));
-                long tailResAt = end - (long) resTailSlice.length * 1_000_000_000L / Matcher.RATE;
-                tailResPeakPre = rawLockScore(matcher, resTailSlice, last, tailResAt);
-                tailResMeasured = true;
-            }
-            if (speakerOutput && last != null && !active.sourcePaused) {
+            if (speakerOutput && last != null) {
                 if (candidate != null) {
                     double shiftFromLast = candidate.shiftFrom(last);
                     if (SpeakerSync.isLikelySpeakerEchoShift(
                         shiftFromLast, advanceMs, speakerLatencyKnown)) {
                         double residualPeak = rawLockScore(matcher, trackInput, last, trackAt);
-                        boolean externalInResidual = aecActive && aecErleDb >= 2.0
-                            && (residualPeak >= 0.16 || tailResPeakPre >= 0.16);
                         double holdTol = speakerLatencyKnown ? 20.0 : 15.0;
                         if (Math.abs(shiftFromLast) <= holdTol) {
                             speakerHold = true;
@@ -4086,116 +4068,27 @@ public final class MainActivity extends Activity {
                                 speakerHoldScore = Math.max(residualPeak, 0.25);
                             }
                         }
-                        if (speakerHold) {
-                            if (externalInResidual) {
-                                active.rawOnlySpeakerStreak = 0;
-                                active.lastRealMatchNs = end;
-                                active.lastTrailingMatchNs = end;
-                                active.trailingMisses = 0;
-                            } else if (aecActive && aecErleDb >= 2.0) {
-                                active.rawOnlySpeakerStreak++;
-                                boolean tailResLow = tailResMeasured && (tailResRmsPre < 0.0011 || tailResPeakPre < 0.12);
-                                if (active.rawOnlySpeakerStreak >= (tailResLow ? 2 : 3)) {
-                                    speakerHold = false;
-                                }
-                            } else {
-                                active.rawOnlySpeakerStreak = 0;
-                            }
+                        if (speakerHold && aecActive && aecErleDb >= 2.0 && residualPeak >= 0.16) {
+                            active.lastRealMatchNs = end;
                         }
-                    } else {
-                        active.rawOnlySpeakerStreak = 0;
                     }
                 } else if (aecActive && aecErleDb >= 2.0 && !endGuardRejected && !quiet) {
                     double residualPeak = rawLockScore(matcher, trackInput, last, trackAt);
                     double rawPeak = rawLockScore(matcher, snap.tracking, last, trackAt);
                     if (SpeakerSync.shouldHoldSpeakerResidual(
                         aecActive, aecErleDb, residualPeak, rawPeak, active.consecutiveMisses)) {
-                        if (residualPeak >= 0.16 || tailResPeakPre >= 0.16) {
-                            speakerHold = true;
-                            speakerHoldScore = Math.max(residualPeak, rawPeak);
-                            active.rawOnlySpeakerStreak = 0;
+                        speakerHold = true;
+                        speakerHoldScore = Math.max(residualPeak, rawPeak);
+                        if (residualPeak >= 0.16) {
                             active.lastRealMatchNs = end;
-                            active.lastTrailingMatchNs = end;
-                            active.trailingMisses = 0;
-                        } else {
-                            active.rawOnlySpeakerStreak++;
-                            boolean tailResLow = tailResMeasured && (tailResRmsPre < 0.0011 || tailResPeakPre < 0.12);
-                            if (active.rawOnlySpeakerStreak < (tailResLow ? 2 : 3)) {
-                                speakerHold = true;
-                                speakerHoldScore = Math.max(residualPeak, rawPeak);
-                            } else {
-                                speakerHold = false;
-                            }
                         }
-                    } else {
-                        active.rawOnlySpeakerStreak = 0;
                     }
-                } else {
-                    active.rawOnlySpeakerStreak = 0;
                 }
-            } else {
-                active.rawOnlySpeakerStreak = 0;
             }
 
-            final Observation rawObservation = candidate;
+            final Observation observation = candidate;
             boolean needsConfirmation = false;
             boolean fastLocalRecovery = false;
-            boolean tailLowSound = quiet;
-            boolean tailConfirmedStopped = false;
-            if (started && last != null && !speakerHold) {
-                int silenceTailLen = Math.min(snap.tracking.length, (9 * Matcher.RATE) / 10);
-                int silenceTailStart = snap.tracking.length - silenceTailLen;
-                float[] rawTailSlice = silenceTailStart > 0
-                    ? Arrays.copyOfRange(snap.tracking, silenceTailStart, snap.tracking.length)
-                    : snap.tracking;
-                double tailRawSumSq = 0.0;
-                for (float s : rawTailSlice) tailRawSumSq += (double) s * s;
-                double tailRawRms = Math.sqrt(tailRawSumSq / rawTailSlice.length);
-                Matcher.SignalQuality tailSig = Matcher.evaluateSignal(rawTailSlice, Matcher.RATE);
-                double tailResRms = tailRawRms;
-                if (aecActive) {
-                    int resTailLen = Math.min(trackInput.length, silenceTailLen);
-                    int resTailStart = trackInput.length - resTailLen;
-                    double tailResSumSq = 0.0;
-                    for (int i = resTailStart; i < trackInput.length; i++) {
-                        double v = trackInput[i];
-                        tailResSumSq += v * v;
-                    }
-                    tailResRms = Math.sqrt(tailResSumSq / Math.max(1, resTailLen));
-                }
-                tailLowSound = tailSig.isSilence || tailRawRms < 1.8e-4 || (aecActive && tailResRms < 0.0011);
-
-                boolean checkTailMatch = rawObservation == null || tailLowSound;
-                boolean tailMatched = !checkTailMatch;
-                if (checkTailMatch && !active.sourcePaused) {
-                    int matchTailLen = Math.min(trackInput.length, (3 * Matcher.RATE) / 2);
-                    int matchTailStart = trackInput.length - matchTailLen;
-                    float[] matchTailSlice = matchTailStart > 0
-                        ? Arrays.copyOfRange(trackInput, matchTailStart, trackInput.length)
-                        : trackInput;
-                    long tailAt = end - (long) matchTailLen * 1_000_000_000L / Matcher.RATE;
-                    int expectedTail = (int) Math.round(last.millisecondsAt(tailAt) * Matcher.RATE / 1000.0);
-                    Matcher.Hit tailHit = matcher.track(matchTailSlice, expectedTail, Matcher.TRACK_RADIUS);
-                    tailMatched = tailHit != null;
-                }
-                if (tailMatched && !tailLowSound) {
-                    active.lastTrailingMatchNs = end;
-                    active.trailingMisses = 0;
-                } else if (rawObservation == null || (tailLowSound && !tailMatched)) {
-                    active.trailingMisses++;
-                    long refMatchNs = active.lastTrailingMatchNs > 0L ? active.lastTrailingMatchNs : active.lastRealMatchNs;
-                    long msSinceTail = refMatchNs > 0L ? Math.max(0L, (end - refMatchNs) / 1_000_000L) : 0L;
-                    boolean audibleUnmatchedTail = !tailLowSound && (!aecActive || tailResRms >= 0.0012);
-                    if (PlaybackTiming.shouldAutoPauseImmediate(
-                        msSinceTail, active.trailingMisses, tailLowSound, audibleUnmatchedTail)) {
-                        tailConfirmedStopped = true;
-                    }
-                } else {
-                    active.lastTrailingMatchNs = end;
-                    active.trailingMisses = 0;
-                }
-            }
-            final Observation observation = tailConfirmedStopped ? null : rawObservation;
             if (observation != null && last != null) {
                 boolean resumeFromSourcePause = active.sourcePaused
                     && (observation.score >= 0.36 || Math.abs(observation.shiftFrom(last)) <= 5000.0);
@@ -4275,18 +4168,10 @@ public final class MainActivity extends Activity {
                 active.uncertain = true;
                 active.consecutiveMisses++;
                 active.syncTracker.observeMiss(end, quiet, last != null || active.initialMisses >= 10);
-                boolean justPaused = false;
+                active.sourcePaused = false;
                 if (last != null && active.lastRealMatchNs > 0L) {
                     long msSinceReal = Math.max(0L, (end - active.lastRealMatchNs) / 1_000_000L);
                     boolean audibleUnmatchedMusic = !quiet && (!aecActive || residualRms >= 0.0012);
-                    boolean effectiveQuiet = quiet || tailLowSound || (aecActive && residualRms < 0.00075);
-                    if (observation == null && !active.sourcePaused && (tailConfirmedStopped
-                        || PlaybackTiming.shouldAutoPause(
-                            msSinceReal, active.consecutiveMisses, effectiveQuiet, audibleUnmatchedMusic))) {
-                        active.sourcePaused = true;
-                        active.pausedAtNs = end;
-                        justPaused = true;
-                    }
                     if (audibleUnmatchedMusic) {
                         if (active.unmatchedMusicStartNs == 0L) active.unmatchedMusicStartNs = end;
                     } else {
@@ -4294,10 +4179,7 @@ public final class MainActivity extends Activity {
                     }
                     long msUnmatchedMusic = active.unmatchedMusicStartNs > 0L
                         ? Math.max(0L, (end - active.unmatchedMusicStartNs) / 1_000_000L) : 0L;
-                    long msPaused = active.sourcePaused && active.pausedAtNs > 0L
-                        ? Math.max(0L, (end - active.pausedAtNs) / 1_000_000L) : msSinceReal;
-                    boolean allowAutoNext = !active.sourcePaused || msUnmatchedMusic >= 20_000L || msPaused >= 45_000L;
-                    if (allowAutoNext && !active.autoScanTriggered && active.consecutiveMisses >= 3
+                    if (!active.autoScanTriggered && active.consecutiveMisses >= 3
                         && PlaybackTiming.shouldAutoScanNextSong(msSinceReal, msUnmatchedMusic)) {
                         active.autoScanTriggered = true;
                         active.captureActive = false;
@@ -4317,24 +4199,20 @@ public final class MainActivity extends Activity {
                 outcome = needsConfirmation ? "needs_confirmation"
                     : (endGuardRejected ? "end_guard_rejected" : (quiet ? "quiet" : "no_match"));
                 active.lastCheckOutcome = outcome;
-                if (last != null && (!lastStillFresh || justPaused)) {
+                if (last != null && !lastStillFresh) {
                     if (active.devWasSynced) {
                         active.devWasSynced = false;
                         active.devUnsyncStartNs = now;
-                        devLog(justPaused ? "auto_paused" : "unsynced",
+                        devLog("unsynced",
                             outcome + " dbfs=" + Math.round(active.lastMicDbfs),
                             active, now, null, hit != null ? Double.valueOf(hit.score) : null, 0L);
-                    } else if (justPaused) {
-                        devLog("auto_paused", outcome, active, now, null, null, 0L);
                     }
                 }
                 final boolean confirming = needsConfirmation;
-                final boolean autoPaused = active.sourcePaused;
                 update(active, () -> {
                     if (!active.paused) {
-                        status.setText(started ? (autoPaused
-                            ? "Music paused · listening…"
-                            : confirming ? "Confirming timing change · still playing" : "Sync uncertain · still playing")
+                        status.setText(started
+                            ? (confirming ? "Confirming timing change · still playing" : "Sync uncertain · still playing")
                             : active.downloadedAudio
                             ? "Audio downloaded. No sync match yet. Keep the same recording playing."
                             : "No match yet. Keep the source playing.");
