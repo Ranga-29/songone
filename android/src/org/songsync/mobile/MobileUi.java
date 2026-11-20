@@ -34,7 +34,9 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import java.util.Arrays;
 import java.util.EnumMap;
+import java.util.List;
 
 final class MobileUi {
     static final int BACKGROUND = 0xff100e13;
@@ -60,8 +62,10 @@ final class MobileUi {
     }
 
     enum Action {
-        PLAY, STOP, IDENTIFY, LYRICS, OUTPUT, TIMING, MORE, FOLDER, LINK, COLLAPSE
+        PLAY, STOP, IDENTIFY, SEARCH, LYRICS, OUTPUT, TIMING, MORE, FOLDER, LINK, COLLAPSE
     }
+
+    private static final List<Tab> NAVIGATION_TABS = Arrays.asList(Tab.IDENTIFY, Tab.LIBRARY, Tab.SETTINGS);
 
     private final Activity activity;
     private final FrameLayout root;
@@ -87,6 +91,7 @@ final class MobileUi {
     private Tab current = Tab.IDENTIFY;
     private boolean miniAvailable;
     private boolean playerOpen;
+    private boolean visualizerActive;
 
     MobileUi(Activity activity, Runnable toggleSync) {
         this.activity = activity;
@@ -114,7 +119,7 @@ final class MobileUi {
 
         base = column();
         root.addView(base, new FrameLayout.LayoutParams(-1, -1));
-        pages = new FrameLayout(activity);
+        pages = new TabSwipeLayer();
         base.addView(pages, new LinearLayout.LayoutParams(-1, 0, 1));
 
         miniPlayer = row();
@@ -241,8 +246,9 @@ final class MobileUi {
 
     LinearLayout playerFooter() {
         FrameLayout center = new FrameLayout(activity);
+        center.setBackground(gradient(0, 0x14100e13, 0x8c100e13));
         LinearLayout footer = column();
-        footer.setPadding(dp(16), dp(6), dp(16), dp(9));
+        footer.setPadding(dp(20), dp(8), dp(20), dp(7));
         int width = activity.getResources().getConfiguration().screenWidthDp;
         center.addView(footer, new FrameLayout.LayoutParams(width > 620 ? dp(620) : -1, -2,
             Gravity.CENTER_HORIZONTAL));
@@ -270,11 +276,20 @@ final class MobileUi {
         });
     }
 
+    void returnToPlayerTop() {
+        if (motionEnabled()) playerScroll.smoothScrollTo(0, 0);
+        else playerScroll.scrollTo(0, 0);
+    }
+
     Tab navigationTab() {
         return current;
     }
 
     void show(Tab selected) {
+        show(selected, 0);
+    }
+
+    private void show(Tab selected, int horizontalDirection) {
         if (selected == Tab.PLAYER) {
             presentPlayer();
             return;
@@ -287,9 +302,19 @@ final class MobileUi {
             ScrollView screen = screens.get(tab);
             screen.animate().cancel();
             screen.setAlpha(1f);
+            screen.setTranslationX(0f);
             screen.setTranslationY(0f);
             screen.setVisibility(active ? View.VISIBLE : View.GONE);
-            if (active && changeTab && !playerOpen) enter(screen, 8, 180);
+            if (active && changeTab && !playerOpen) {
+                if (horizontalDirection == 0) {
+                    enter(screen, 8, 180);
+                } else if (motionEnabled()) {
+                    screen.setAlpha(0.55f);
+                    screen.setTranslationX(dp(28) * horizontalDirection);
+                    screen.animate().translationX(0f).alpha(1f)
+                        .setInterpolator(EASE_OUT).setDuration(200).start();
+                }
+            }
             item.setSelected(active);
             item.setBackground(ripple(active ? PANEL : TRANSPARENT, TRANSPARENT, 14));
             int color = active ? ACCENT : MUTED;
@@ -297,6 +322,70 @@ final class MobileUi {
             ((TextView) item.getChildAt(1)).setTextColor(color);
         }
         dismissPlayer();
+    }
+
+    private final class TabSwipeLayer extends FrameLayout {
+        private final TabSwipeGesture swipe;
+
+        TabSwipeLayer() {
+            super(activity);
+            swipe = new TabSwipeGesture(ViewConfiguration.get(activity).getScaledTouchSlop());
+            setClickable(true);
+            setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        }
+
+        @Override
+        public boolean onInterceptTouchEvent(MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    swipe.begin(event.getX(), event.getY());
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    if (swipe.move(event.getX(), event.getY())) {
+                        cancelPendingInputEvents();
+                        return true;
+                    }
+                    break;
+                case MotionEvent.ACTION_POINTER_DOWN:
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    swipe.cancel();
+                    break;
+            }
+            return false;
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_MOVE:
+                    if (swipe.move(event.getX(), event.getY())) {
+                        setPressed(false);
+                        return true;
+                    }
+                    break;
+                case MotionEvent.ACTION_UP:
+                    int direction = swipe.finish(event.getX(), event.getY(),
+                        event.getEventTime() - event.getDownTime(), dp(54), dp(28));
+                    if (direction != 0) {
+                        int index = NAVIGATION_TABS.indexOf(current);
+                        int next = TabSwipeGesture.destination(index, NAVIGATION_TABS.size(), direction,
+                            getLayoutDirection() == View.LAYOUT_DIRECTION_RTL);
+                        if (index != next) {
+                            Tab selected = NAVIGATION_TABS.get(next);
+                            show(selected, -direction);
+                            announceForAccessibility(selected.label);
+                        }
+                        return true;
+                    }
+                    break;
+                case MotionEvent.ACTION_POINTER_DOWN:
+                case MotionEvent.ACTION_CANCEL:
+                    swipe.cancel();
+                    break;
+            }
+            return super.onTouchEvent(event);
+        }
     }
 
     void updateMini(boolean available, CharSequence title, CharSequence status) {
@@ -324,9 +413,17 @@ final class MobileUi {
         playerBackdrop.setCover(bitmap);
     }
 
+    boolean setVisualizerActive(boolean requested) {
+        boolean active = requested && playerOpen && currentCover == null && motionEnabled();
+        if (visualizerActive != active) {
+            visualizerActive = active;
+            if (!active) playerBackdrop.clearVisualizer();
+        }
+        return active;
+    }
+
     void updateVisualizer(float[] spectrum, float[] wave, float energy) {
-        if (!playerOpen || currentCover != null) return;
-        playerBackdrop.updateVisualizer(spectrum, wave, energy);
+        if (visualizerActive) playerBackdrop.updateVisualizer(spectrum, wave, energy);
     }
 
     void setLyricsShowing(boolean visible) {
@@ -360,6 +457,7 @@ final class MobileUi {
     void dismissPlayer() {
         if (!playerOpen) return;
         playerOpen = false;
+        setVisualizerActive(false);
         playerLayer.animate().cancel();
         if (motionEnabled()) {
             float exitDistance = Math.max(playerLayer.getHeight() * 0.55f, dp(120));
@@ -514,14 +612,30 @@ final class MobileUi {
     }
 
     void actions(LinearLayout group, int gap, View... buttons) {
+        addActionRow(group, gap, -2, buttons);
+    }
+
+    void playerActions(LinearLayout group, int gap, ActionButton... buttons) {
+        addActionRow(group, gap, -1, buttons);
+    }
+
+    private void addActionRow(LinearLayout group, int gap, int childHeight, View[] buttons) {
         LinearLayout row = row();
         row.setGravity(Gravity.TOP);
         for (int i = 0; i < buttons.length; i++) {
-            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -2, 1);
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, childHeight, 1);
             if (i > 0) params.setMarginStart(dp(8));
             row.addView(buttons[i], params);
         }
         append(group, row, gap);
+    }
+
+    void divider(LinearLayout group, int gap) {
+        View divider = new View(activity);
+        divider.setBackgroundColor(0x24ffffff);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, dp(1));
+        params.topMargin = dp(gap);
+        group.addView(divider, params);
     }
 
     void section(LinearLayout group, String text, int gap) {
@@ -624,12 +738,18 @@ final class MobileUi {
     }
 
     void stylePlayerButton(ActionButton button, boolean mainAction, boolean toolbar) {
-        button.setMinimumHeight(dp(toolbar ? 58 : 72));
-        button.setTextSize(13);
-        button.setPadding(dp(6), dp(toolbar ? 6 : 9), dp(6), dp(toolbar ? 6 : 9));
+        button.setMinHeight(dp(toolbar ? 52 : 58));
+        button.setMinimumHeight(dp(toolbar ? 52 : 58));
+        button.setTextSize(toolbar ? 12 : 14);
+        button.setTypeface(Typeface.DEFAULT, toolbar ? Typeface.NORMAL : Typeface.BOLD);
+        button.setPadding(dp(8), dp(6), dp(8), dp(6));
         StateListDrawable background = new StateListDrawable();
-        background.addState(new int[] {android.R.attr.state_selected}, ripple(0x40ffb6c9, 0x4dffffff, 18));
-        background.addState(new int[0], ripple(mainAction ? 0x30ffffff : 0x18ffffff, 0x30ffffff, 18));
+        if (toolbar) {
+            background.addState(new int[] {android.R.attr.state_selected}, ripple(0x33ff9db6, TRANSPARENT, 14));
+            background.addState(new int[0], ripple(TRANSPARENT, TRANSPARENT, 14));
+        } else {
+            background.addState(new int[0], ripple(mainAction ? 0xff913e5a : 0x22ffffff, TRANSPARENT, 20));
+        }
         button.setBackground(background);
     }
 
@@ -735,6 +855,10 @@ final class MobileUi {
                     canvas.drawLine(12, 4, 12, 20, paint);
                     canvas.drawLine(16, 7, 16, 17, paint);
                     canvas.drawLine(20, 10, 20, 14, paint);
+                    break;
+                case SEARCH:
+                    canvas.drawCircle(10.5f, 10.5f, 6.2f, paint);
+                    canvas.drawLine(15.2f, 15.2f, 20.5f, 20.5f, paint);
                     break;
                 case LYRICS:
                     canvas.drawRoundRect(3, 4, 21, 18, 3, 3, paint);
@@ -844,6 +968,14 @@ final class MobileUi {
             tone = cover == null ? PLAYER_TOP : artworkTone(cover);
             updateBounds(getWidth(), getHeight());
             invalidate();
+        }
+
+        void clearVisualizer() {
+            Arrays.fill(spectrum, 0f);
+            Arrays.fill(wave, 0f);
+            energy = 0f;
+            phase = 0f;
+            if (cover == null) invalidate();
         }
 
         void setLyricsShowing(boolean visible) {

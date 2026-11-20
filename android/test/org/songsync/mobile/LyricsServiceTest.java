@@ -192,6 +192,26 @@ public final class LyricsServiceTest {
         );
         assertTrue(LyricsService.shouldOfferEnglishSubtitles(tamil),
                 "Tamil non-Latin lyrics should offer English subtitles");
+
+        LyricsService.Candidate wrongBandWithThe = new LyricsService.Candidate(
+                "Stay", "The Score", 210, false,
+                "Wrong song lyrics", "[00:05.00]Wrong song lyrics"
+        );
+        assertTrue(LyricsService.pickBestCandidate(
+                Collections.singletonList(wrongBandWithThe), "Stay", "The Kid LAROI", 141) == null,
+                "Generic word 'The' must not match an unrelated artist");
+
+        LyricsService.Candidate remixVer = new LyricsService.Candidate(
+                "Starboy (Remix)", "The Weeknd", 230, false,
+                "Remix", "[00:05.00]Remix lyrics"
+        );
+        LyricsService.Candidate studioVer = new LyricsService.Candidate(
+                "Starboy", "The Weeknd", 230, false,
+                "Studio", "[00:05.00]Studio lyrics"
+        );
+        assertTrue(LyricsService.pickBestCandidate(
+                Arrays.asList(remixVer, studioVer), "Starboy", "The Weeknd", 230) == studioVer,
+                "Studio LRC must beat alternate Remix LRC at same duration");
     }
 
     private static void assertTrue(boolean cond, String message) {

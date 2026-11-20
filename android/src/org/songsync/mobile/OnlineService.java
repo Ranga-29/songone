@@ -14,7 +14,11 @@ import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.TimeZone;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
@@ -424,6 +428,51 @@ final class OnlineService {
 
     private static void requireSuccess(int code) throws IOException {
         if (code != HttpURLConnection.HTTP_OK) throw new IOException("The server returned HTTP " + code + ".");
+    }
+
+    static final class SearchResult {
+        final Track track;
+        final String album;
+        final int durationMs;
+
+        SearchResult(Track track, String album, int durationMs) {
+            this.track = track;
+            this.album = album == null ? "" : album.trim();
+            this.durationMs = Math.max(0, durationMs);
+        }
+    }
+
+    static List<SearchResult> searchTracks(String query) throws IOException {
+        if (query == null || query.trim().isEmpty()) return new ArrayList<>();
+        URI uri = URI.create(
+            "https://itunes.apple.com/search?media=music&entity=song&limit=12&term="
+                + URLEncoder.encode(query.trim(), "UTF-8"));
+        HttpURLConnection connection = connect(uri);
+        try {
+            JSONObject root = readJson(connection);
+            JSONArray results = root.optJSONArray("results");
+            List<SearchResult> out = new ArrayList<>();
+            if (results == null) return out;
+            Set<String> seen = new HashSet<>();
+            for (int i = 0; i < results.length(); i++) {
+                JSONObject item = results.optJSONObject(i);
+                if (item == null) continue;
+                String title = item.optString("trackName").trim();
+                String artist = item.optString("artistName").trim();
+                if (title.isEmpty()) continue;
+                String dedupKey = (title + "|" + artist).toLowerCase(Locale.ROOT);
+                if (!seen.add(dedupKey)) continue;
+                String trackId = String.valueOf(item.optLong("trackId", i + 1L));
+                URI artwork = artworkUri(item.optString("artworkUrl100"));
+                Track track = new Track(title, artist, "itunes:" + trackId, null, "", artwork);
+                out.add(new SearchResult(track, item.optString("collectionName"), item.optInt("trackTimeMillis", 0)));
+            }
+            return out;
+        } catch (JSONException error) {
+            throw new IOException("The search server sent an unexpected response.", error);
+        } finally {
+            connection.disconnect();
+        }
     }
 
     private OnlineService() { }
