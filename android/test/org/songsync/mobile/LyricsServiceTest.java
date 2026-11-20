@@ -212,6 +212,26 @@ public final class LyricsServiceTest {
         assertTrue(LyricsService.pickBestCandidate(
                 Arrays.asList(remixVer, studioVer), "Starboy", "The Weeknd", 230) == studioVer,
                 "Studio LRC must beat alternate Remix LRC at same duration");
+
+        LyricsService.Candidate offsetA = new LyricsService.Candidate(
+                "Kalasala Kalasala", "S.S. Thaman", 252, false,
+                "Line one", "[00:10.40]Line one\n[00:15.00]Line two"
+        );
+        LyricsService.Candidate offsetADup = new LyricsService.Candidate(
+                "Kalasala Kalasala", "S.S. Thaman", 252, false,
+                "Line one", "[00:10.45]Line one\n[00:15.05]Line two"
+        );
+        LyricsService.Candidate offsetB = new LyricsService.Candidate(
+                "Kalasala Kalasala", "S.S. Thaman", 252, false,
+                "Line one", "[00:04.31]Line one\n[00:09.00]Line two"
+        );
+        List<LyricsService.Candidate> rankedAlts = LyricsService.rankCandidates(
+                Arrays.asList(offsetA, offsetADup, offsetB), "Kalasala Kalasala", "S.S. Thaman", 252, "");
+        assertEqual(3, rankedAlts.size(), "All matching synced alternates should be ranked");
+        LyricsService.Lyrics withAlts = LyricsService.buildLyricsWithAlternates(rankedAlts.get(0), rankedAlts);
+        assertEqual(2, withAlts.alternates.size(), "Duplicate timing should collapse while distinct offset alternate stays");
+        assertEqual(10400, withAlts.alternates.get(0).synced.get(0).timeMs, "Primary start time preserved");
+        assertEqual(4310, withAlts.alternates.get(1).synced.get(0).timeMs, "Alternate start time preserved");
     }
 
     private static void assertTrue(boolean cond, String message) {

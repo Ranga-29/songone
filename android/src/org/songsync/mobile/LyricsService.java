@@ -171,6 +171,7 @@ final class LyricsService {
         final List<Line> synced;
         final String plain;
         final String source;
+        final List<Lyrics> alternates;
 
         Lyrics(
             String title,
@@ -181,6 +182,19 @@ final class LyricsService {
             String plain,
             String source
         ) {
+            this(title, artist, durationSec, instrumental, synced, plain, source, Collections.<Lyrics>emptyList());
+        }
+
+        Lyrics(
+            String title,
+            String artist,
+            int durationSec,
+            boolean instrumental,
+            List<Line> synced,
+            String plain,
+            String source,
+            List<Lyrics> alternates
+        ) {
             this.title = title == null ? "" : title;
             this.artist = artist == null ? "" : artist;
             this.durationSec = Math.max(0, durationSec);
@@ -188,6 +202,11 @@ final class LyricsService {
             this.synced = synced == null ? Collections.emptyList() : Collections.unmodifiableList(synced);
             this.plain = plain == null ? "" : plain;
             this.source = source == null ? "" : source;
+            this.alternates = alternates == null ? Collections.emptyList() : Collections.unmodifiableList(alternates);
+        }
+
+        Lyrics withAlternates(List<Lyrics> list) {
+            return new Lyrics(title, artist, durationSec, instrumental, synced, plain, source, list);
         }
 
         boolean hasSynced() {
@@ -407,15 +426,26 @@ final class LyricsService {
         int durationSec,
         String queryContext
     ) {
-        if (candidates == null || candidates.isEmpty()) return null;
+        List<Candidate> ranked = rankCandidates(candidates, queryTitle, queryArtist, durationSec, queryContext);
+        return ranked.isEmpty() ? null : ranked.get(0);
+    }
+
+    static List<Candidate> rankCandidates(
+        List<Candidate> candidates,
+        String queryTitle,
+        String queryArtist,
+        int durationSec,
+        String queryContext
+    ) {
+        if (candidates == null || candidates.isEmpty()) return Collections.emptyList();
         String normTitle = normalize(cleanTitle(queryTitle));
         String normArtist = normalize(cleanArtist(queryArtist));
         String mergedArtist = mergeInitials(normArtist);
         String mergedCandidateHint = queryTitle + " " + queryArtist + " " + (queryContext == null ? "" : queryContext);
         int queryScripts = detectNonLatinScripts(mergedCandidateHint);
         int titleWordCount = meaningfulWords(normTitle);
-        Candidate best = null;
-        int bestScore = Integer.MIN_VALUE;
+        final List<Candidate> passed = new ArrayList<>();
+        final List<Integer> scores = new ArrayList<>();
         for (Candidate c : candidates) {
             if (!c.hasAnyLyrics()) continue;
             String cTitle = normalize(cleanTitle(c.title));
@@ -474,12 +504,23 @@ final class LyricsService {
                 else if (diff <= 10) score += 6;
                 else if (diff > 25) score -= 18;
             }
-            if (score > bestScore) {
-                bestScore = score;
-                best = c;
+            if (score >= 14) {
+                passed.add(c);
+                scores.add(Integer.valueOf(score));
             }
         }
-        return bestScore >= 14 ? best : null;
+        if (passed.isEmpty()) return Collections.emptyList();
+        List<Integer> order = new ArrayList<>(passed.size());
+        for (int i = 0; i < passed.size(); i++) order.add(Integer.valueOf(i));
+        Collections.sort(order, new Comparator<Integer>() {
+            @Override
+            public int compare(Integer a, Integer b) {
+                return Integer.compare(scores.get(b).intValue(), scores.get(a).intValue());
+            }
+        });
+        List<Candidate> ranked = new ArrayList<>(passed.size());
+        for (Integer idx : order) ranked.add(passed.get(idx.intValue()));
+        return ranked;
     }
 
     static Lyrics toLyrics(Candidate candidate, String source) {
@@ -523,9 +564,10 @@ final class LyricsService {
                     }
                     List<Candidate> byFields = requestSearch(
                         "track_name=" + enc(title) + "&artist_name=" + enc(artist));
-                    Candidate best = pickBestCandidate(byFields, title, artist, durationSec, fallbackPlain);
+                    List<Candidate> rankedFields = rankCandidates(byFields, title, artist, durationSec, fallbackPlain);
+                    Candidate best = rankedFields.isEmpty() ? null : rankedFields.get(0);
                     if (best != null && (!best.syncedLyrics.isEmpty() || best.instrumental)) {
-                        return toLyrics(best, "lrclib");
+                        return buildLyricsWithAlternates(best, rankedFields);
                     }
                     if (plainFallback == null && best != null && best.hasAnyLyrics()) {
                         plainFallback = best;
@@ -534,9 +576,10 @@ final class LyricsService {
                 if (active.getAsBoolean()) {
                     String q = artist.isEmpty() ? title : (title + " " + artist);
                     List<Candidate> byQuery = requestSearch("q=" + enc(q));
-                    Candidate best = pickBestCandidate(byQuery, title, artist, durationSec, fallbackPlain);
+                    List<Candidate> rankedQuery = rankCandidates(byQuery, title, artist, durationSec, fallbackPlain);
+                    Candidate best = rankedQuery.isEmpty() ? null : rankedQuery.get(0);
                     if (best != null && (!best.syncedLyrics.isEmpty() || best.instrumental)) {
-                        return toLyrics(best, "lrclib");
+                        return buildLyricsWithAlternates(best, rankedQuery);
                     }
                     if (plainFallback == null && best != null) {
                         plainFallback = best;
@@ -546,9 +589,10 @@ final class LyricsService {
                 if (active.getAsBoolean() && !shortTitle.isEmpty() && !shortTitle.equals(title)) {
                     String qShort = artist.isEmpty() ? shortTitle : (shortTitle + " " + artist);
                     List<Candidate> byShort = requestSearch("q=" + enc(qShort));
-                    Candidate bestShort = pickBestCandidate(byShort, shortTitle, artist, durationSec, fallbackPlain);
+                    List<Candidate> rankedShort = rankCandidates(byShort, shortTitle, artist, durationSec, fallbackPlain);
+                    Candidate bestShort = rankedShort.isEmpty() ? null : rankedShort.get(0);
                     if (bestShort != null && (!bestShort.syncedLyrics.isEmpty() || bestShort.instrumental)) {
-                        return toLyrics(bestShort, "lrclib");
+                        return buildLyricsWithAlternates(bestShort, rankedShort);
                     }
                     if (plainFallback == null && bestShort != null) {
                         plainFallback = bestShort;
@@ -568,6 +612,27 @@ final class LyricsService {
             );
         }
         return null;
+    }
+
+    static Lyrics buildLyricsWithAlternates(Candidate primary, List<Candidate> ranked) {
+        Lyrics base = toLyrics(primary, "lrclib");
+        if (base == null || ranked == null || ranked.size() <= 1) return base;
+        List<Lyrics> alternates = new ArrayList<>();
+        alternates.add(base);
+        Set<String> seenSignatures = new HashSet<>();
+        int primaryFirstMs = base.synced.isEmpty() ? -1 : (base.synced.get(0).timeMs / 400);
+        seenSignatures.add(base.durationSec + ":" + primaryFirstMs + ":" + base.synced.size());
+        for (int i = 1; i < ranked.size() && alternates.size() < 5; i++) {
+            Candidate cand = ranked.get(i);
+            if (cand.syncedLyrics.isEmpty()) continue;
+            Lyrics parsed = toLyrics(cand, "lrclib");
+            if (parsed == null || parsed.synced.isEmpty()) continue;
+            String sig = parsed.durationSec + ":" + (parsed.synced.get(0).timeMs / 400) + ":" + parsed.synced.size();
+            if (seenSignatures.add(sig)) {
+                alternates.add(parsed);
+            }
+        }
+        return alternates.size() <= 1 ? base : base.withAlternates(alternates);
     }
 
     private static Candidate requestGet(String title, String artist, int durationSec)
