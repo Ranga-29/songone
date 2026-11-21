@@ -3,6 +3,7 @@ package org.songsync.mobile;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
@@ -29,6 +30,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.text.Editable;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
@@ -46,6 +48,7 @@ import android.widget.PopupMenu;
 import android.widget.ProgressBar;
 import android.widget.SeekBar;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 
 import org.songsync.mobile.MobileUi.Action;
@@ -58,8 +61,12 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.net.ConnectException;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URLEncoder;
+import java.net.UnknownHostException;
+import javax.net.ssl.SSLException;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -150,7 +157,7 @@ public final class MainActivity extends Activity {
     private Button pause;
     private MobileUi.ActionButton lyricsToggle;
     private Button audioModeButton;
-    private Button hqModeButton;
+    private Switch hqModeButton;
     private Button resetDeviceCalButton;
     private TextView outputDeviceStatus;
     private volatile AudioEffects.AudioMode activeAudioMode = AudioEffects.AudioMode.NORMAL;
@@ -210,7 +217,7 @@ public final class MainActivity extends Activity {
     private Button online;
     private Button markIssue;
     private Button exportLog;
-    private Button devToggle;
+    private Switch devToggle;
     private Button devClear;
     private TextView devPanel;
     private final ArrayDeque<String> devLines = new ArrayDeque<>(14);
@@ -227,6 +234,8 @@ public final class MainActivity extends Activity {
     private int pendingSearchDurationMs;
     private String lastNotifTitle = "";
     private String lastNotifStatus = "";
+    private boolean notificationPermissionRequested;
+    private String lastAnnouncedStatusKey = "";
 
     private static final class Session {
         private static final int TIMELINE_LIMIT = 20;
@@ -534,7 +543,6 @@ public final class MainActivity extends Activity {
         } catch (PackageManager.NameNotFoundException ignored) {
             versionName = "unknown";
         }
-        getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
         preferredGuide = prefs().getInt("lyric_guide", PRONUNCIATION);
         devMode = prefs().getBoolean("dev_mode_logs", false);
@@ -549,10 +557,6 @@ public final class MainActivity extends Activity {
         PlaybackKeepAliveService.setStopCallback(() -> ui.post(() -> {
             if (!isDestroyed() && session != null) finishSession("Stopped.");
         }));
-        if (Build.VERSION.SDK_INT >= 33
-            && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 4);
-        }
 
         mobile = new MobileUi(this, this::toggleSync);
         buildHomeScreen();
@@ -672,6 +676,8 @@ public final class MainActivity extends Activity {
         remaining.setGravity(Gravity.END);
         playerOffset = mobile.caption("", 12, Color.WHITE);
         playerOffset.setGravity(Gravity.CENTER);
+        playerOffset.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        updateTimeAccessibility(0, 0);
         mobile.actions(playerTrackDetails, 3, position, playerOffset, remaining);
 
         LinearLayout footer = mobile.playerFooter();
@@ -699,11 +705,15 @@ public final class MainActivity extends Activity {
 
         timingPanel = mobile.panel();
         mobile.section(timingPanel, "Sync timing", 0);
-        mobile.append(timingPanel, mobile.caption("Fine-tune timing in 25 ms steps.", 14, MobileUi.MUTED), 4);
-        earlier = mobile.button("25 ms earlier", false, () -> setAdvance(advanceMs + 25));
-        later = mobile.button("25 ms later", false, () -> setAdvance(advanceMs - 25));
+        mobile.append(timingPanel, mobile.caption(
+            "If playback sounds slightly ahead or behind the nearby music, nudge timing in 25 ms steps.",
+            14, MobileUi.MUTED), 4);
+        earlier = mobile.button("Play earlier (+25 ms)", false, () -> setAdvance(advanceMs + 25));
+        earlier.setContentDescription("Play my audio 25 milliseconds earlier");
+        later = mobile.button("Play later (−25 ms)", false, () -> setAdvance(advanceMs - 25));
+        later.setContentDescription("Play my audio 25 milliseconds later");
         mobile.actions(timingPanel, 10, earlier, later);
-        timing = mobile.button("Reset · 0 ms", false, () -> setAdvance(0));
+        timing = mobile.button("Timing offset: 0 ms", false, () -> setAdvance(0));
         mobile.append(timingPanel, timing, 8);
         pause = mobile.button("Pause sync", false, this::toggleSync);
         pause.setEnabled(false);
@@ -713,10 +723,20 @@ public final class MainActivity extends Activity {
         markIssue.setEnabled(false);
         mobile.append(timingPanel, markIssue, 8);
         logStatus = mobile.caption("", 14, MobileUi.MUTED);
+        logStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         logStatus.setVisibility(View.GONE);
         mobile.append(timingPanel, logStatus, 8);
         timingPanel.setVisibility(View.GONE);
         mobile.append(content, timingPanel, 14);
+    }
+
+    private void updateTimeAccessibility(int currentMs, int durationMs) {
+        if (position != null) {
+            position.setContentDescription("Elapsed time " + clock(currentMs));
+        }
+        if (remaining != null) {
+            remaining.setContentDescription("Remaining time " + clock(Math.max(0, durationMs - currentMs)));
+        }
     }
 
     private void toggleTimingPanel() {
@@ -826,13 +846,13 @@ public final class MainActivity extends Activity {
 
         lyricRows = mobile.column();
         mobile.append(lyricsCard, lyricRows, 8);
-        lyricsPrev = mobile.caption("", 24, 0x99ffffff);
+        lyricsPrev = mobile.caption("", 24, 0xb8ffffff);
         lyricsCurrent = new LyricSweepView(this);
         lyricsCurrent.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         lyricsSubtitle = mobile.caption("", 18, 0xffe5dfe6);
         lyricsSubtitle.setTypeface(Typeface.DEFAULT, Typeface.NORMAL);
-        lyricsNext1 = mobile.caption("", 27, 0xa8ffffff);
-        lyricsNext2 = mobile.caption("", 25, 0x88ffffff);
+        lyricsNext1 = mobile.caption("", 27, 0xccffffff);
+        lyricsNext2 = mobile.caption("", 25, 0xa8ffffff);
         for (TextView line : new TextView[] {lyricsPrev, lyricsCurrent, lyricsSubtitle, lyricsNext1, lyricsNext2}) {
             if (line != lyricsCurrent) {
                 if (line != lyricsSubtitle) line.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
@@ -865,14 +885,19 @@ public final class MainActivity extends Activity {
         lyricsAltBtn.setVisibility(View.GONE);
         lyricsTimingBar.addView(lyricsAltBtn, new LinearLayout.LayoutParams(-2, -2));
         Button minus2 = makeLyricsTimingButton("−2s", () -> nudgeLyricsOffset(-2000));
+        minus2.setContentDescription("Show lyrics 2 seconds earlier");
         Button minusHalf = makeLyricsTimingButton("−0.5s", () -> nudgeLyricsOffset(-500));
+        minusHalf.setContentDescription("Show lyrics 0.5 seconds earlier");
         lyricsOffsetResetBtn = makeLyricsTimingButton("0.0s", this::resetLyricsOffset);
+        lyricsOffsetResetBtn.setContentDescription("Reset lyrics timing");
         Button plusHalf = makeLyricsTimingButton("+0.5s", () -> nudgeLyricsOffset(500));
+        plusHalf.setContentDescription("Show lyrics 0.5 seconds later");
         Button plus2 = makeLyricsTimingButton("+2s", () -> nudgeLyricsOffset(2000));
+        plus2.setContentDescription("Show lyrics 2 seconds later");
         View[] controls = new View[] {minus2, minusHalf, lyricsOffsetResetBtn, plusHalf, plus2};
         for (int i = 0; i < controls.length; i++) {
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1f);
-            lp.leftMargin = mobile.dp(4);
+            lp.setMarginStart(mobile.dp(4));
             lyricsTimingBar.addView(controls[i], lp);
         }
         mobile.append(lyricsCard, lyricsTimingBar, 10);
@@ -880,12 +905,12 @@ public final class MainActivity extends Activity {
 
     private Button makeLyricsTimingButton(String label, Runnable action) {
         Button b = mobile.button(label, false, action);
-        b.setTextSize(11);
-        b.setPadding(mobile.dp(6), mobile.dp(4), mobile.dp(6), mobile.dp(4));
+        b.setTextSize(13);
+        b.setPadding(mobile.dp(6), mobile.dp(8), mobile.dp(6), mobile.dp(8));
         b.setMinWidth(0);
         b.setMinimumWidth(0);
-        b.setMinHeight(0);
-        b.setMinimumHeight(mobile.dp(28));
+        b.setMinHeight(mobile.dp(48));
+        b.setMinimumHeight(mobile.dp(48));
         return b;
     }
 
@@ -975,9 +1000,10 @@ public final class MainActivity extends Activity {
         LinearLayout audio = mobile.panel();
         outputDeviceStatus = mobile.caption("Output: detecting route…", 14, MobileUi.MUTED);
         mobile.append(audio, outputDeviceStatus, 0);
-        audioModeButton = mobile.button("Audio: " + activeAudioMode.label, false, this::cycleAudioMode);
-        hqModeButton = mobile.button(hqModeEnabled ? "HQ mode · ON" : "HQ mode · OFF", false, this::toggleHqMode);
-        mobile.actions(audio, 10, audioModeButton, hqModeButton);
+        audioModeButton = mobile.button("Sound profile: " + activeAudioMode.label, false, this::showAudioModeDialog);
+        hqModeButton = mobile.toggleSwitch("Best audio quality", hqModeEnabled, this::setHqMode);
+        mobile.append(audio, audioModeButton, 10);
+        mobile.append(audio, hqModeButton, 8);
         mobile.append(content, audio, 8);
 
         mobile.section(content, "Calibration", 20);
@@ -989,6 +1015,7 @@ public final class MainActivity extends Activity {
         mobile.append(calibration, calibrateSpeaker, 10);
         mobile.append(calibration, resetDeviceCalButton, 8);
         settingsStatus = mobile.caption("", 14, MobileUi.MUTED);
+        settingsStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         settingsStatus.setVisibility(View.GONE);
         mobile.append(calibration, settingsStatus, 8);
         mobile.append(content, calibration, 8);
@@ -997,12 +1024,13 @@ public final class MainActivity extends Activity {
         LinearLayout diagnostics = mobile.panel();
         exportLog = mobile.button("Export sync log", false, this::pickLogDestination);
         exportLog.setEnabled(syncLog.hasMarks());
-        devToggle = mobile.button("Developer mode · OFF", false, this::toggleDevMode);
+        devToggle = mobile.toggleSwitch("Developer mode", devMode, this::setDevMode);
         devClear = mobile.button("Clear logs", false, this::clearDevLogs);
         mobile.append(diagnostics, exportLog, 0);
         mobile.append(diagnostics, devToggle, 8);
         mobile.append(diagnostics, devClear, 8);
         settingsLogStatus = mobile.caption("", 14, MobileUi.MUTED);
+        settingsLogStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         settingsLogStatus.setVisibility(View.GONE);
         mobile.append(diagnostics, settingsLogStatus, 8);
         devPanel = mobile.caption("Developer mode logs will appear here while syncing.", 12, MobileUi.MUTED);
@@ -1071,6 +1099,30 @@ public final class MainActivity extends Activity {
                 PlaybackKeepAliveService.updateNotification(this, notifTitle, notifStatus);
             }
         }
+        updateKeepScreenOn();
+        announceStatusTransition(message);
+    }
+
+    private void updateKeepScreenOn() {
+        if (session != null || started) {
+            getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } else {
+            getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
+    }
+
+    private void announceStatusTransition(CharSequence rawMessage) {
+        if (rawMessage == null) return;
+        String text = rawMessage.toString().trim();
+        if (text.isEmpty() || text.equals(PLAYER_IDLE)) return;
+        String key = text
+            .replaceAll("\\(\\d+s\\)…?", "")
+            .replaceAll("at \\d+s…?", "")
+            .replaceAll("\\([+\\-−]?\\d+\\s*ms[^)]*\\)", "")
+            .trim();
+        if (key.equals(lastAnnouncedStatusKey)) return;
+        lastAnnouncedStatusKey = key;
+        mobile.announceStatus(text);
     }
 
     private void showCalibrationStatus(CharSequence message) {
@@ -1185,6 +1237,7 @@ public final class MainActivity extends Activity {
                     displayedDuration = durationSecond;
                     position.setText(clock(current));
                     remaining.setText("−" + clock(duration - current));
+                    updateTimeAccessibility(current, duration);
                 }
                 if (active != null && active.matching && !active.uncertain
                     && !active.paused && !active.sourcePaused && !active.liveLinkOpened
@@ -1337,8 +1390,10 @@ public final class MainActivity extends Activity {
     private void resetDisplayedTime() {
         displayedSecond = -1;
         displayedDuration = -1;
+        int totalMs = trackLabel.equals(selectedRecordingName) ? selectedDurationMs : 0;
         position.setText("0:00");
-        remaining.setText("−" + clock(trackLabel.equals(selectedRecordingName) ? selectedDurationMs : 0));
+        remaining.setText("−" + clock(totalMs));
+        updateTimeAccessibility(0, totalMs);
     }
 
     private void toggleLyrics() {
@@ -1692,12 +1747,16 @@ public final class MainActivity extends Activity {
             if (altCount > 1) {
                 lyricsAltBtn.setVisibility(View.VISIBLE);
                 setTextIfChanged(lyricsAltBtn, "Alt " + (lyricsAltIndex + 1) + "/" + altCount);
+                lyricsAltBtn.setContentDescription(
+                    "Lyrics version " + (lyricsAltIndex + 1) + " of " + altCount + ". Tap to switch version");
             } else {
                 lyricsAltBtn.setVisibility(View.GONE);
             }
         }
         if (lyricsOffsetResetBtn != null) {
-            setTextIfChanged(lyricsOffsetResetBtn, formatShiftLabel(totalShiftMs));
+            String shiftLabel = formatShiftLabel(totalShiftMs);
+            setTextIfChanged(lyricsOffsetResetBtn, shiftLabel);
+            lyricsOffsetResetBtn.setContentDescription("Reset lyrics timing. Current offset " + shiftLabel);
         }
     }
 
@@ -1921,7 +1980,11 @@ public final class MainActivity extends Activity {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.setType("audio/*");
         intent.addCategory(Intent.CATEGORY_OPENABLE);
-        startActivityForResult(intent, AUDIO_PICKER);
+        try {
+            startActivityForResult(intent, AUDIO_PICKER);
+        } catch (ActivityNotFoundException error) {
+            status.setText("No file picker is available on this device.");
+        }
     }
 
     private void markSyncIssue() {
@@ -2068,7 +2131,11 @@ public final class MainActivity extends Activity {
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("application/octet-stream");
         intent.putExtra(Intent.EXTRA_TITLE, buildLogExportFilename());
-        startActivityForResult(intent, EXPORT_LOG);
+        try {
+            startActivityForResult(intent, EXPORT_LOG);
+        } catch (ActivityNotFoundException error) {
+            showLogStatus("No file picker is available on this device.");
+        }
     }
 
     private void exportSyncLog(Uri destination) {
@@ -2091,32 +2158,41 @@ public final class MainActivity extends Activity {
         settingsLogStatus.setVisibility(View.VISIBLE);
     }
 
-    private void toggleDevMode() {
-        devMode = !devMode;
+    private void setDevMode(boolean enabled) {
+        if (devMode == enabled) return;
+        devMode = enabled;
         prefs().edit().putBoolean("dev_mode_logs", devMode).apply();
         refreshDevUi();
+        refreshOutputDeviceStatus();
         if (devMode) {
             devLog("dev_enabled", "Developer sync/unsync logging enabled.", session, System.nanoTime(), null, null, 0L);
         }
     }
 
     private void clearDevLogs() {
-        synchronized (devLines) {
-            devLines.clear();
-        }
-        logWriter.execute(() -> {
-            syncLog.clear();
-            ui.post(() -> {
-                if (session == null) exportLog.setEnabled(syncLog.hasMarks());
-                refreshDevUi();
-                showLogStatus("Logs cleared.");
-            });
-        });
+        new AlertDialog.Builder(this)
+            .setTitle("Clear sync logs?")
+            .setMessage("This deletes all saved sync markers and developer logs on this device.")
+            .setPositiveButton("Clear", (dialog, which) -> {
+                synchronized (devLines) {
+                    devLines.clear();
+                }
+                logWriter.execute(() -> {
+                    syncLog.clear();
+                    ui.post(() -> {
+                        if (session == null) exportLog.setEnabled(syncLog.hasMarks());
+                        refreshDevUi();
+                        showLogStatus("Logs cleared.");
+                    });
+                });
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
     }
 
     private void refreshDevUi() {
         if (devToggle == null || devClear == null || devPanel == null) return;
-        devToggle.setText(devMode ? "Developer mode · ON" : "Developer mode · OFF");
+        if (devToggle.isChecked() != devMode) devToggle.setChecked(devMode);
         int vis = devMode ? View.VISIBLE : View.GONE;
         devClear.setVisibility(vis);
         devPanel.setVisibility(vis);
@@ -2301,7 +2377,7 @@ public final class MainActivity extends Activity {
         calibrateAfterPermission = false;
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             identifyAfterPermission = identify;
-            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, MIC_PERMISSION);
+            requestMicPermission();
             return;
         }
         if (identify) startOnlineLookup();
@@ -2312,10 +2388,35 @@ public final class MainActivity extends Activity {
         identifyAfterPermission = false;
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             calibrateAfterPermission = true;
-            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, MIC_PERMISSION);
+            requestMicPermission();
             return;
         }
         startSpeakerCalibration();
+    }
+
+    private void requestMicPermission() {
+        new AlertDialog.Builder(this)
+            .setTitle("Microphone access needed")
+            .setMessage("Song Sync uses the microphone to hear music playing nearby and match playback timing. Audio is processed live and is not stored.")
+            .setPositiveButton("Continue", (d, w) ->
+                requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, MIC_PERMISSION))
+            .setNegativeButton("Not now", (d, w) -> {
+                calibrateAfterPermission = false;
+                identifyAfterPermission = false;
+                pendingSearchTrack = null;
+                pendingSearchDurationMs = 0;
+                status.setText("Microphone permission is needed to listen to nearby music.");
+            })
+            .show();
+    }
+
+    private void requestNotificationPermissionIfNeeded() {
+        if (notificationPermissionRequested) return;
+        if (Build.VERSION.SDK_INT >= 33
+            && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            notificationPermissionRequested = true;
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 4);
+        }
     }
 
     @Override
@@ -2336,13 +2437,28 @@ public final class MainActivity extends Activity {
                 else if (id) startOnlineLookup();
                 else if (selected != null) startSession();
             } else {
-                status.setText("Microphone permission is needed to listen.");
+                status.setText("Microphone permission is needed to listen to nearby music.");
                 if (cal) showCalibrationStatus(status.getText());
+                if (!shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
+                    new AlertDialog.Builder(this)
+                        .setTitle("Allow microphone in Settings")
+                        .setMessage("Microphone access is turned off for Song Sync. Open Settings -> Permissions to allow microphone access.")
+                        .setPositiveButton("Open settings", (d, w) -> {
+                            try {
+                                startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.fromParts("package", getPackageName(), null)));
+                            } catch (RuntimeException ignored) {
+                            }
+                        })
+                        .setNegativeButton("Cancel", null)
+                        .show();
+                }
             }
         }
     }
 
     private Session startOnlineTask(String message) {
+        requestNotificationPermissionIfNeeded();
         Session active = new Session(null);
         session = active;
         exportLog.setEnabled(false);
@@ -2825,8 +2941,8 @@ public final class MainActivity extends Activity {
                 });
             } catch (IOException | RuntimeException error) {
                 devLog("lookup_error", error.getMessage(), active, System.nanoTime(), null, null, 0L);
-                update(active, () -> finishSession(
-                    "Online lookup failed. " + (error.getMessage() == null ? "" : error.getMessage())));
+                update(active, () -> finishSession(friendlyErrorMessage(
+                    "Couldn’t identify the song. Check your connection and try again.", error)));
             } finally {
                 synchronized (lookupLock) {
                     lookupDone[0] = true;
@@ -3010,7 +3126,7 @@ public final class MainActivity extends Activity {
             pendingSearchDurationMs = durationMs;
             identifyAfterPermission = false;
             calibrateAfterPermission = false;
-            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, MIC_PERMISSION);
+            requestMicPermission();
             return;
         }
         OnlineService.Track cachedTrack = cachedDownloadedTrack;
@@ -3118,8 +3234,8 @@ public final class MainActivity extends Activity {
             target = null;
         } catch (IOException | RuntimeException error) {
             devLog("download_error", error.getMessage(), active, System.nanoTime(), null, null, 0L);
-            update(active, () -> finishSession(
-                "Audio download failed. " + (error.getMessage() == null ? "" : error.getMessage())));
+            update(active, () -> finishSession(friendlyErrorMessage(
+                "Couldn’t download this song. Try again or choose an audio file.", error)));
         } finally {
             if (target != null) target.delete();
         }
@@ -3236,6 +3352,7 @@ public final class MainActivity extends Activity {
     }
 
     private void configureSessionUi(Session active) {
+        requestNotificationPermissionIfNeeded();
         exportLog.setEnabled(false);
         choose.setEnabled(false);
         online.setEnabled(false);
@@ -3628,9 +3745,9 @@ public final class MainActivity extends Activity {
                         "Calibration signal was unclear. Raise media volume slightly and try again."));
                 }
             } catch (IOException | RuntimeException error) {
-                update(active, () -> finishSession(
-                    "Speaker calibration failed. "
-                        + (error.getMessage() == null ? "" : error.getMessage())));
+                devLog("calibration_error", error.getMessage(), active, System.nanoTime(), null, null, 0L);
+                update(active, () -> finishSession(friendlyErrorMessage(
+                    "Speaker calibration couldn’t finish. Try again in a quiet room.", error)));
             } catch (InterruptedException ignored) {
                 Thread.currentThread().interrupt();
             } finally {
@@ -3752,8 +3869,9 @@ public final class MainActivity extends Activity {
                 }
                 Throwable err = prepareError.get();
                 if (err != null) {
+                    devLog("prepare_error", err.getMessage(), active, System.nanoTime(), null, null, 0L);
                     update(active, () -> finishSession(
-                        err.getMessage() == null ? "Couldn’t open this recording." : err.getMessage()));
+                        friendlyErrorMessage("Couldn’t open this recording.", err)));
                     return;
                 }
                 Matcher matcher = preparedMatcher.get();
@@ -3771,16 +3889,18 @@ public final class MainActivity extends Activity {
                 }
                 if (session == active && active.captureActive) {
                     IOException err = handed.micError;
-                    String msg = err != null && err.getMessage() != null
-                        ? err.getMessage() : "Microphone recording stopped.";
-                    update(active, () -> finishSession(msg));
+                    devLog("capture_error", err != null ? err.getMessage() : "handed_mic_stopped",
+                        active, System.nanoTime(), null, null, 0L);
+                    update(active, () -> finishSession(
+                        friendlyErrorMessage("Microphone recording stopped.", err)));
                 }
             } else {
                 captureLoop(active, mic, window);
             }
         } catch (IOException | RuntimeException error) {
+            devLog("capture_error", error.getMessage(), active, System.nanoTime(), null, null, 0L);
             update(active, () -> finishSession(
-                error.getMessage() == null ? "Couldn’t open this recording." : error.getMessage()));
+                friendlyErrorMessage("Couldn’t open this recording.", error)));
         } finally {
             active.captureActive = false;
             if (handed != null) {
@@ -4653,7 +4773,88 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private static String syncStatusText(Session active, PcmPlayer player, boolean adjusting) {
+    private static String friendlyErrorMessage(String fallback, Throwable error) {
+        if (error == null) return fallback;
+        Throwable current = error;
+        while (current != null) {
+            if (current instanceof UnknownHostException
+                || current instanceof SocketTimeoutException
+                || current instanceof ConnectException
+                || current instanceof SSLException) {
+                return "No internet connection or request timed out. Check your connection and try again.";
+            }
+            String msg = current.getMessage();
+            if (msg != null) {
+                String lower = msg.toLowerCase(Locale.ROOT);
+                if (lower.contains("unable to resolve host")
+                    || lower.contains("timed out")
+                    || lower.contains("timeout")
+                    || lower.contains("failed to connect")
+                    || lower.contains("network is unreachable")
+                    || lower.contains("connection abort")
+                    || lower.contains("connection reset")) {
+                    return "No internet connection or request timed out. Check your connection and try again.";
+                }
+                if (lower.contains("http 429") || lower.contains("too many requests")) {
+                    return "Service is busy right now. Wait a moment and try again.";
+                }
+                if (lower.contains("http 500") || lower.contains("http 502")
+                    || lower.contains("http 503") || lower.contains("http 504")) {
+                    return "The music service is temporarily unavailable. Try again shortly.";
+                }
+                if (lower.contains("built-in downloader failed")
+                    || lower.contains("http error")
+                    || lower.contains("the server returned http")
+                    || lower.contains("didn’t supply playable audio")
+                    || lower.contains("didn't supply playable audio")
+                    || lower.contains("duplicated audio segments")
+                    || lower.contains("stopped before returning audio")
+                    || lower.contains("unexpected response")) {
+                    return "Couldn’t download a playable recording for this song. Try another song or choose an audio file.";
+                }
+                if (lower.contains("at least 6 seconds")
+                    || lower.contains("longer than 12 minutes")
+                    || lower.contains("no playable audio")
+                    || lower.contains("no channels")
+                    || lower.contains("unsupported pcm encoding")
+                    || lower.contains("unsupported audio sample rate")
+                    || lower.contains("couldn’t open the microphone")
+                    || lower.contains("couldn't open the microphone")
+                    || lower.contains("microphone recording stopped")) {
+                    return msg;
+                }
+            }
+            current = current.getCause();
+        }
+        return fallback;
+    }
+
+    private String syncStatusText(Session active, PcmPlayer player, boolean adjusting) {
+        if (!devMode) {
+            if (active != null && active.liveLinkOpened) {
+                return "Opened in external app · sync not verified";
+            }
+            if (active != null && active.syncTracker != null
+                && active.syncTracker.state != PlaybackTiming.SyncState.SYNCED) {
+                if (active.syncTracker.state == PlaybackTiming.SyncState.DRIFT_DETECTED
+                    || active.syncTracker.state == PlaybackTiming.SyncState.RESYNCING) {
+                    return "Adjusting sync…";
+                }
+                if (active.syncTracker.state == PlaybackTiming.SyncState.NO_MATCH) {
+                    return "Lost the song · keep it playing nearby";
+                }
+                return "Checking sync…";
+            }
+            if (player != null && SpeakerSync.isBuiltInSpeakerLabel(player.routedOutputDevice)) {
+                boolean known = player.hasCalibratedOffset
+                    || (active != null && "confirmed".equals(active.speakerProbeState));
+                if (known) {
+                    return adjusting ? "Adjusting sync · speaker" : "In sync · speaker";
+                }
+                return adjusting ? "Adjusting sync · speaker" : "In sync · speaker (not calibrated)";
+            }
+            return adjusting ? "Adjusting sync…" : "In sync";
+        }
         String hqTag = active != null && active.hqUpgraded ? " · HQ" : "";
         if (active != null && active.liveLinkOpened) {
             return "Sync unverified · live link" + hqTag;
@@ -5245,8 +5446,18 @@ public final class MainActivity extends Activity {
 
     private void setAdvance(int requested) {
         advanceMs = Math.max(-1500, Math.min(1500, requested));
-        timing.setText(String.format(Locale.ROOT, "Reset · %+d ms", advanceMs));
-        playerOffset.setText(advanceMs == 0 ? "" : String.format(Locale.ROOT, "%+d ms", advanceMs));
+        if (advanceMs == 0) {
+            timing.setText("Timing offset: 0 ms");
+        } else if (advanceMs > 0) {
+            timing.setText(String.format(Locale.getDefault(), "Reset timing (%d ms earlier)", advanceMs));
+        } else {
+            timing.setText(String.format(Locale.getDefault(), "Reset timing (%d ms later)", Math.abs(advanceMs)));
+        }
+        playerOffset.setText(advanceMs == 0 ? "" : String.format(Locale.getDefault(), "%+d ms", advanceMs));
+        playerOffset.setImportantForAccessibility(
+            advanceMs == 0 ? View.IMPORTANT_FOR_ACCESSIBILITY_NO : View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        playerOffset.setContentDescription(
+            advanceMs == 0 ? "" : String.format(Locale.getDefault(), "Timing offset %+d milliseconds", advanceMs));
         Session active = session;
         if (active != null) {
             if (("sampling".equals(active.speakerProbeState)
@@ -5360,6 +5571,7 @@ public final class MainActivity extends Activity {
         PlaybackKeepAliveService.stopService(this);
         status.setText(message);
         if (wasCalibrating) showCalibrationStatus(message);
+        updateKeepScreenOn();
     }
 
     @Override
@@ -5376,25 +5588,40 @@ public final class MainActivity extends Activity {
         super.onStop();
     }
 
-    private void cycleAudioMode() {
-        activeAudioMode = activeAudioMode.next();
-        prefs().edit().putString("audio_mode", activeAudioMode.name()).apply();
-        if (audioModeButton != null) {
-            audioModeButton.setText("Audio: " + activeAudioMode.label);
+    private void showAudioModeDialog() {
+        AudioEffects.AudioMode[] modes = AudioEffects.AudioMode.values();
+        String[] labels = new String[modes.length];
+        int selectedIndex = 0;
+        for (int i = 0; i < modes.length; i++) {
+            labels[i] = modes[i].label;
+            if (modes[i] == activeAudioMode) selectedIndex = i;
         }
-        PcmPlayer p = pcmPlayer;
-        if (p != null) {
-            p.setAudioMode(activeAudioMode);
-            p.calibrationLoaded = false;
-        }
-        refreshOutputDeviceStatus();
+        new AlertDialog.Builder(this)
+            .setTitle("Sound profile")
+            .setSingleChoiceItems(labels, selectedIndex, (dialog, which) -> {
+                activeAudioMode = modes[which];
+                prefs().edit().putString("audio_mode", activeAudioMode.name()).apply();
+                if (audioModeButton != null) {
+                    audioModeButton.setText("Sound profile: " + activeAudioMode.label);
+                }
+                PcmPlayer p = pcmPlayer;
+                if (p != null) {
+                    p.setAudioMode(activeAudioMode);
+                    p.calibrationLoaded = false;
+                }
+                refreshOutputDeviceStatus();
+                dialog.dismiss();
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
     }
 
-    private void toggleHqMode() {
-        hqModeEnabled = !hqModeEnabled;
+    private void setHqMode(boolean enabled) {
+        if (hqModeEnabled == enabled) return;
+        hqModeEnabled = enabled;
         prefs().edit().putBoolean("hq_mode_enabled", hqModeEnabled).apply();
-        if (hqModeButton != null) {
-            hqModeButton.setText(hqModeEnabled ? "HQ mode · ON" : "HQ mode · OFF");
+        if (hqModeButton != null && hqModeButton.isChecked() != hqModeEnabled) {
+            hqModeButton.setChecked(hqModeEnabled);
         }
         Session active = session;
         if (hqModeEnabled && active != null && started && !active.hqUpgraded) {
@@ -5403,14 +5630,21 @@ public final class MainActivity extends Activity {
     }
 
     private void resetDeviceCalibration() {
-        deviceCalibration.resetAll();
-        clearSpeakerCalibration();
-        prefs().edit().remove("device_cal_profiles_v1").apply();
-        PcmPlayer p = pcmPlayer;
-        if (p != null) p.calibrationLoaded = false;
-        refreshOutputDeviceStatus();
-        status.setText("Device calibration reset.");
-        showCalibrationStatus(status.getText());
+        new AlertDialog.Builder(this)
+            .setTitle("Reset device calibration?")
+            .setMessage("This removes saved speaker and headphone timing calibrations. You can re-calibrate anytime.")
+            .setPositiveButton("Reset", (dialog, which) -> {
+                deviceCalibration.resetAll();
+                clearSpeakerCalibration();
+                prefs().edit().remove("device_cal_profiles_v1").apply();
+                PcmPlayer p = pcmPlayer;
+                if (p != null) p.calibrationLoaded = false;
+                refreshOutputDeviceStatus();
+                status.setText("Device calibration reset.");
+                showCalibrationStatus(status.getText());
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
     }
 
     private void registerOutputRouteListener() {
@@ -5461,9 +5695,14 @@ public final class MainActivity extends Activity {
         boolean lowLat = p != null && p.lowLatency;
         DeviceCalibration.Profile prof = deviceCalibration.getOrCreate(
             label, rate, lowLat, activeAudioMode.label);
-        String calText = prof.isUsable()
-            ? String.format(Locale.ROOT, " (%+d ms · %.0f%%)", prof.activeOffsetMs(), prof.confidence * 100.0)
-            : " (uncalibrated)";
+        String calText;
+        if (devMode) {
+            calText = prof.isUsable()
+                ? String.format(Locale.ROOT, " (%+d ms · %.0f%%)", prof.activeOffsetMs(), prof.confidence * 100.0)
+                : " (uncalibrated)";
+        } else {
+            calText = prof.isUsable() ? " (calibrated)" : "";
+        }
         outputDeviceStatus.setText("Output: " + type.displayName + calText);
     }
 

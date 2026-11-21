@@ -25,6 +25,7 @@ import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewTreeObserver;
 import android.view.Window;
+import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.animation.DecelerateInterpolator;
 import android.widget.Button;
@@ -32,11 +33,13 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 
 import java.util.Arrays;
 import java.util.EnumMap;
 import java.util.List;
+import java.util.function.Consumer;
 
 final class MobileUi {
     static final int BACKGROUND = 0xff100e13;
@@ -73,6 +76,7 @@ final class MobileUi {
     private final PlayerLayer playerLayer;
     private final LinearLayout playerSheet;
     private final FrameLayout playerHeader;
+    private final Button playerDismiss;
     private final PlayerBackdrop playerBackdrop;
     private ScrollView playerScroll;
     private View playerArtworkArea;
@@ -185,9 +189,9 @@ final class MobileUi {
         playerLayer.addView(playerBackdrop, new FrameLayout.LayoutParams(-1, -1));
         playerSheet = column();
         playerHeader = new FrameLayout(activity);
-        Button dismiss = actionButton("Minimize Now Playing", Action.COLLAPSE, 22, false, this::dismissPlayer);
-        dismiss.setBackground(ripple(0x620f0d12, TRANSPARENT, 24));
-        playerHeader.addView(dismiss, new FrameLayout.LayoutParams(dp(60), dp(48), Gravity.CENTER));
+        playerDismiss = actionButton("Minimize Now Playing", Action.COLLAPSE, 22, false, this::dismissPlayer);
+        playerDismiss.setBackground(ripple(0xa60f0d12, TRANSPARENT, 24));
+        playerHeader.addView(playerDismiss, new FrameLayout.LayoutParams(dp(60), dp(48), Gravity.CENTER));
         playerSheet.addView(playerHeader, new LinearLayout.LayoutParams(-1, dp(56)));
         playerLayer.addView(playerSheet, new FrameLayout.LayoutParams(-1, -1));
         root.addView(playerLayer, new FrameLayout.LayoutParams(-1, -1));
@@ -243,12 +247,22 @@ final class MobileUi {
         pages.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
         screens.put(tab, scroll);
 
+        int tabIndex = NAVIGATION_TABS.indexOf(tab) + 1;
+        int tabTotal = NAVIGATION_TABS.size();
         LinearLayout tabView = column();
+        tabView.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override
+            public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                info.setSelected(host.isSelected());
+                info.setContentDescription(tab.label + ", tab " + tabIndex + " of " + tabTotal);
+            }
+        });
         tabView.setGravity(Gravity.CENTER);
         tabView.setPadding(0, dp(5), 0, dp(5));
         tabView.setMinimumHeight(dp(52));
         tabView.setFocusable(true);
-        tabView.setContentDescription(tab.label);
+        tabView.setContentDescription(tab.label + ", tab " + tabIndex + " of " + tabTotal);
         tabView.setOnClickListener(view -> {
             if (current == tab && !playerOpen) {
                 if (motionEnabled()) scroll.smoothScrollTo(0, 0);
@@ -297,6 +311,7 @@ final class MobileUi {
                 if (playerOpen && control.isShown()) {
                     control.requestRectangleOnScreen(new Rect(0, 0, control.getWidth(), control.getHeight()),
                         !motionEnabled());
+                    control.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_FOCUSED);
                 }
                 return true;
             }
@@ -470,7 +485,7 @@ final class MobileUi {
                 blue += Color.blue(pixel);
             }
         }
-        return Color.rgb(18 + red / 92, 14 + green / 92, 21 + blue / 92);
+        return Color.rgb(16 + red / 110, 12 + green / 110, 19 + blue / 110);
     }
 
     private void presentPlayer() {
@@ -480,6 +495,11 @@ final class MobileUi {
         playerLayer.setVisibility(View.VISIBLE);
         enter(playerLayer, 96, 300);
         playerLayer.announceForAccessibility("Now Playing");
+        playerDismiss.post(() -> {
+            if (playerOpen) {
+                playerDismiss.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_FOCUSED);
+            }
+        });
     }
 
     void dismissPlayer() {
@@ -723,6 +743,9 @@ final class MobileUi {
         labels.addView(caption(description, 13, MUTED));
         tile.addView(labels, new LinearLayout.LayoutParams(0, -2, 1));
         TextView arrow = caption("›", 22, MUTED);
+        if (activity.getResources().getConfiguration().getLayoutDirection() == View.LAYOUT_DIRECTION_RTL) {
+            arrow.setScaleX(-1f);
+        }
         arrow.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         tile.addView(arrow);
         return tile;
@@ -759,6 +782,35 @@ final class MobileUi {
         button.setBackground(background);
         button.setOnClickListener(view -> action.run());
         return button;
+    }
+
+    Switch toggleSwitch(String text, boolean checked, Consumer<Boolean> onToggle) {
+        Switch toggle = new Switch(activity);
+        toggle.setAllCaps(false);
+        toggle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        toggle.setTextSize(14);
+        toggle.setTextColor(Color.WHITE);
+        toggle.setText(text);
+        toggle.setChecked(checked);
+        toggle.setMinHeight(dp(48));
+        toggle.setMinimumHeight(dp(48));
+        toggle.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+        toggle.setPaddingRelative(dp(12), dp(9), dp(12), dp(9));
+        toggle.setBackground(ripple(CONTROL, TRANSPARENT, 14));
+        toggle.setThumbTintList(new ColorStateList(
+            new int[][] {new int[] {android.R.attr.state_checked}, new int[0]},
+            new int[] {ACCENT, MUTED}));
+        toggle.setTrackTintList(new ColorStateList(
+            new int[][] {new int[] {android.R.attr.state_checked}, new int[0]},
+            new int[] {0x66ff718b, BORDER}));
+        toggle.setOnCheckedChangeListener((buttonView, isChecked) -> onToggle.accept(isChecked));
+        return toggle;
+    }
+
+    void announceStatus(CharSequence text) {
+        if (text != null && text.length() > 0) {
+            root.announceForAccessibility(text);
+        }
     }
 
     ActionButton actionButton(String label, Action glyph, int iconSize, boolean showLabel, Runnable action) {
@@ -1012,7 +1064,7 @@ final class MobileUi {
 
         void setLyricsShowing(boolean visible) {
             if (shadeChange != null) shadeChange.cancel();
-            int end = visible ? 208 : 0;
+            int end = visible ? 226 : 0;
             if (!motionEnabled() || getVisibility() != View.VISIBLE) {
                 lyricsShade = end;
                 invalidate();
@@ -1044,7 +1096,7 @@ final class MobileUi {
             int imageHeight = Math.max(1, (int) (height * 0.65f));
             int bottom = Color.rgb(Color.red(tone) * 3 / 4, Color.green(tone) * 3 / 4, Color.blue(tone) * 3 / 4);
             fade = new LinearGradient(0, 0, 0, height,
-                new int[] {0x620f0c12, 0x000f0c12, 0x260f0c12, tone, bottom},
+                new int[] {0x880f0c12, 0x220f0c12, 0x550f0c12, tone, bottom},
                 new float[] {0f, 0.13f, 0.33f, 0.64f, 1f}, Shader.TileMode.CLAMP);
             target.set(0, 0, width, imageHeight);
             if (cover == null) return;
