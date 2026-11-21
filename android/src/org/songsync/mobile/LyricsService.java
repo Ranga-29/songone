@@ -504,6 +504,17 @@ final class LyricsService {
                 else if (diff <= 10) score += 6;
                 else if (diff > 25) score -= 18;
             }
+            if (!c.syncedLyrics.isEmpty() && c.durationSec > 0) {
+                List<Line> parsedSynced = parseLrc(c.syncedLyrics);
+                if (parsedSynced.isEmpty()) {
+                    score -= 16;
+                } else {
+                    int lastLineMs = parsedSynced.get(parsedSynced.size() - 1).timeMs;
+                    if (lastLineMs > c.durationSec * 1000 + 15_000) {
+                        score -= 20;
+                    }
+                }
+            }
             if (score >= 14) {
                 passed.add(c);
                 scores.add(Integer.valueOf(score));
@@ -521,6 +532,48 @@ final class LyricsService {
         List<Candidate> ranked = new ArrayList<>(passed.size());
         for (Integer idx : order) ranked.add(passed.get(idx.intValue()));
         return ranked;
+    }
+
+    /**
+     * Compute verified studio-vs-downloaded intro/trim shift in milliseconds
+     * so synced LRCLIB lines align with playback on extended MV / trimmed audio.
+     */
+    static int computeIntroShiftMs(
+        double shazamNowMs,
+        double audioNowMs,
+        int audioDurMs,
+        int lrcDurSec,
+        double elapsedSinceShazamMs,
+        boolean hasPreVerifiedShift,
+        int preVerifiedShiftMs
+    ) {
+        if (!Double.isFinite(shazamNowMs) || !Double.isFinite(audioNowMs)) {
+            return hasPreVerifiedShift ? preVerifiedShiftMs : 0;
+        }
+        int shiftMs = (int) Math.round(shazamNowMs - audioNowMs);
+        if (Math.abs(shiftMs) < 700 || Math.abs(shiftMs) > 90_000) return 0;
+        if (hasPreVerifiedShift && Math.abs(preVerifiedShiftMs) >= 700
+            && Math.abs(shiftMs - preVerifiedShiftMs) <= 1800) {
+            return shiftMs;
+        }
+        if (lrcDurSec > 0 && audioDurMs > 0) {
+            int lrcDurMs = lrcDurSec * 1000;
+            int rawDiffMs = Math.abs(audioDurMs - lrcDurMs);
+            int shiftedDiffMs = Math.abs((audioDurMs + shiftMs) - lrcDurMs);
+            if (rawDiffMs > 1500 && (shiftedDiffMs <= 3500
+                || (shiftedDiffMs + 2000 < rawDiffMs && shiftedDiffMs * 2 <= rawDiffMs))) {
+                return shiftMs;
+            }
+            if (rawDiffMs <= 4000 && elapsedSinceShazamMs >= 0.0 && elapsedSinceShazamMs <= 45_000.0
+                && Math.abs(shiftMs) >= 900 && Math.abs(shiftMs) <= 8000) {
+                return shiftMs;
+            }
+            return 0;
+        }
+        if (elapsedSinceShazamMs >= 0.0 && elapsedSinceShazamMs <= 45_000.0 && Math.abs(shiftMs) <= 12_000) {
+            return shiftMs;
+        }
+        return 0;
     }
 
     static Lyrics toLyrics(Candidate candidate, String source) {

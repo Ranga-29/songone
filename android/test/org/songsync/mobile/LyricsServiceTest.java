@@ -232,6 +232,32 @@ public final class LyricsServiceTest {
         assertEqual(2, withAlts.alternates.size(), "Duplicate timing should collapse while distinct offset alternate stays");
         assertEqual(10400, withAlts.alternates.get(0).synced.get(0).timeMs, "Primary start time preserved");
         assertEqual(4310, withAlts.alternates.get(1).synced.get(0).timeMs, "Alternate start time preserved");
+
+        // Music-video intro alignment: 261.3s downloaded video vs 236s studio LRC (+25s intro gap).
+        assertEqual(-24920,
+                LyricsService.computeIntroShiftMs(43000.0, 67920.0, 261271, 236, 43000.0, false, 0),
+                "Music video intro shift must align audio timeline back to studio lyrics timeline");
+        // Pre-verified shift agreement handles intro + outro trim even when total lengths look similar.
+        assertEqual(-8500,
+                LyricsService.computeIntroShiftMs(50000.0, 58500.0, 220000, 220, 49000.0, true, -8400),
+                "Pre-verified acoustic shift should align lyrics when durations look close");
+        // Reject large stale Shazam seek when durations already match without pre-verifier confirmation.
+        assertEqual(0,
+                LyricsService.computeIntroShiftMs(40000.0, 65000.0, 236000, 236, 120000.0, false, 0),
+                "Large unexplained shift when track duration already matches LRC must be rejected");
+        // Corrupt LRCLIB entry (reported duration 168s while timestamps run to 212s) loses to clean 236s studio LRC.
+        LyricsService.Candidate corruptMeta = new LyricsService.Candidate(
+                "Everybody's Gonna Love Somebody", "Alfie Templeman", 168, false,
+                "Sweet nostalgia", "[00:24.54]Sweet nostalgia\n[03:32.39]Last line"
+        );
+        LyricsService.Candidate cleanStudio = new LyricsService.Candidate(
+                "Everybody's Gonna Love Somebody", "Alfie Templeman", 236, false,
+                "Sweet nostalgia", "[00:24.57]Sweet nostalgia\n[03:32.39]Last line"
+        );
+        assertTrue(LyricsService.pickBestCandidate(
+                Arrays.asList(corruptMeta, cleanStudio),
+                "Everybody's Gonna Love Somebody", "Alfie Templeman", 236, "") == cleanStudio,
+                "Clean studio LRC must beat corrupted short-duration metadata LRC");
     }
 
     private static void assertTrue(boolean cond, String message) {
