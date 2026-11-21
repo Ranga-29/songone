@@ -35,7 +35,16 @@ public final class LyricsServiceTest {
         assertEqual("Now here you go again", lines.get(1).text, "repeated chorus text preserved");
         assertEqual("♪", lines.get(2).text, "gap cue inserted on empty line >= 4s before next line");
         assertEqual(14500, lines.get(2).timeMs, "gap cue timestamp");
+        assertEqual(14500, lines.get(1).endTimeMs, "blank line preserves explicit end time on preceding vocal line");
         assertEqual(21500, lines.get(3).timeMs, "final line timestamp");
+
+        // Blank closing timestamp < 4s after vocal end sets endTimeMs without inserting ♪.
+        List<LyricsService.Line> closedVerse = LyricsService.parseLrc(
+                "[01:03.39] Who will dance on the floor in the round\n"
+                        + "[01:07.02] \n"
+                        + "[01:09.95] People always told me\n");
+        assertEqual(2, closedVerse.size(), "short blank closing line must not add placeholder row");
+        assertEqual(67020, closedVerse.get(0).endTimeMs, "short blank closing line sets endTimeMs on verse-ending line");
     }
 
     private static void testActiveIndexBinarySearchTracksPlaybackPosition() {

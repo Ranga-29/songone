@@ -27,7 +27,9 @@ final class LyricCue {
     LyricCue(LyricsService.Line line, int nextLineMs) {
         text = line.text;
         wordTimed = !line.words.isEmpty();
-        int typicalMs = Math.max(2400, Math.min(8500, text.codePointCount(0, text.length()) * 155));
+        int cp = Math.max(1, text.codePointCount(0, text.length()));
+        // Typical vocal delivery is ~82ms/char plus brief final hold; never stretch short lines over 5.4s.
+        int typicalMs = Math.max(1500, Math.min(5400, 420 + cp * 82));
         int lineEnd = nextLineMs > line.timeMs ? nextLineMs : line.timeMs + typicalMs;
         if (wordTimed) {
             LyricsService.Line.Word first = line.words.get(0);
@@ -43,9 +45,9 @@ final class LyricCue {
                 segments.add(new Segment(word.startChar, word.endChar, word.timeMs, end));
             }
         } else {
-            // Keep long instrumental gaps from stretching a short line over the whole break.
-            int spanMs = Math.min(lineEnd - line.timeMs, Math.max(7000, typicalMs));
-            int total = Math.max(1, text.codePointCount(0, text.length()));
+            // Keep instrumental gaps after verse-ending lines from dragging the last words out slowly.
+            int spanMs = Math.min(lineEnd - line.timeMs, typicalMs);
+            int total = cp;
             for (int i = 0, units = 0; i < text.length();) {
                 int start = i;
                 boolean space = Character.isWhitespace(text.codePointAt(i));

@@ -86,17 +86,27 @@ final class LyricsService {
         }
 
         final int timeMs;
+        final int endTimeMs;
         final String text;
         final List<Word> words;
 
         Line(int timeMs, String text) {
-            this(timeMs, text, Collections.<Word>emptyList());
+            this(timeMs, -1, text, Collections.<Word>emptyList());
         }
 
         Line(int timeMs, String text, List<Word> words) {
+            this(timeMs, -1, text, words);
+        }
+
+        Line(int timeMs, int endTimeMs, String text, List<Word> words) {
             this.timeMs = timeMs;
+            this.endTimeMs = endTimeMs;
             this.text = text;
             this.words = words == null ? Collections.<Word>emptyList() : Collections.unmodifiableList(words);
+        }
+
+        Line withEndTimeMs(int explicitEndMs) {
+            return explicitEndMs > timeMs ? new Line(timeMs, explicitEndMs, text, words) : this;
         }
     }
 
@@ -286,8 +296,13 @@ final class LyricsService {
         LyricCue cueAt(int index) {
             if (index < 0 || index >= synced.size()) return null;
             if (index != cachedLine) {
-                int end = index + 1 < synced.size() ? synced.get(index + 1).timeMs : -1;
-                cachedCue = new LyricCue(synced.get(index), end);
+                Line line = synced.get(index);
+                int nextStart = index + 1 < synced.size() ? synced.get(index + 1).timeMs : -1;
+                int end = nextStart;
+                if (line.endTimeMs > line.timeMs) {
+                    end = nextStart > line.timeMs ? Math.min(nextStart, line.endTimeMs) : line.endTimeMs;
+                }
+                cachedCue = new LyricCue(line, end);
                 cachedLine = index;
             }
             return cachedCue;
@@ -374,9 +389,14 @@ final class LyricsService {
         for (int i = 0; i < parsed.size(); i++) {
             Line l = parsed.get(i);
             if (l.text.isEmpty()) {
-                if (!cleaned.isEmpty() && !"♪".equals(cleaned.get(cleaned.size() - 1).text)
-                    && i + 1 < parsed.size() && parsed.get(i + 1).timeMs - l.timeMs >= 4000) {
-                    cleaned.add(new Line(l.timeMs, "♪"));
+                if (!cleaned.isEmpty() && !"♪".equals(cleaned.get(cleaned.size() - 1).text)) {
+                    Line prev = cleaned.get(cleaned.size() - 1);
+                    if (l.timeMs > prev.timeMs && prev.endTimeMs < 0) {
+                        cleaned.set(cleaned.size() - 1, prev.withEndTimeMs(l.timeMs));
+                    }
+                    if (i + 1 < parsed.size() && parsed.get(i + 1).timeMs - l.timeMs >= 4000) {
+                        cleaned.add(new Line(l.timeMs, "♪"));
+                    }
                 }
             } else {
                 cleaned.add(l);
@@ -742,7 +762,18 @@ final class LyricsService {
                     boolean exactDurationGood = durationSec <= 0
                         || (exact != null && exact.durationSec > 0 && Math.abs(exact.durationSec - durationSec) <= 4);
                     if (exact != null && exactDurationGood && (!exact.syncedLyrics.isEmpty() || exact.instrumental)) {
-                        return new FetchResult(toLyrics(exact, "lrclib"), false);
+                        List<Candidate> combined = new ArrayList<>();
+                        combined.add(exact);
+                        if (!exact.instrumental) {
+                            try {
+                                List<Candidate> byFields = requestSearch(
+                                    "track_name=" + enc(title) + "&artist_name=" + enc(artist));
+                                combined.addAll(rankCandidates(
+                                    byFields, title, artist, album, durationSec, fallbackPlain));
+                            } catch (IOException | JSONException ignored) {
+                            }
+                        }
+                        return new FetchResult(buildLyricsWithAlternates(exact, combined), false);
                     }
                     if (exact != null && exact.hasAnyLyrics()) {
                         plainFallback = exact;
