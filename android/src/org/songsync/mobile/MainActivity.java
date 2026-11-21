@@ -90,6 +90,7 @@ public final class MainActivity extends Activity {
     private static final int AUDIO_PICKER = 1;
     private static final int MIC_PERMISSION = 2;
     private static final int EXPORT_LOG = 3;
+    private static final int EXPORT_HISTORY = 5;
     private static final int MIC_RATE = 16000;
     private static final int[] ONLINE_CHECK_SECONDS = {2, 3, 5, 8, 12, 16, 20, 25, 30};
     private static final int ONLINE_SAMPLES = 12 * MIC_RATE;
@@ -177,6 +178,9 @@ public final class MainActivity extends Activity {
     private volatile ChannelRouting.Mode activeChannelRouting = ChannelRouting.Mode.STEREO;
     private volatile boolean hqModeEnabled = true;
     private LibraryStore libraryStore;
+    private HistoryStore historyStore;
+    private volatile List<HistoryEntry> historyEntries = new ArrayList<>();
+    private Runnable onHistoryUpdatedHook;
     private final QueueModel queueModel = new QueueModel();
     private volatile List<QueueModel.TrackEntry> libraryEntries = new ArrayList<>();
     private TextView libraryModeBadge;
@@ -640,6 +644,8 @@ public final class MainActivity extends Activity {
             prefs().getString("output_channel_mode", ChannelRouting.Mode.STEREO.name()));
         libraryStore = new LibraryStore(getFilesDir());
         libraryEntries = libraryStore.load();
+        historyStore = new HistoryStore(getFilesDir());
+        historyEntries = historyStore.load();
         deviceCalibration.loadJsonString(prefs().getString("device_cal_profiles_v1", ""));
         PlaybackKeepAliveService.setStopCallback(() -> ui.post(() -> {
             if (!isDestroyed() && session != null) finishSession("Stopped.");
@@ -711,7 +717,10 @@ public final class MainActivity extends Activity {
             this::pickAudio);
         View audioSetup = mobile.shortcut(Action.OUTPUT, "Audio setup", "Output, audio quality and calibration",
             () -> mobile.show(Tab.SETTINGS));
+        View historyShortcut = mobile.shortcut(Action.LYRICS, "History", "Recognized, synced and played songs",
+            this::showHistoryDialog);
         mobile.append(homeDetails, homeFile, 8);
+        mobile.append(homeDetails, historyShortcut, 8);
         mobile.append(homeDetails, audioSetup, 8);
     }
 
@@ -935,7 +944,8 @@ public final class MainActivity extends Activity {
         menu.getMenu().add(0, 3, 1, "Mark sync issue").setEnabled(markIssue.isEnabled());
         menu.getMenu().add(0, 2, 2, "Open Home");
         menu.getMenu().add(0, 4, 3, "Open Library");
-        menu.getMenu().add(0, 5, 4, "Open Settings");
+        menu.getMenu().add(0, 6, 4, "History");
+        menu.getMenu().add(0, 5, 5, "Open Settings");
         menu.setOnMenuItemClickListener(item -> {
             switch (item.getItemId()) {
                 case 1: showTrackDetails(); break;
@@ -943,6 +953,7 @@ public final class MainActivity extends Activity {
                 case 3: markSyncIssue(); break;
                 case 4: mobile.show(Tab.LIBRARY); break;
                 case 5: mobile.show(Tab.SETTINGS); break;
+                case 6: showHistoryDialog(); break;
                 default: return false;
             }
             return true;
@@ -1099,9 +1110,11 @@ public final class MainActivity extends Activity {
         LinearLayout diagnostics = mobile.panel();
         exportLog = mobile.button("Export sync log", false, this::pickLogDestination);
         exportLog.setEnabled(syncLog.hasMarks());
+        Button historyBtn = mobile.button("View recognition history", false, this::showHistoryDialog);
         devToggle = mobile.toggleSwitch("Developer mode", devMode, this::setDevMode);
         devClear = mobile.button("Clear logs", false, this::clearDevLogs);
         mobile.append(diagnostics, exportLog, 0);
+        mobile.append(diagnostics, historyBtn, 8);
         mobile.append(diagnostics, devToggle, 8);
         mobile.append(diagnostics, devClear, 8);
         settingsLogStatus = mobile.caption("", 14, MobileUi.MUTED);
@@ -2421,6 +2434,10 @@ public final class MainActivity extends Activity {
             exportSyncLog(file);
             return;
         }
+        if (request == EXPORT_HISTORY) {
+            exportHistoryLog(file);
+            return;
+        }
         if (request != AUDIO_PICKER) return;
         clearDownload();
         String name = "Selected recording";
@@ -2932,6 +2949,8 @@ public final class MainActivity extends Activity {
                         failReason, "", active.liveLinkOpened);
                     devLogStructured("lookup_failed", "WARNING", failReason, active, System.nanoTime(), null, null,
                         active.syncTracker.lastLookupDurationMs, PlaybackTiming.SyncState.IDENTIFYING);
+                    recordHistory(HistoryEntry.EventType.RECOGNITION_FAILED, null, "shazam",
+                        active.syncTracker.lastRecognitionOutcome.name(), 0.0);
                     final String uiFail = active.syncTracker.lastRecognitionOutcome == PlaybackTiming.RecognitionOutcome.TIMEOUT
                         ? "Song lookup timed out after 30s. Keep music clearer and try again."
                         : "No confident song match after 30s. Try again while the music is clearer.";
@@ -2954,6 +2973,8 @@ public final class MainActivity extends Activity {
                 active.discoveredTrack = discovered;
                 active.lockedRecordingKey = discovered.key == null ? "" : discovered.key;
                 active.identityTracker.confirm(active.lockedRecordingKey, System.currentTimeMillis());
+                recordHistory(HistoryEntry.EventType.RECOGNIZED, discovered, "shazam",
+                    active.syncTracker.lastRecognitionOutcome.name(), active.syncTracker.lastIdConfidence);
                 active.trackLabel = discovered.displayName();
                 active.shazamOffsetSec = confirmedOffsetSec;
                 active.shazamClipStartNs = confirmedClipStartNs;
@@ -5364,6 +5385,17 @@ public final class MainActivity extends Activity {
             if (!active.startLogged) {
                 active.startLogged = true;
                 Observation initial = active.sync;
+                OnlineService.Track histTrack = active.discoveredTrack != null
+                    ? active.discoveredTrack
+                    : new OnlineService.Track(
+                        selectedTitle.isEmpty() ? trackLabel : selectedTitle,
+                        selectedArtist, active.lockedRecordingKey, null);
+                recordHistory(
+                    active.manualMode ? HistoryEntry.EventType.MANUAL_PLAY : HistoryEntry.EventType.SYNC_STARTED,
+                    histTrack,
+                    active.manualMode ? "library" : (active.downloadedAudio ? "online_download" : "local"),
+                    initial != null ? initial.method : "started",
+                    initial != null ? initial.score : active.syncTracker.lastIdConfidence);
                 JSONObject startEvent = new JSONObject();
                 try {
                     startEvent.put("event", "session_start");
@@ -5946,6 +5978,21 @@ public final class MainActivity extends Activity {
             }
             if (!previous.summaryLogged && (wasStarted || previous.totalChecks > 0 || previous.decoded != null)) {
                 previous.summaryLogged = true;
+                if (!previous.manualMode) {
+                    OnlineService.Track endTrack = previous.discoveredTrack != null
+                        ? previous.discoveredTrack
+                        : new OnlineService.Track(
+                            selectedTitle.isEmpty()
+                                ? (previous.trackLabel.isEmpty() ? trackLabel : previous.trackLabel)
+                                : selectedTitle,
+                            selectedArtist, previous.lockedRecordingKey, null);
+                    recordHistory(
+                        HistoryEntry.EventType.SYNC_ENDED,
+                        endTrack,
+                        previous.downloadedAudio ? "online_download" : "local",
+                        message == null ? "" : message,
+                        previous.syncTracker.lastAlignmentConfidence);
+                }
                 JSONObject summaryEvent = new JSONObject();
                 try {
                     summaryEvent.put("event", "session_summary");
@@ -6090,6 +6137,248 @@ public final class MainActivity extends Activity {
             })
             .setNegativeButton("Cancel", null)
             .show();
+    }
+
+    private void recordHistory(
+        HistoryEntry.EventType type,
+        OnlineService.Track track,
+        String source,
+        String outcome,
+        double confidence
+    ) {
+        if (historyStore == null) return;
+        final HistoryEntry entry = new HistoryEntry(
+            System.currentTimeMillis(),
+            type,
+            track != null ? track.key : "",
+            track != null ? track.title : "",
+            track != null ? track.artist : "",
+            track != null ? track.album : "",
+            track != null ? track.releasedYear() : "",
+            source,
+            outcome,
+            confidence
+        );
+        logWriter.execute(() -> {
+            historyStore.append(entry);
+            List<HistoryEntry> reloaded = historyStore.load();
+            ui.post(() -> {
+                historyEntries = reloaded;
+                Runnable hook = onHistoryUpdatedHook;
+                if (hook != null) hook.run();
+            });
+        });
+    }
+
+    private void pickHistoryExportDestination() {
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("application/octet-stream");
+        String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
+        intent.putExtra(Intent.EXTRA_TITLE, "song-sync-history-" + stamp + ".jsonl");
+        try {
+            startActivityForResult(intent, EXPORT_HISTORY);
+        } catch (ActivityNotFoundException error) {
+            status.setText("No file picker is available on this device.");
+        }
+    }
+
+    private void exportHistoryLog(Uri destination) {
+        if (historyStore == null) return;
+        logWriter.execute(() -> {
+            try (OutputStream output = getContentResolver().openOutputStream(destination)) {
+                if (output == null) throw new IOException("No output stream");
+                historyStore.export(output);
+                ui.post(() -> status.setText("History exported."));
+            } catch (IOException | RuntimeException error) {
+                ui.post(() -> status.setText("Couldn’t export history."));
+            }
+        });
+    }
+
+    private void showHistoryDialog() {
+        final String[] searchQuery = {""};
+        final HistoryEntry.EventType[] filterType = {null};
+        final HistoryFilter.SortOrder[] sortOrder = {HistoryFilter.SortOrder.NEWEST};
+        final boolean[] groupedMode = {false};
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(mobile.dp(18), mobile.dp(12), mobile.dp(18), mobile.dp(8));
+
+        EditText searchBox = new EditText(this);
+        searchBox.setHint("Search title, artist, album, outcome…");
+        searchBox.setSingleLine(true);
+        searchBox.setTextSize(14);
+        searchBox.setPadding(mobile.dp(10), mobile.dp(8), mobile.dp(10), mobile.dp(8));
+        root.addView(searchBox, new LinearLayout.LayoutParams(-1, -2));
+
+        LinearLayout controls = new LinearLayout(this);
+        controls.setOrientation(LinearLayout.HORIZONTAL);
+        controls.setPadding(0, mobile.dp(8), 0, mobile.dp(8));
+        Button typeBtn = new Button(this);
+        Button sortBtn = new Button(this);
+        Button groupBtn = new Button(this);
+        for (Button b : new Button[] {typeBtn, sortBtn, groupBtn}) {
+            b.setAllCaps(false);
+            b.setTextSize(12);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1f);
+            lp.setMarginEnd(mobile.dp(4));
+            controls.addView(b, lp);
+        }
+        root.addView(controls, new LinearLayout.LayoutParams(-1, -2));
+
+        ScrollView scroll = new ScrollView(this) {
+            @Override
+            protected void onMeasure(int widthSpec, int heightSpec) {
+                int maxH = mobile.dp(340);
+                super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST));
+            }
+        };
+        LinearLayout listContainer = new LinearLayout(this);
+        listContainer.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(listContainer);
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, -2));
+
+        final SimpleDateFormat fmt = new SimpleDateFormat("MMM d · HH:mm", Locale.getDefault());
+        final Runnable render = () -> {
+            typeBtn.setText(filterType[0] == null ? "All types" : filterType[0].label);
+            sortBtn.setText(sortOrder[0].label);
+            groupBtn.setText(groupedMode[0] ? "Grouped" : "Events");
+            listContainer.removeAllViews();
+            List<HistoryEntry> base = groupedMode[0]
+                ? HistoryFilter.groupByRecording(historyEntries)
+                : historyEntries;
+            List<HistoryEntry> shown = HistoryFilter.filter(
+                base, searchQuery[0], filterType[0], sortOrder[0]);
+            if (shown.isEmpty()) {
+                TextView empty = new TextView(this);
+                empty.setText(historyEntries.isEmpty()
+                    ? "No recognition or sync history recorded yet."
+                    : "No matching history entries.");
+                empty.setTextSize(14);
+                empty.setPadding(0, mobile.dp(12), 0, mobile.dp(12));
+                listContainer.addView(empty);
+                return;
+            }
+            for (HistoryEntry entry : shown) {
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.VERTICAL);
+                row.setPadding(mobile.dp(6), mobile.dp(8), mobile.dp(6), mobile.dp(8));
+                TextView head = new TextView(this);
+                head.setText(entry.displayTitle());
+                head.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+                head.setTextSize(14);
+                row.addView(head);
+                String meta = entry.type.label + " · " + fmt.format(new Date(entry.timestampMs));
+                if (!entry.album.isEmpty()) meta += " · " + entry.album;
+                if (Double.isFinite(entry.confidence)) {
+                    meta += String.format(Locale.ROOT, " · %.0f%%", entry.confidence * 100.0);
+                } else if (!entry.outcome.isEmpty()) {
+                    meta += " · " + entry.outcome;
+                }
+                TextView sub = new TextView(this);
+                sub.setText(meta);
+                sub.setTextSize(12);
+                row.addView(sub);
+                row.setOnClickListener(v -> showHistoryEntryDetails(entry));
+                listContainer.addView(row);
+            }
+        };
+
+        searchBox.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                searchQuery[0] = s == null ? "" : s.toString();
+                render.run();
+            }
+            @Override public void afterTextChanged(Editable s) {}
+        });
+        typeBtn.setOnClickListener(v -> {
+            HistoryEntry.EventType[] vals = HistoryEntry.EventType.values();
+            if (filterType[0] == null) filterType[0] = vals[0];
+            else {
+                int nextIdx = filterType[0].ordinal() + 1;
+                filterType[0] = nextIdx < vals.length ? vals[nextIdx] : null;
+            }
+            render.run();
+        });
+        sortBtn.setOnClickListener(v -> {
+            HistoryFilter.SortOrder[] vals = HistoryFilter.SortOrder.values();
+            sortOrder[0] = vals[(sortOrder[0].ordinal() + 1) % vals.length];
+            render.run();
+        });
+        groupBtn.setOnClickListener(v -> {
+            groupedMode[0] = !groupedMode[0];
+            render.run();
+        });
+        render.run();
+
+        new AlertDialog.Builder(this)
+            .setTitle("History (" + historyEntries.size() + ")")
+            .setView(root)
+            .setPositiveButton("Close", null)
+            .setNeutralButton("Export JSONL", (d, w) -> pickHistoryExportDestination())
+            .setNegativeButton("Clear all", (d, w) -> new AlertDialog.Builder(this)
+                .setTitle("Clear all history?")
+                .setMessage("This removes all saved recognition and playback history on this device.")
+                .setPositiveButton("Clear", (d2, w2) -> {
+                    if (historyStore == null) return;
+                    logWriter.execute(() -> {
+                        historyStore.clear();
+                        ui.post(() -> {
+                            historyEntries = new ArrayList<>();
+                            Runnable hook = onHistoryUpdatedHook;
+                            if (hook != null) hook.run();
+                            status.setText("History cleared.");
+                        });
+                    });
+                })
+                .setNegativeButton("Cancel", null)
+                .show())
+            .show();
+    }
+
+    private void showHistoryEntryDetails(HistoryEntry entry) {
+        if (entry == null) return;
+        SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault());
+        StringBuilder msg = new StringBuilder();
+        msg.append("Event: ").append(entry.type.label).append('\n');
+        msg.append("When: ").append(fmt.format(new Date(entry.timestampMs))).append('\n');
+        if (!entry.artist.isEmpty()) msg.append("Artist: ").append(entry.artist).append('\n');
+        if (!entry.album.isEmpty()) msg.append("Album: ").append(entry.album).append('\n');
+        if (!entry.released.isEmpty()) msg.append("Year: ").append(entry.released).append('\n');
+        if (!entry.recordingKey.isEmpty()) msg.append("Recording ID: ").append(entry.recordingKey).append('\n');
+        if (!entry.source.isEmpty()) msg.append("Source: ").append(entry.source).append('\n');
+        if (!entry.outcome.isEmpty()) msg.append("Outcome: ").append(entry.outcome).append('\n');
+        if (Double.isFinite(entry.confidence)) {
+            msg.append(String.format(Locale.ROOT, "Confidence: %.0f%%\n", entry.confidence * 100.0));
+        }
+        QueueModel.TrackEntry saved = findLibraryMatch(entry);
+        AlertDialog.Builder b = new AlertDialog.Builder(this)
+            .setTitle(entry.displayTitle())
+            .setMessage(msg.toString().trim())
+            .setNegativeButton("Close", null);
+        if (saved != null) {
+            b.setPositiveButton("Play offline", (d, w) -> {
+                queueModel.playNow(saved);
+                startManualPlayback(saved);
+            });
+        } else if (!entry.title.isEmpty()) {
+            b.setPositiveButton("Sync again", (d, w) -> syncSearchedTrack(
+                new OnlineService.Track(entry.title, entry.artist, entry.recordingKey, null, "", null, entry.album, entry.released),
+                0));
+        }
+        b.show();
+    }
+
+    private QueueModel.TrackEntry findLibraryMatch(HistoryEntry entry) {
+        if (entry == null || libraryEntries == null) return null;
+        String gk = entry.stableGroupKey();
+        for (QueueModel.TrackEntry item : libraryEntries) {
+            if (item.stableId().equals(gk)) return item;
+        }
+        return null;
     }
 
     private void refreshLibraryUi() {
