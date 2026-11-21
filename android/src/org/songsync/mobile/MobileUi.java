@@ -65,7 +65,7 @@ final class MobileUi {
     }
 
     enum Action {
-        PLAY, STOP, IDENTIFY, SEARCH, CLEAR, LYRICS, OUTPUT, TIMING, MORE, FOLDER, LINK, COLLAPSE
+        PLAY, PAUSE, STOP, PREV, NEXT, RETRY, IDENTIFY, SEARCH, CLEAR, LYRICS, OUTPUT, TIMING, MORE, FOLDER, LINK, COLLAPSE
     }
 
     private static final List<Tab> NAVIGATION_TABS = Arrays.asList(Tab.IDENTIFY, Tab.LIBRARY, Tab.SETTINGS);
@@ -925,9 +925,28 @@ final class MobileUi {
                     paint.setStyle(Paint.Style.FILL);
                     shape(canvas, 6, 3, 21, 12, 6, 21, true);
                     break;
+                case PAUSE:
+                    paint.setStyle(Paint.Style.FILL);
+                    canvas.drawRoundRect(6, 4, 10, 20, 1.5f, 1.5f, paint);
+                    canvas.drawRoundRect(14, 4, 18, 20, 1.5f, 1.5f, paint);
+                    break;
                 case STOP:
                     paint.setStyle(Paint.Style.FILL);
                     canvas.drawRoundRect(5, 5, 19, 19, 2, 2, paint);
+                    break;
+                case PREV:
+                    paint.setStyle(Paint.Style.FILL);
+                    canvas.drawRoundRect(5, 5, 7.5f, 19, 1f, 1f, paint);
+                    shape(canvas, 19, 5, 9, 12, 19, 19, true);
+                    break;
+                case NEXT:
+                    paint.setStyle(Paint.Style.FILL);
+                    shape(canvas, 5, 5, 15, 12, 5, 19, true);
+                    canvas.drawRoundRect(16.5f, 5, 19, 19, 1f, 1f, paint);
+                    break;
+                case RETRY:
+                    canvas.drawArc(5, 5, 19, 19, 45, 270, false, paint);
+                    shape(canvas, 15.5f, 3.5f, 19.5f, 7.5f, 14.5f, 9f, false);
                     break;
                 case IDENTIFY:
                     canvas.drawLine(4, 10, 4, 14, paint);

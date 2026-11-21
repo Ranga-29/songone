@@ -435,6 +435,13 @@ final class PlaybackTiming {
             return index;
         }
 
+        void seekToMs(double ms) {
+            index = Math.max(0.0, ms * sourceRate / 1000.0);
+            remaining = 0.0;
+            initialized = true;
+            wasPaused = false;
+        }
+
         double remainingMs() {
             return 1000.0 * remaining / sourceRate;
         }

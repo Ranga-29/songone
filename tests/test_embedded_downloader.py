@@ -669,3 +669,18 @@ def test_ranked_videos_deprioritizes_upscaled_video_songs_below_lyric_and_song_u
     ids = [link.rsplit("v=", 1)[-1] for link in ranked]
     assert ids[0] == "vSqO5il8ujQ"
     assert ids.index("dar6845tzSM") < ids.index("0vDAGh2ZW6w")
+
+
+def test_options_enable_continuedl_and_retries_across_profiles(tmp_path, monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    qjs = tmp_path / "qjs"
+    for hq, fb, min_retries in [(False, False, 1), (False, True, 2), (True, False, 3)]:
+        opts = ed.options(
+            tmp_path, qjs, lambda _d: None, high_quality=hq, fallback=fb
+        )
+        assert opts["continuedl"] is True
+        assert opts["retries"] >= min_retries
+        assert opts["fragment_retries"] >= min_retries
+        assert opts["extractor_retries"] >= min_retries
+        assert callable(opts["retry_sleep_functions"]["http"])
+        assert callable(opts["retry_sleep_functions"]["fragment"])

@@ -23,6 +23,9 @@ import android.media.AudioTimestamp;
 import android.media.AudioTrack;
 import android.media.MediaMetadataRetriever;
 import android.media.MediaRecorder;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -42,10 +45,10 @@ import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
-import android.widget.ProgressBar;
 import android.widget.SeekBar;
 import android.widget.ScrollView;
 import android.widget.Switch;
@@ -155,17 +158,32 @@ public final class MainActivity extends Activity {
     private Button playerMore;
     private Button earlier;
     private Button later;
-    private ProgressBar progress;
+    private SeekBar progress;
+    private volatile boolean userSeeking;
     private Button choose;
     private MobileUi.ActionButton listen;
+    private MobileUi.ActionButton queuePrevBtn;
+    private MobileUi.ActionButton queueNextBtn;
     private Button pause;
+    private Button retryActionButton;
+    private volatile Runnable lastDownloadRetry;
     private MobileUi.ActionButton lyricsToggle;
     private Button audioModeButton;
+    private Button channelModeButton;
     private Switch hqModeButton;
     private Button resetDeviceCalButton;
     private TextView outputDeviceStatus;
     private volatile AudioEffects.AudioMode activeAudioMode = AudioEffects.AudioMode.NORMAL;
+    private volatile ChannelRouting.Mode activeChannelRouting = ChannelRouting.Mode.STEREO;
     private volatile boolean hqModeEnabled = true;
+    private LibraryStore libraryStore;
+    private final QueueModel queueModel = new QueueModel();
+    private volatile List<QueueModel.TrackEntry> libraryEntries = new ArrayList<>();
+    private TextView libraryModeBadge;
+    private EditText librarySearchBox;
+    private String librarySearchQuery = "";
+    private LinearLayout libraryListContainer;
+    private LinearLayout queueListContainer;
     private final DeviceCalibration.Manager deviceCalibration = new DeviceCalibration.Manager();
     private AudioDeviceCallback deviceCallback;
     private volatile String activeOutputRouteLabel = "";
@@ -318,6 +336,9 @@ public final class MainActivity extends Activity {
         final AtomicBoolean identityCheckInFlight = new AtomicBoolean(false);
         final AtomicLong identityCheckSeq = new AtomicLong(0L);
         volatile String lockedRecordingKey = "";
+        volatile boolean manualMode;
+        volatile boolean manualPaused;
+        volatile int manualPausePosMs;
         int totalChecks;
         int matchedChecks;
         int speakerHoldChecks;
@@ -615,6 +636,10 @@ public final class MainActivity extends Activity {
         } catch (IllegalArgumentException ignored) {
             activeAudioMode = AudioEffects.AudioMode.NORMAL;
         }
+        activeChannelRouting = ChannelRouting.fromPref(
+            prefs().getString("output_channel_mode", ChannelRouting.Mode.STEREO.name()));
+        libraryStore = new LibraryStore(getFilesDir());
+        libraryEntries = libraryStore.load();
         deviceCalibration.loadJsonString(prefs().getString("device_cal_profiles_v1", ""));
         PlaybackKeepAliveService.setStopCallback(() -> ui.post(() -> {
             if (!isDestroyed() && session != null) finishSession("Stopped.");
@@ -625,6 +650,7 @@ public final class MainActivity extends Activity {
         buildPlayerScreen();
         buildLibraryScreen();
         buildSettingsScreen();
+        refreshLibraryUi();
         refreshCalibrateButton();
         refreshDevUi();
         refreshUiStatus();
@@ -732,12 +758,37 @@ public final class MainActivity extends Activity {
 
         status = mobile.caption(PLAYER_IDLE, 14, MobileUi.MUTED);
         mobile.append(playerTrackDetails, status, 8);
+        retryActionButton = mobile.button("Retry download", false, this::retryLastDownload);
+        retryActionButton.setVisibility(View.GONE);
+        mobile.append(playerTrackDetails, retryActionButton, 8);
 
-        progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progress = new SeekBar(this);
         progress.setProgressTintList(ColorStateList.valueOf(Color.WHITE));
+        progress.setThumbTintList(ColorStateList.valueOf(Color.WHITE));
         progress.setProgressBackgroundTintList(ColorStateList.valueOf(0x65ffffff));
-        progress.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        mobile.append(playerTrackDetails, progress, 12);
+        progress.setSplitTrack(false);
+        progress.setPadding(mobile.dp(2), mobile.dp(4), mobile.dp(2), mobile.dp(4));
+        progress.setEnabled(false);
+        progress.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int value, boolean fromUser) {
+                if (!fromUser || !userSeeking) return;
+                position.setText(clock(value));
+                remaining.setText("−" + clock(Math.max(0, seekBar.getMax() - value)));
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {
+                userSeeking = true;
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+                userSeeking = false;
+                seekManualTo(seekBar.getProgress());
+            }
+        });
+        mobile.append(playerTrackDetails, progress, 10);
         position = mobile.caption("0:00", 13, MobileUi.MUTED);
         remaining = mobile.caption("−0:00", 13, MobileUi.MUTED);
         remaining.setGravity(Gravity.END);
@@ -748,12 +799,18 @@ public final class MainActivity extends Activity {
         mobile.actions(playerTrackDetails, 3, position, playerOffset, remaining);
 
         LinearLayout footer = mobile.playerFooter();
+        queuePrevBtn = mobile.actionButton("Previous", Action.PREV, 20, true, this::playPreviousInQueue);
         listen = mobile.actionButton("Listen", Action.PLAY, 22, true, this::toggleListening);
         listen.setEnabled(false);
         playerIdentify = mobile.actionButton("Identify & sync", Action.IDENTIFY, 22, true, this::identifyFromPlayer);
+        queueNextBtn = mobile.actionButton("Next", Action.NEXT, 20, true, this::playNextInQueue);
+        mobile.stylePlayerButton(queuePrevBtn, false, false);
         mobile.stylePlayerButton(listen, true, false);
         mobile.stylePlayerButton(playerIdentify, false, false);
-        mobile.playerActions(footer, 0, listen, playerIdentify);
+        mobile.stylePlayerButton(queueNextBtn, false, false);
+        queuePrevBtn.setEnabled(false);
+        queueNextBtn.setEnabled(false);
+        mobile.playerActions(footer, 0, queuePrevBtn, listen, playerIdentify, queueNextBtn);
         mobile.divider(footer, 10);
 
         playerLookup = mobile.button("View match on Home", false, () -> mobile.show(Tab.IDENTIFY));
@@ -952,6 +1009,8 @@ public final class MainActivity extends Activity {
         LinearLayout recording = mobile.panel();
         libraryRecording = mobile.caption(NO_RECORDING, 16, Color.WHITE);
         mobile.append(recording, libraryRecording, 0);
+        libraryModeBadge = mobile.caption("Mode: Idle", 13, MobileUi.MUTED);
+        mobile.append(recording, libraryModeBadge, 4);
         openPlayer = mobile.button("Open in Player", false, () -> {
             if (session == null) restoreSelectedRecording();
             mobile.show(Tab.PLAYER);
@@ -970,6 +1029,41 @@ public final class MainActivity extends Activity {
         mobile.append(content, viewLookup, 8);
         mobile.append(content, mobile.caption("For offline sync, choose the same recording that's playing nearby.",
             14, MobileUi.MUTED), 12);
+
+        mobile.section(content, "Saved offline library (max 25)", 20);
+        LinearLayout savedPanel = mobile.panel();
+        librarySearchBox = new EditText(this);
+        librarySearchBox.setHint("Filter saved songs…");
+        librarySearchBox.setTextColor(Color.WHITE);
+        librarySearchBox.setHintTextColor(0x88ffffff);
+        librarySearchBox.setTextSize(14);
+        librarySearchBox.setSingleLine(true);
+        librarySearchBox.setBackground(mobile.surface(0x28ffffff, MobileUi.BORDER, 12));
+        librarySearchBox.setPadding(mobile.dp(12), mobile.dp(10), mobile.dp(12), mobile.dp(10));
+        librarySearchBox.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                librarySearchQuery = s == null ? "" : s.toString();
+                refreshLibraryUi();
+            }
+            @Override public void afterTextChanged(Editable s) {}
+        });
+        mobile.append(savedPanel, librarySearchBox, 0);
+        libraryListContainer = mobile.column();
+        mobile.append(savedPanel, libraryListContainer, 10);
+        mobile.append(content, savedPanel, 8);
+
+        mobile.section(content, "Manual playback queue", 20);
+        LinearLayout queuePanel = mobile.panel();
+        Button clearQ = mobile.button("Clear queue", false, () -> {
+            queueModel.clear();
+            refreshLibraryUi();
+            refreshUiStatus();
+        });
+        mobile.append(queuePanel, clearQ, 0);
+        queueListContainer = mobile.column();
+        mobile.append(queuePanel, queueListContainer, 10);
+        mobile.append(content, queuePanel, 8);
     }
 
     private void buildSettingsScreen() {
@@ -979,8 +1073,11 @@ public final class MainActivity extends Activity {
         outputDeviceStatus = mobile.caption("Output: detecting route…", 14, MobileUi.MUTED);
         mobile.append(audio, outputDeviceStatus, 0);
         audioModeButton = mobile.button("Sound profile: " + activeAudioMode.label, false, this::showAudioModeDialog);
+        channelModeButton = mobile.button("Output channels: " + activeChannelRouting.label, false,
+            this::showChannelRoutingDialog);
         hqModeButton = mobile.toggleSwitch("Best audio quality", hqModeEnabled, this::setHqMode);
         mobile.append(audio, audioModeButton, 10);
+        mobile.append(audio, channelModeButton, 8);
         mobile.append(audio, hqModeButton, 8);
         mobile.append(content, audio, 8);
 
@@ -1056,12 +1153,34 @@ public final class MainActivity extends Activity {
         songSearch.setEnabled(!calibrating);
         if (calibrating) showCalibrationStatus(message);
         setTextIfChanged(libraryRecording, selectedRecordingName);
-        boolean lookingUp = active != null && active.file == null && !calibrating;
+        if (libraryModeBadge != null) {
+            String modeText = active != null && active.manualMode
+                ? (active.manualPaused ? "Mode: Manual playback (paused)" : "Mode: Manual playback")
+                : (active != null && active.file != null
+                    ? "Mode: Live synced playback"
+                    : "Mode: Idle");
+            setTextIfChanged(libraryModeBadge, modeText);
+        }
+        boolean lookingUp = active != null && active.file == null && !calibrating && !active.manualMode;
         openPlayer.setVisibility(selected != null && !lookingUp ? View.VISIBLE : View.GONE);
-        boolean canAdjustTiming = selected != null && !lookingUp && !calibrating;
+        boolean canAdjustTiming = selected != null && !lookingUp && !calibrating
+            && (active == null || !active.manualMode);
         earlier.setEnabled(canAdjustTiming);
         later.setEnabled(canAdjustTiming);
         timing.setEnabled(canAdjustTiming);
+        if (progress != null) {
+            progress.setEnabled(active != null && active.manualMode && started);
+        }
+        if (queuePrevBtn != null) queuePrevBtn.setEnabled(queueModel.hasPrevious());
+        if (queueNextBtn != null) queueNextBtn.setEnabled(queueModel.hasNext());
+        if (active != null && active.manualMode) {
+            listen.setAction(active.manualPaused ? "Play" : "Pause",
+                active.manualPaused ? Action.PLAY : Action.PAUSE);
+        } else if (active != null) {
+            listen.setAction("Stop sync", Action.STOP);
+        } else {
+            listen.setAction("Listen", Action.PLAY);
+        }
         viewLookup.setVisibility(lookingUp ? View.VISIBLE : View.GONE);
         playerLookup.setVisibility(lookingUp && active.discoveredTrack != null ? View.VISIBLE : View.GONE);
         String identifyAction = lookingUp ? online.getText().toString()
@@ -1208,22 +1327,26 @@ public final class MainActivity extends Activity {
             if (started && activePlayer != null) {
                 int current = activePlayer.positionMs();
                 int duration = activePlayer.durationMs();
-                if (progress.getMax() != duration) progress.setMax(duration);
-                if (progress.getProgress() != current) {
-                    boolean animate = mobile.currentTab() == Tab.PLAYER && mobile.motionEnabled()
-                        && current >= progress.getProgress() && current - progress.getProgress() <= 420;
-                    progress.setProgress(current, animate);
+                if (!userSeeking) {
+                    if (progress.getMax() != duration) progress.setMax(duration);
+                    if (progress.getProgress() != current) {
+                        boolean animate = mobile.currentTab() == Tab.PLAYER && mobile.motionEnabled()
+                            && current >= progress.getProgress() && current - progress.getProgress() <= 420;
+                        progress.setProgress(current, animate);
+                    }
+                    int currentSecond = current / 1000;
+                    int durationSecond = duration / 1000;
+                    if (displayedSecond != currentSecond || displayedDuration != durationSecond) {
+                        displayedSecond = currentSecond;
+                        displayedDuration = durationSecond;
+                        position.setText(clock(current));
+                        remaining.setText("−" + clock(Math.max(0, duration - current)));
+                        updateTimeAccessibility(current, duration);
+                    }
                 }
-                int currentSecond = current / 1000;
-                int durationSecond = duration / 1000;
-                if (displayedSecond != currentSecond || displayedDuration != durationSecond) {
-                    displayedSecond = currentSecond;
-                    displayedDuration = durationSecond;
-                    position.setText(clock(current));
-                    remaining.setText("−" + clock(duration - current));
-                    updateTimeAccessibility(current, duration);
-                }
-                if (active != null && active.matching && !active.uncertain
+                if (active != null && active.manualMode) {
+                    setTextIfChanged(status, active.manualPaused ? "Manual playback · paused" : "Manual playback");
+                } else if (active != null && active.matching && !active.uncertain
                     && !active.paused && !active.sourcePaused && !active.liveLinkOpened
                     && active.syncTracker.state == PlaybackTiming.SyncState.SYNCED
                     && active.syncTracker.lastVerifiedAtNs > 0L
@@ -2319,8 +2442,13 @@ public final class MainActivity extends Activity {
     }
 
     private void toggleListening() {
-        if (session != null) {
-            finishSession("Stopped");
+        Session active = session;
+        if (active != null) {
+            if (active.manualMode) {
+                toggleManualPause();
+            } else {
+                finishSession("Stopped");
+            }
             return;
         }
         if (selected == null) return;
@@ -2995,7 +3123,7 @@ public final class MainActivity extends Activity {
                     verifiedDecodedByLink.clear();
                     verifiedMatcherByLink.clear();
                     verifiedIntroShiftByLink.clear();
-                });
+                }, () -> startOnlineLookup());
             } catch (IOException | RuntimeException error) {
                 devLog("lookup_error", error.getMessage(), active, System.nanoTime(), null, null, 0L);
                 update(active, () -> finishSession(friendlyErrorMessage(
@@ -3227,7 +3355,7 @@ public final class MainActivity extends Activity {
             }
             active.hqTrackTitle = picked.title;
             active.hqTrackArtist = picked.artist;
-        }), "song-sync search download").start();
+        }, () -> syncSearchedTrack(picked, durationMs)), "song-sync search download").start();
     }
 
     private interface Transfer {
@@ -3235,12 +3363,33 @@ public final class MainActivity extends Activity {
     }
 
     private void downloadRecording(Session active, String title, String suffix, Transfer transfer) {
-        File target = null;
+        downloadRecording(active, title, suffix, transfer, null);
+    }
+
+    private void downloadRecording(
+        Session active, String title, String suffix, Transfer transfer, Runnable retryAction
+    ) {
+        lastDownloadRetry = null;
+        if (retryActionButton != null) ui.post(() -> retryActionButton.setVisibility(View.GONE));
+        final File[] holder = new File[1];
         try {
-            target = File.createTempFile("song-sync-", suffix, getCacheDir());
-            transfer.get(target);
-            if (session != active) return;
-            File completed = target;
+            DownloadRetry.runWithRetry(DownloadRetry.MAX_ATTEMPTS, () -> session == active, attempt -> {
+                if (holder[0] != null) {
+                    holder[0].delete();
+                    holder[0] = null;
+                }
+                File f = File.createTempFile("song-sync-", suffix, getCacheDir());
+                holder[0] = f;
+                transfer.get(f);
+            }, (failedAttempt, maxAttempts, delayMs, err) -> {
+                String waitMsg = isNetworkConnected()
+                    ? "Download stalled · retrying (" + (failedAttempt + 1) + "/" + maxAttempts
+                        + ") in " + Math.max(1, Math.round(delayMs / 1000.0)) + "s…"
+                    : "Waiting for connection… (retry " + (failedAttempt + 1) + "/" + maxAttempts + ")";
+                update(active, () -> status.setText(waitMsg));
+            });
+            if (session != active || holder[0] == null) return;
+            File completed = holder[0];
             PreCapture handedToClaim = active.preCapture;
             if (handedToClaim != null) {
                 synchronized (handedToClaim.handoffLock) {
@@ -3289,6 +3438,18 @@ public final class MainActivity extends Activity {
                 cachedHasIntroShift = reusedHasShift;
                 cachedIntroShiftMs = reusedIntroShift;
                 cachedHqVideoUrl = hqUrl == null ? "" : hqUrl;
+                final OnlineService.Track libTrack = doneTrack != null ? doneTrack
+                    : new OnlineService.Track(title, hqArtist, "", hqUrl);
+                final int libDurMs = reusedDecoded != null ? reusedDecoded.durationMs() : 0;
+                if (libraryStore != null) {
+                    logWriter.execute(() -> {
+                        List<QueueModel.TrackEntry> updatedLib = libraryStore.saveRecording(libTrack, completed, libDurMs);
+                        ui.post(() -> {
+                            libraryEntries = updatedLib;
+                            refreshLibraryUi();
+                        });
+                    });
+                }
                 showRecording(Uri.fromFile(completed), title);
                 listen.setEnabled(true);
                 if (handed != null) {
@@ -3298,14 +3459,41 @@ public final class MainActivity extends Activity {
                     startWithMic(false);
                 }
             });
-            target = null;
+            holder[0] = null;
         } catch (IOException | RuntimeException error) {
             devLog("download_error", error.getMessage(), active, System.nanoTime(), null, null, 0L);
-            update(active, () -> finishSession(friendlyErrorMessage(
-                "Couldn’t download this song. Try again or choose an audio file.", error)));
+            final String failMsg = friendlyErrorMessage(
+                "Couldn’t download this song. Try again or choose an audio file.", error);
+            update(active, () -> {
+                lastDownloadRetry = retryAction;
+                finishSession(failMsg);
+                if (retryActionButton != null) {
+                    retryActionButton.setVisibility(retryAction != null ? View.VISIBLE : View.GONE);
+                }
+            });
         } finally {
-            if (target != null) target.delete();
+            if (holder[0] != null) holder[0].delete();
         }
+    }
+
+    private boolean isNetworkConnected() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (cm == null) return true;
+            Network net = cm.getActiveNetwork();
+            if (net == null) return false;
+            NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+            return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        } catch (RuntimeException ignored) {
+            return true;
+        }
+    }
+
+    private void retryLastDownload() {
+        Runnable action = lastDownloadRetry;
+        lastDownloadRetry = null;
+        if (retryActionButton != null) retryActionButton.setVisibility(View.GONE);
+        if (action != null) action.run();
     }
 
     private void clearDownload() {
@@ -5121,6 +5309,10 @@ public final class MainActivity extends Activity {
             return;
         }
         if (started) {
+            if (active.manualMode) {
+                setTextIfChanged(status, active.manualPaused ? "Manual playback · paused" : "Manual playback");
+                return;
+            }
             if (active.liveLinkOpened) {
                 setTextIfChanged(status, syncStatusText(active, activePlayer, false));
                 return;
@@ -5206,16 +5398,18 @@ public final class MainActivity extends Activity {
             }
             pause.setEnabled(true);
             refreshUiStatus();
-            markIssue.setEnabled(true);
-            if (active.file != null && cachedDownloadedFile != null
+            markIssue.setEnabled(!active.manualMode);
+            if (!active.manualMode && active.file != null && cachedDownloadedFile != null
                 && active.file.equals(Uri.fromFile(cachedDownloadedFile))
                 && cachedHqUpgraded && cachedHqDecoded != null) {
                 player.upgradeAudio(cachedHqDecoded, cachedHqShiftSamples6k);
                 active.hqUpgraded = true;
             }
-            status.setText(active.paused ? "Sync paused · playing" : syncStatusText(active, player, false));
+            status.setText(active.manualMode
+                ? (active.manualPaused ? "Manual playback · paused" : "Manual playback")
+                : (active.paused ? "Sync paused · playing" : syncStatusText(active, player, false)));
             if (lyricsVisible) renderLyricsNow();
-            if (!active.hqUpgraded) {
+            if (!active.manualMode && !active.hqUpgraded) {
                 startHqUpgrade(active);
             }
         } catch (RuntimeException error) {
@@ -5274,6 +5468,7 @@ public final class MainActivity extends Activity {
             long now = System.nanoTime();
             this.startedPlayingAtNs = now;
             track.play();
+            applyChannelRouting(activeChannelRouting);
             AudioDeviceInfo initialRouted = track.getRoutedDevice();
             if (initialRouted != null) {
                 this.routedOutputDevice = routedDeviceLabel(initialRouted);
@@ -5299,6 +5494,19 @@ public final class MainActivity extends Activity {
 
         void upgradeAudio(AudioInput.Decoded hqAudio, int shiftSamples6k) {
             upgradeAudio(hqAudio, 1000.0 * shiftSamples6k / Matcher.RATE);
+        }
+
+        @SuppressWarnings("deprecation")
+        void applyChannelRouting(ChannelRouting.Mode mode) {
+            synchronized (trackLock) {
+                if (released || audio.channels != 1) return;
+                try {
+                    track.setStereoVolume(
+                        ChannelRouting.monoLeftGain(mode),
+                        ChannelRouting.monoRightGain(mode));
+                } catch (IllegalStateException ignored) {
+                }
+            }
         }
 
         private void refreshSpeakerOffset() {
@@ -5438,7 +5646,7 @@ public final class MainActivity extends Activity {
                         }
                     }
                     refreshSpeakerOffset();
-                    int speakerOffset = activeSpeakerOffsetMs;
+                    int speakerOffset = active.manualMode ? 0 : activeSpeakerOffsetMs;
 
                     long now = System.nanoTime();
                     long queuedFrames = Math.max(0L, Math.min(bufferFrames,
@@ -5463,6 +5671,12 @@ public final class MainActivity extends Activity {
                     }
 
                     if (srcPaused) {
+                        if (active.manualMode && obs != appliedObservation) {
+                            appliedObservation = obs;
+                            double seekMs = Math.max(0.0, 1000.0 * obs.sample / Matcher.RATE);
+                            cursor.seekToMs(seekMs);
+                            anchorMs = seekMs;
+                        }
                         if (!wasPausedOut) {
                             fade.startFadeOut();
                             wasPausedOut = true;
@@ -5479,43 +5693,26 @@ public final class MainActivity extends Activity {
                                 }
                             }
                         }
-                        for (int f = 0; f < blockFrames; f++) {
-                            float mono = channels == 1 ? out[f] / 32768f : (out[f * 2] + out[f * 2 + 1]) / 65536f;
-                            try {
-                                echoDownsampler.feed(mono, echoSink);
-                            } catch (IOException ignored) {
-                            }
-                        }
-                        active.echoBuffer.markBlock(
-                            presentationNs + (long) blockFrames * 1_000_000_000L / outRate);
-                        int outVizLen = outputVizSamples.length;
-                        if (blockFrames > 0) {
-                            synchronized (outputVizSamples) {
-                                for (int i = 0; i < outVizLen; i++) {
-                                    int f = Math.min(blockFrames - 1, (i * blockFrames) / outVizLen);
-                                    outputVizSamples[i] = channels == 1
-                                        ? out[f] / 32768f
-                                        : (out[f * 2] + out[f * 2 + 1]) / 65536f;
-                                }
-                                outputVizAtNs = now;
-                            }
-                        }
+                        if (channels >= 2) ChannelRouting.applyToBuffer(out, blockFrames, activeChannelRouting);
+                        publishEchoAndViz(echoDownsampler, echoSink, out, blockFrames, channels, now, presentationNs);
                         anchorNs = presentationNs + speakerOffset * 1_000_000L;
                         currentSpeed = 0.0f;
                         anchorTimestamped = timestamped;
                         outputLatencyMs = Math.max(0L, (presentationNs - now) / 1_000_000L);
                     } else {
                         double expectedSourceMs = obs.millisecondsAt(presentationNs) + this.hqOffsetMs;
+                        boolean manualSeekJump = active.manualMode && obs != appliedObservation;
                         boolean forceRecheck = obs != appliedObservation || firstTimestamp || hqSwapped || resumedFromPause;
                         boolean forceJump = speakerOffset != appliedSpeakerOffsetMs
                             || Math.abs(this.hqOffsetMs - appliedHqOffsetMs) > 0.5
                             || hqSwapped
-                            || resumedFromPause;
+                            || resumedFromPause
+                            || manualSeekJump;
                         appliedObservation = obs;
                         appliedSpeakerOffsetMs = speakerOffset;
                         appliedHqOffsetMs = this.hqOffsetMs;
                         PlaybackTiming.Block block = cursor.nextBlock(
-                            expectedSourceMs, blockFrames, outRate, advanceMs + speakerOffset,
+                            expectedSourceMs, blockFrames, outRate, active.manualMode ? 0 : (advanceMs + speakerOffset),
                             holdSteady, forceRecheck, forceJump);
 
                         if (block.startFrame >= currentAudio.totalFrames) {
@@ -5573,28 +5770,9 @@ public final class MainActivity extends Activity {
                                     out[f] = (short) Math.max(-32768, Math.min(32767, Math.round(sample)));
                                 }
                             }
-                            float mono = channels == 1
-                                ? out[f] / 32768f
-                                : (out[f * 2] + out[f * 2 + 1]) / 65536f;
-                            try {
-                                echoDownsampler.feed(mono, echoSink);
-                            } catch (IOException ignored) {
-                            }
                         }
-                        active.echoBuffer.markBlock(
-                            presentationNs + (long) blockFrames * 1_000_000_000L / outRate);
-                        int outVizLen = outputVizSamples.length;
-                        if (blockFrames > 0) {
-                            synchronized (outputVizSamples) {
-                                for (int i = 0; i < outVizLen; i++) {
-                                    int f = Math.min(blockFrames - 1, (i * blockFrames) / outVizLen);
-                                    outputVizSamples[i] = channels == 1
-                                        ? out[f] / 32768f
-                                        : (out[f * 2] + out[f * 2 + 1]) / 65536f;
-                                }
-                                outputVizAtNs = now;
-                            }
-                        }
+                        if (channels >= 2) ChannelRouting.applyToBuffer(out, blockFrames, activeChannelRouting);
+                        publishEchoAndViz(echoDownsampler, echoSink, out, blockFrames, channels, now, presentationNs);
 
                         anchorMs = Math.max(0.0, 1000.0 * block.startFrame / sourceRate - this.hqOffsetMs);
                         anchorNs = presentationNs + speakerOffset * 1_000_000L;
@@ -5603,7 +5781,7 @@ public final class MainActivity extends Activity {
                         outputLatencyMs = Math.max(0L, (presentationNs - now) / 1_000_000L);
                         cursorRemainingMs = cursor.remainingMs();
                         underrunCount = currentUnderruns;
-                        if (block.jumpFromFrame >= 0 && !hqSwapped) {
+                        if (block.jumpFromFrame >= 0 && !hqSwapped && !manualSeekJump) {
                             lastJumpAtNs = now;
                             jumpCount++;
                             long fromMs = Math.round(1000.0 * block.jumpFromFrame / sourceRate);
@@ -5656,9 +5834,45 @@ public final class MainActivity extends Activity {
             if (reachedEnd && !stopped && session == active) {
                 update(active, () -> {
                     if (pcmPlayer == this) {
-                        startNextSongAutoScan("Song ended · waiting for next song…");
+                        if (active.manualMode) {
+                            onManualTrackEnded();
+                        } else {
+                            startNextSongAutoScan("Song ended · waiting for next song…");
+                        }
                     }
                 });
+            }
+        }
+
+        private void publishEchoAndViz(
+            AudioInput.Downsampler echoDownsampler,
+            AudioInput.Sink echoSink,
+            short[] out,
+            int blockFrames,
+            int channels,
+            long now,
+            long presentationNs
+        ) {
+            for (int f = 0; f < blockFrames; f++) {
+                float mono = channels == 1 ? out[f] / 32768f : (out[f * 2] + out[f * 2 + 1]) / 65536f;
+                try {
+                    echoDownsampler.feed(mono, echoSink);
+                } catch (IOException ignored) {
+                }
+            }
+            active.echoBuffer.markBlock(
+                presentationNs + (long) blockFrames * 1_000_000_000L / outputSampleRate);
+            int outVizLen = outputVizSamples.length;
+            if (blockFrames > 0) {
+                synchronized (outputVizSamples) {
+                    for (int i = 0; i < outVizLen; i++) {
+                        int f = Math.min(blockFrames - 1, (i * blockFrames) / outVizLen);
+                        outputVizSamples[i] = channels == 1
+                            ? out[f] / 32768f
+                            : (out[f * 2] + out[f * 2 + 1]) / 65536f;
+                    }
+                    outputVizAtNs = now;
+                }
             }
         }
     }
@@ -5788,6 +6002,12 @@ public final class MainActivity extends Activity {
         choose.setEnabled(true);
         listen.setEnabled(selected != null);
         listen.setAction("Listen", Action.PLAY);
+        if (progress != null) progress.setEnabled(false);
+        if (queuePrevBtn != null) queuePrevBtn.setEnabled(queueModel.hasPrevious());
+        if (queueNextBtn != null) queueNextBtn.setEnabled(queueModel.hasNext());
+        if (retryActionButton != null && lastDownloadRetry == null) {
+            retryActionButton.setVisibility(View.GONE);
+        }
         online.setEnabled(true);
         online.setText("Identify & sync");
         calibrateSpeaker.setEnabled(true);
@@ -5846,6 +6066,283 @@ public final class MainActivity extends Activity {
             })
             .setNegativeButton("Cancel", null)
             .show();
+    }
+
+    private void showChannelRoutingDialog() {
+        ChannelRouting.Mode[] modes = ChannelRouting.Mode.values();
+        String[] labels = new String[modes.length];
+        int selectedIndex = 0;
+        for (int i = 0; i < modes.length; i++) {
+            labels[i] = modes[i].label;
+            if (modes[i] == activeChannelRouting) selectedIndex = i;
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("Output channels")
+            .setSingleChoiceItems(labels, selectedIndex, (dialog, which) -> {
+                activeChannelRouting = modes[which];
+                prefs().edit().putString("output_channel_mode", activeChannelRouting.name()).apply();
+                if (channelModeButton != null) {
+                    channelModeButton.setText("Output channels: " + activeChannelRouting.label);
+                }
+                PcmPlayer p = pcmPlayer;
+                if (p != null) p.applyChannelRouting(activeChannelRouting);
+                dialog.dismiss();
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+
+    private void refreshLibraryUi() {
+        if (libraryListContainer == null || queueListContainer == null) return;
+        libraryListContainer.removeAllViews();
+        List<QueueModel.TrackEntry> filtered = QueueModel.filterLibrary(libraryEntries, librarySearchQuery);
+        if (filtered.isEmpty()) {
+            libraryListContainer.addView(mobile.caption(
+                libraryEntries.isEmpty()
+                    ? "Downloaded songs appear here automatically (up to 25 saved for offline manual playback)."
+                    : "No saved songs match your filter.",
+                13, MobileUi.MUTED));
+        } else {
+            for (QueueModel.TrackEntry entry : filtered) {
+                LinearLayout row = mobile.row();
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(0, mobile.dp(6), 0, mobile.dp(6));
+                LinearLayout info = mobile.column();
+                TextView titleView = mobile.caption(entry.title, 15, Color.WHITE);
+                titleView.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+                titleView.setMaxLines(1);
+                titleView.setEllipsize(TextUtils.TruncateAt.END);
+                String sub = entry.artist;
+                if (entry.durationMs > 0) {
+                    sub = sub.isEmpty() ? clock(entry.durationMs) : (sub + " · " + clock(entry.durationMs));
+                }
+                TextView subView = mobile.caption(sub, 12, MobileUi.MUTED);
+                subView.setMaxLines(1);
+                subView.setEllipsize(TextUtils.TruncateAt.END);
+                mobile.append(info, titleView, 0);
+                if (!sub.isEmpty()) mobile.append(info, subView, 1);
+                row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+
+                Button playBtn = mobile.button("Play", true, () -> {
+                    queueModel.playNow(entry);
+                    startManualPlayback(entry);
+                });
+                Button queueBtn = mobile.button("+Q", false, () -> {
+                    queueModel.append(entry);
+                    refreshLibraryUi();
+                    refreshUiStatus();
+                });
+                Button delBtn = mobile.button("Del", false, () -> {
+                    if (libraryStore == null) return;
+                    logWriter.execute(() -> {
+                        List<QueueModel.TrackEntry> next = libraryStore.remove(entry);
+                        ui.post(() -> {
+                            libraryEntries = next;
+                            refreshLibraryUi();
+                        });
+                    });
+                });
+                for (Button b : new Button[] {playBtn, queueBtn, delBtn}) {
+                    b.setTextSize(12);
+                    b.setMinimumHeight(mobile.dp(36));
+                    b.setPadding(mobile.dp(10), mobile.dp(4), mobile.dp(10), mobile.dp(4));
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+                    lp.setMarginStart(mobile.dp(6));
+                    row.addView(b, lp);
+                }
+                libraryListContainer.addView(row);
+            }
+        }
+
+        queueListContainer.removeAllViews();
+        List<QueueModel.TrackEntry> qItems = queueModel.items();
+        int curIdx = queueModel.currentIndex();
+        if (qItems.isEmpty()) {
+            queueListContainer.addView(mobile.caption(
+                "Queue is empty. Tap +Q on any saved song to build an offline queue.",
+                13, MobileUi.MUTED));
+        } else {
+            for (int i = 0; i < qItems.size(); i++) {
+                final int idx = i;
+                final QueueModel.TrackEntry entry = qItems.get(i);
+                LinearLayout row = mobile.row();
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(0, mobile.dp(5), 0, mobile.dp(5));
+                String prefix = (i == curIdx) ? "▶ " : ((i + 1) + ". ");
+                TextView label = mobile.caption(prefix + entry.displayName(), 14,
+                    i == curIdx ? MobileUi.ACCENT : Color.WHITE);
+                label.setMaxLines(1);
+                label.setEllipsize(TextUtils.TruncateAt.END);
+                row.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
+                Button upBtn = mobile.button("↑", false, () -> {
+                    if (queueModel.move(idx, idx - 1)) {
+                        refreshLibraryUi();
+                        refreshUiStatus();
+                    }
+                });
+                upBtn.setEnabled(idx > 0);
+                Button downBtn = mobile.button("↓", false, () -> {
+                    if (queueModel.move(idx, idx + 1)) {
+                        refreshLibraryUi();
+                        refreshUiStatus();
+                    }
+                });
+                downBtn.setEnabled(idx + 1 < qItems.size());
+                Button rmBtn = mobile.button("×", false, () -> {
+                    queueModel.removeAt(idx);
+                    refreshLibraryUi();
+                    refreshUiStatus();
+                });
+                for (Button b : new Button[] {upBtn, downBtn, rmBtn}) {
+                    b.setTextSize(12);
+                    b.setMinimumHeight(mobile.dp(34));
+                    b.setPadding(mobile.dp(9), mobile.dp(4), mobile.dp(9), mobile.dp(4));
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+                    lp.setMarginStart(mobile.dp(4));
+                    row.addView(b, lp);
+                }
+                queueListContainer.addView(row);
+            }
+        }
+    }
+
+    private void startManualPlayback(QueueModel.TrackEntry entry) {
+        if (entry == null || libraryStore == null) return;
+        File file = libraryStore.audioFile(entry);
+        if (file == null || !file.isFile() || file.length() <= 0L) {
+            status.setText("Saved audio file is unavailable.");
+            logWriter.execute(() -> {
+                List<QueueModel.TrackEntry> next = libraryStore.remove(entry);
+                ui.post(() -> {
+                    libraryEntries = next;
+                    refreshLibraryUi();
+                });
+            });
+            return;
+        }
+        if (session != null) finishSession("Switching song…");
+        lastDownloadRetry = null;
+        if (retryActionButton != null) retryActionButton.setVisibility(View.GONE);
+        URI artwork = null;
+        if (!entry.artworkUri.isEmpty()) {
+            try {
+                artwork = URI.create(entry.artworkUri);
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        OnlineService.Track track = new OnlineService.Track(
+            entry.title, entry.artist, entry.key,
+            entry.videoUrl.isEmpty() ? null : entry.videoUrl,
+            "", artwork, entry.album, entry.released);
+        downloaded = file;
+        selected = Uri.fromFile(file);
+        selectedRecordingName = track.displayName();
+        showTrack(track);
+        showTrackLabel(track.displayName());
+        fetchOnlineCover(artwork);
+        int durSec = entry.durationMs > 0 ? Math.round(entry.durationMs / 1000.0f) : 0;
+        fetchLyricsAsync(
+            "manual:" + entry.stableId(),
+            track.title, track.artist, track.album, durSec, "");
+
+        Session active = new Session(selected, true);
+        active.manualMode = true;
+        active.manualPaused = false;
+        active.manualPausePosMs = 0;
+        active.trackLabel = track.displayName();
+        active.discoveredTrack = track;
+        active.lockedRecordingKey = entry.key;
+        session = active;
+        progress.setProgress(0);
+        resetDisplayedTime();
+        status.setText("Loading “" + entry.title + "”…");
+        listen.setEnabled(true);
+        refreshUiStatus();
+        refreshLibraryUi();
+        mobile.show(Tab.PLAYER);
+
+        new Thread(() -> {
+            try {
+                AudioInput.Decoded decoded = AudioInput.decodeAudio(
+                    this, Uri.fromFile(file), () -> session == active);
+                if (session != active) return;
+                ui.post(() -> {
+                    if (session != active) return;
+                    active.decoded = decoded;
+                    long nowNs = System.nanoTime();
+                    active.sync = new Observation(0, nowNs, nowNs, 1.0, true, "manual");
+                    active.matching = true;
+                    active.sourcePaused = false;
+                    preparePlayer(active);
+                    PlaybackKeepAliveService.startOrUpdate(this, active.trackLabel, "Manual playback");
+                    refreshUiStatus();
+                });
+            } catch (IOException | RuntimeException err) {
+                update(active, () -> finishSession(friendlyErrorMessage(
+                    "Couldn’t play saved recording.", err)));
+            }
+        }, "song-sync manual decode").start();
+    }
+
+    private void toggleManualPause() {
+        Session active = session;
+        PcmPlayer player = pcmPlayer;
+        if (active == null || !active.manualMode || player == null) return;
+        if (!active.manualPaused) {
+            active.manualPausePosMs = player.positionMs();
+            active.manualPaused = true;
+            active.sourcePaused = true;
+            status.setText("Manual playback · paused");
+        } else {
+            int resumeMs = Math.max(0, Math.min(player.durationMs(), active.manualPausePosMs));
+            int sample = (int) Math.round(resumeMs * Matcher.RATE / 1000.0);
+            long nowNs = System.nanoTime();
+            active.sync = new Observation(sample, nowNs, nowNs, 1.0, true, "manual");
+            active.manualPaused = false;
+            active.sourcePaused = false;
+            status.setText("Manual playback");
+        }
+        refreshUiStatus();
+    }
+
+    private void seekManualTo(int requestedMs) {
+        Session active = session;
+        PcmPlayer player = pcmPlayer;
+        if (active == null || !active.manualMode || player == null) return;
+        int clamped = Math.max(0, Math.min(player.durationMs(), requestedMs));
+        int sample = (int) Math.round(clamped * Matcher.RATE / 1000.0);
+        long nowNs = System.nanoTime();
+        active.manualPausePosMs = clamped;
+        active.sync = new Observation(sample, nowNs, nowNs, 1.0, true, "manual");
+        progress.setProgress(clamped);
+        position.setText(clock(clamped));
+        remaining.setText("−" + clock(Math.max(0, player.durationMs() - clamped)));
+        updateTimeAccessibility(clamped, player.durationMs());
+    }
+
+    private void playNextInQueue() {
+        QueueModel.TrackEntry next = queueModel.next();
+        if (next != null) {
+            startManualPlayback(next);
+        }
+    }
+
+    private void playPreviousInQueue() {
+        QueueModel.TrackEntry prev = queueModel.previous();
+        if (prev != null) {
+            startManualPlayback(prev);
+        }
+    }
+
+    private void onManualTrackEnded() {
+        QueueModel.TrackEntry next = queueModel.next();
+        if (next != null) {
+            startManualPlayback(next);
+        } else {
+            finishSession("Playback ended.");
+            refreshLibraryUi();
+            refreshUiStatus();
+        }
     }
 
     private void setHqMode(boolean enabled) {

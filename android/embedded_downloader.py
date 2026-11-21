@@ -176,6 +176,10 @@ def _clean_error(err):
     return text[:140]
 
 
+def _retry_sleep(attempt):
+    return min(8, 1 << max(0, int(attempt) - 1))
+
+
 def options(
     folder,
     quickjs,
@@ -211,10 +215,16 @@ def options(
         or match_filter_func(f"duration <= {MAX_DURATION_S} & !is_live"),
         "concurrent_fragment_downloads": 1,
         "max_filesize": MAX_BYTES,
-        "socket_timeout": 12 if high_quality else (7 if fallback else 5),
-        "retries": 2 if high_quality else (1 if fallback else 0),
-        "extractor_retries": 2 if high_quality else (1 if fallback else 0),
-        "fragment_retries": 2 if high_quality else (1 if fallback else 0),
+        "socket_timeout": 12 if high_quality else (8 if fallback else 6),
+        "retries": 3 if high_quality else (2 if fallback else 1),
+        "extractor_retries": 3 if high_quality else (2 if fallback else 1),
+        "fragment_retries": 3 if high_quality else (2 if fallback else 1),
+        "continuedl": True,
+        "retry_sleep_functions": {
+            "http": _retry_sleep,
+            "fragment": _retry_sleep,
+            "extractor": _retry_sleep,
+        },
         "noplaylist": True,
         "fixup": "never",
         "cachedir": False,
