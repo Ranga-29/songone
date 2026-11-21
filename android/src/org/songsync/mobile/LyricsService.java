@@ -650,27 +650,29 @@ final class LyricsService {
         int preVerifiedShiftMs
     ) {
         if (!Double.isFinite(shazamNowMs) || !Double.isFinite(audioNowMs)) {
-            return hasPreVerifiedShift ? preVerifiedShiftMs : 0;
+            return (hasPreVerifiedShift && Math.abs(preVerifiedShiftMs) >= 5000) ? preVerifiedShiftMs : 0;
         }
         int shiftMs = (int) Math.round(shazamNowMs - audioNowMs);
-        if (Math.abs(shiftMs) < 700 || Math.abs(shiftMs) > 90_000) return 0;
-        if (hasPreVerifiedShift && Math.abs(preVerifiedShiftMs) >= 700
-            && Math.abs(shiftMs - preVerifiedShiftMs) <= 1800) {
-            return shiftMs;
-        }
+        // Reject < 5s shifts caused by Shazam matches[0].offset jitter or short negative extrapolation bias.
+        if (Math.abs(shiftMs) < 5000 || Math.abs(shiftMs) > 90_000) return 0;
+        boolean preVerifiedMatch = hasPreVerifiedShift
+            && Math.abs(preVerifiedShiftMs) >= 5000
+            && Math.abs(shiftMs - preVerifiedShiftMs) <= 1800;
         if (lrcDurSec > 0 && audioDurMs > 0) {
             int lrcDurMs = lrcDurSec * 1000;
             int rawDiffMs = Math.abs(audioDurMs - lrcDurMs);
             int shiftedDiffMs = Math.abs((audioDurMs + shiftMs) - lrcDurMs);
-            if (rawDiffMs > 1500 && (shiftedDiffMs <= 3500
-                || (shiftedDiffMs + 2000 < rawDiffMs && shiftedDiffMs * 2 <= rawDiffMs))) {
-                return shiftMs;
+            if (rawDiffMs <= 4000) {
+                return preVerifiedMatch ? shiftMs : 0;
             }
-            if (rawDiffMs <= 4000 && elapsedSinceShazamMs >= 0.0 && elapsedSinceShazamMs <= 45_000.0
-                && Math.abs(shiftMs) >= 900 && Math.abs(shiftMs) <= 8000) {
+            if (shiftedDiffMs <= 4500
+                || (shiftedDiffMs + 2000 < rawDiffMs && shiftedDiffMs * 2 <= rawDiffMs)) {
                 return shiftMs;
             }
             return 0;
+        }
+        if (preVerifiedMatch) {
+            return shiftMs;
         }
         if (elapsedSinceShazamMs >= 0.0 && elapsedSinceShazamMs <= 45_000.0 && Math.abs(shiftMs) <= 12_000) {
             return shiftMs;

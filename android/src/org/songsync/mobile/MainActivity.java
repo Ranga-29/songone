@@ -221,8 +221,16 @@ public final class MainActivity extends Activity {
     private volatile String lyricsStatusText = "";
     private volatile String lyricsRequestKey = "";
     private int lastLoggedLyricIdx = Integer.MIN_VALUE;
+    private int lastLoggedLyricEffPosMs = Integer.MIN_VALUE;
     private long lastLoggedLyricAtNs = 0L;
     private String lastLoggedLyricReqKey = "";
+    private int lyricBackwardJumps;
+    private String lastLyricBackwardDesc = "";
+    private Button lyricsAltToggle;
+    private Button lyricsDiagToggle;
+    private TextView lyricsDiagView;
+    private boolean lyricsDiagOpen;
+    private int activeLyricsAltIndex;
     private volatile int lyricsAutoShiftMs;
     private long lyricsAutoShiftSessionId = -1L;
     private LyricsService.Lyrics lyricsAutoShiftTarget;
@@ -971,13 +979,34 @@ public final class MainActivity extends Activity {
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
         lyricsHeader = mobile.caption("Lyrics", 13, MobileUi.ACCENT);
         lyricsHeader.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        lyricsHeader.setOnClickListener(v -> toggleLyricsDiag());
         headerRow.addView(lyricsHeader, new LinearLayout.LayoutParams(0, -2, 1));
+        lyricsAltToggle = mobile.button("Ver 1/1", false, this::cycleLyricsAlternate);
+        lyricsAltToggle.setTextSize(11);
+        lyricsAltToggle.setPadding(mobile.dp(8), mobile.dp(4), mobile.dp(8), mobile.dp(4));
+        lyricsAltToggle.setVisibility(View.GONE);
+        LinearLayout.LayoutParams altLp = new LinearLayout.LayoutParams(-2, -2);
+        altLp.setMarginEnd(mobile.dp(6));
+        headerRow.addView(lyricsAltToggle, altLp);
+        lyricsDiagToggle = mobile.button("Diag", false, this::toggleLyricsDiag);
+        lyricsDiagToggle.setTextSize(11);
+        lyricsDiagToggle.setPadding(mobile.dp(8), mobile.dp(4), mobile.dp(8), mobile.dp(4));
+        LinearLayout.LayoutParams diagLp = new LinearLayout.LayoutParams(-2, -2);
+        diagLp.setMarginEnd(mobile.dp(6));
+        headerRow.addView(lyricsDiagToggle, diagLp);
         lyricsSubtitleToggle = mobile.button("Original only", false, this::chooseLyricGuide);
         lyricsSubtitleToggle.setTextSize(12);
         lyricsSubtitleToggle.setPadding(mobile.dp(10), mobile.dp(4), mobile.dp(10), mobile.dp(4));
         lyricsSubtitleToggle.setVisibility(View.GONE);
         headerRow.addView(lyricsSubtitleToggle, new LinearLayout.LayoutParams(-2, -2));
         mobile.append(lyricsCard, headerRow, 0);
+
+        lyricsDiagView = mobile.caption("", 11, 0xffe4dce6);
+        lyricsDiagView.setTypeface(Typeface.MONOSPACE);
+        lyricsDiagView.setBackground(mobile.surface(0x66000000, 0x33ffffff, 10));
+        lyricsDiagView.setPadding(mobile.dp(10), mobile.dp(7), mobile.dp(10), mobile.dp(7));
+        lyricsDiagView.setVisibility(View.GONE);
+        mobile.append(lyricsCard, lyricsDiagView, 6);
 
         lyricRows = mobile.column();
         mobile.append(lyricsCard, lyricRows, 8);
@@ -1567,12 +1596,16 @@ public final class MainActivity extends Activity {
         }
         activeLyrics = null;
         activeLyricsTranslation = null;
+        activeLyricsAltIndex = 0;
         lyricsAutoShiftMs = 0;
         lyricsAutoShiftSessionId = -1L;
         lyricsAutoShiftTarget = null;
         lastLoggedLyricIdx = Integer.MIN_VALUE;
+        lastLoggedLyricEffPosMs = Integer.MIN_VALUE;
         lastLoggedLyricAtNs = 0L;
         lastLoggedLyricReqKey = "";
+        lyricBackwardJumps = 0;
+        lastLyricBackwardDesc = "";
         lyricsStatusText = "loading";
         ui.post(this::renderLyricsNow);
         Thread t = new Thread(() -> {
@@ -1612,9 +1645,16 @@ public final class MainActivity extends Activity {
         lyricsStudioRefetchKey = "";
         activeLyrics = null;
         activeLyricsTranslation = null;
+        activeLyricsAltIndex = 0;
         lyricsAutoShiftMs = 0;
         lyricsAutoShiftSessionId = -1L;
         lyricsAutoShiftTarget = null;
+        lastLoggedLyricIdx = Integer.MIN_VALUE;
+        lastLoggedLyricEffPosMs = Integer.MIN_VALUE;
+        lastLoggedLyricAtNs = 0L;
+        lastLoggedLyricReqKey = "";
+        lyricBackwardJumps = 0;
+        lastLyricBackwardDesc = "";
         lyricsStatusText = "loading";
         ui.post(this::renderLyricsNow);
         Thread t = new Thread(() -> {
@@ -1737,6 +1777,9 @@ public final class MainActivity extends Activity {
             && active.shazamOffsetSec >= -15.0 && active.shazamClipStartNs > 0) {
             posMs = Math.max(0, (int) Math.round(
                 active.shazamOffsetSec * 1000.0 + (System.nanoTime() - active.shazamClipStartNs) / 1_000_000.0));
+            if (active == lyricClockSession && lastLyricPosition >= 0 && posMs < lastLyricPosition) {
+                posMs = lastLyricPosition;
+            }
         }
 
         if (active != null && active == lyricClockSession && (active.paused || active.sourcePaused)
@@ -1770,6 +1813,8 @@ public final class MainActivity extends Activity {
         int adjustedAudioDurMs = audioDurMs > 0 ? Math.max(0, audioDurMs + appliedAutoShiftMs) : 0;
 
         updateLyricGuides(lyrics, translation);
+        updateLyricsAltAndDiagVisibility(lyrics, active, activePlayer, posIsAudioTimeline, posMs,
+            appliedAutoShiftMs, effectivePosMs, audioDurMs);
 
         if (lyrics == null || lyrics.instrumental || !lyrics.hasSynced() || effectivePosMs < 0 || "loading".equals(lyricsStatusText)) {
             clearLyricCue();
@@ -1970,6 +2015,8 @@ public final class MainActivity extends Activity {
                 evt.put("has_synced", fetched.hasSynced());
                 evt.put("synced_count", fetched.synced.size());
                 evt.put("has_word_timings", fetched.hasWordTimings());
+                evt.put("alt_count", fetched.alternates.size());
+                evt.put("alt_index", activeLyricsAltIndex);
                 evt.put("lyrics_auto_shift_ms", lyricsAutoShiftMs);
                 if (active != null && active.hasPreVerifiedIntroShift) {
                     evt.put("pre_verified_intro_shift_ms", active.preVerifiedIntroShiftMs);
@@ -1993,24 +2040,169 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void toggleLyricsDiag() {
+        lyricsDiagOpen = !lyricsDiagOpen;
+        renderLyricsNow();
+    }
+
+    private void cycleLyricsAlternate() {
+        LyricsService.Lyrics cur = activeLyrics;
+        if (cur == null || cur.alternates.size() <= 1) return;
+        int nextIdx = (activeLyricsAltIndex + 1) % cur.alternates.size();
+        LyricsService.Lyrics picked = cur.alternates.get(nextIdx).withAlternates(cur.alternates);
+        activeLyricsAltIndex = nextIdx;
+        activeLyrics = picked;
+        activeLyricsTranslation = null;
+        displayedLyrics = null;
+        displayedTranslation = null;
+        displayedLyricIndex = Integer.MIN_VALUE;
+        lyricsAutoShiftSessionId = -1L;
+        lyricsAutoShiftTarget = null;
+        lyricsAutoShiftMs = 0;
+        lastLoggedLyricIdx = Integer.MIN_VALUE;
+        lastLoggedLyricEffPosMs = Integer.MIN_VALUE;
+        JSONObject evt = new JSONObject();
+        try {
+            evt.put("event", "lyrics_alt_selected");
+            evt.put("at_unix_ms", System.currentTimeMillis());
+            Session active = session;
+            if (active != null) evt.put("session_id", active.sessionId);
+            evt.put("alt_index", nextIdx);
+            evt.put("alt_count", cur.alternates.size());
+            evt.put("lrc_duration_sec", picked.durationSec);
+            evt.put("lrc_title", picked.title);
+            logWriter.execute(() -> {
+                try {
+                    syncLog.mark(evt);
+                } catch (IOException ignored) {
+                }
+            });
+        } catch (JSONException ignored) {
+        }
+        renderLyricsNow();
+    }
+
+    private void updateLyricsAltAndDiagVisibility(
+        LyricsService.Lyrics lyrics,
+        Session active,
+        PcmPlayer activePlayer,
+        boolean posIsAudioTimeline,
+        int posMs,
+        int appliedAutoShiftMs,
+        int effectivePosMs,
+        int audioDurMs
+    ) {
+        if (lyricsAltToggle != null) {
+            int altCount = lyrics != null ? lyrics.alternates.size() : 0;
+            if (altCount > 1) {
+                setTextIfChanged(lyricsAltToggle, "Ver " + (activeLyricsAltIndex + 1) + "/" + altCount);
+                lyricsAltToggle.setVisibility(View.VISIBLE);
+            } else {
+                lyricsAltToggle.setVisibility(View.GONE);
+            }
+        }
+        boolean showDiag = lyricsDiagOpen || devMode;
+        if (lyricsDiagToggle != null) {
+            setTextIfChanged(lyricsDiagToggle, showDiag ? "Diag ▾" : "Diag");
+        }
+        if (lyricsDiagView == null) return;
+        if (!showDiag) {
+            lyricsDiagView.setVisibility(View.GONE);
+            return;
+        }
+        lyricsDiagView.setVisibility(View.VISIBLE);
+        String src = posIsAudioTimeline ? "player" : "shazam_est";
+        String st = active != null ? active.syncTracker.state.name() : "IDLE";
+        float spd = activePlayer != null ? activePlayer.currentSpeed : 1f;
+        double hqOff = activePlayer != null ? activePlayer.hqOffsetMs : 0.0;
+        StringBuilder sb = new StringBuilder();
+        sb.append(String.format(Locale.ROOT,
+            "src=%s state=%s spd=%.3fx | pos=%s auto=%+dms eff=%s\n",
+            src, st, spd, formatMsClock(posMs), appliedAutoShiftMs, formatMsClock(effectivePosMs)));
+        if (lyrics != null) {
+            int lrcMs = lyrics.durationSec * 1000;
+            int diffMs = (audioDurMs > 0 && lrcMs > 0) ? (audioDurMs - lrcMs) : 0;
+            sb.append(String.format(Locale.ROOT,
+                "dur audio=%s lrc=%s diff=%+ds | ver=%d/%d (%s)\n",
+                formatSecOrDash(audioDurMs), formatSecOrDash(lrcMs),
+                Math.round(diffMs / 1000.0),
+                activeLyricsAltIndex + 1, Math.max(1, lyrics.alternates.size()), lyrics.source));
+            if (lyrics.hasSynced() && effectivePosMs >= 0) {
+                int idx = lyrics.activeIndexAt(effectivePosMs);
+                int curT = idx >= 0 ? lyrics.synced.get(idx).timeMs : 0;
+                int nextT = (idx + 1 < lyrics.synced.size()) ? lyrics.synced.get(idx + 1).timeMs : -1;
+                int delta = idx >= 0 ? (effectivePosMs - curT) : 0;
+                sb.append(String.format(Locale.ROOT,
+                    "line %d/%d [%s..%s] elapsed=%+dms\n",
+                    idx + 1, lyrics.synced.size(),
+                    formatMsClock(curT), formatMsClock(nextT), delta));
+            }
+        } else {
+            sb.append("lrc=none (").append(lyricsStatusText).append(")\n");
+        }
+        String shz = (active != null && Double.isFinite(active.shazamOffsetSec))
+            ? String.format(Locale.ROOT, "%.2fs", active.shazamOffsetSec) : "-";
+        int preShift = active != null && active.hasPreVerifiedIntroShift ? active.preVerifiedIntroShiftMs : 0;
+        sb.append(String.format(Locale.ROOT,
+            "shazamOff=%s preShift=%+dms hqOff=%+.1fms | bwd=%d%s",
+            shz, preShift, hqOff, lyricBackwardJumps,
+            lastLyricBackwardDesc.isEmpty() ? "" : (" [" + lastLyricBackwardDesc + "]")));
+        setTextIfChanged(lyricsDiagView, sb.toString());
+    }
+
+    private static String formatMsClock(int ms) {
+        if (ms < 0) return "--";
+        int totalSec = ms / 1000;
+        int remMs = ms % 1000;
+        return String.format(Locale.ROOT, "%d:%02d.%03d", totalSec / 60, totalSec % 60, remMs);
+    }
+
+    private static String formatSecOrDash(int ms) {
+        if (ms <= 0) return "--";
+        int s = Math.round(ms / 1000.0f);
+        return String.format(Locale.ROOT, "%d:%02d", s / 60, s % 60);
+    }
+
     private void logLyricsSyncSample(
         Session active, PcmPlayer activePlayer, LyricsService.Lyrics lyrics,
         int posMs, int effectivePosMs, int audioDurMs, int idx
     ) {
         long now = System.nanoTime();
-        String reqKey = lyricsRequestKey + ":" + lyricsAutoShiftMs;
-        if (reqKey.equals(lastLoggedLyricReqKey)
+        String reqKey = lyricsRequestKey + ":" + lyricsAutoShiftMs + ":" + activeLyricsAltIndex;
+        boolean reqChanged = !reqKey.equals(lastLoggedLyricReqKey);
+        boolean backwardIdx = !reqChanged && lastLoggedLyricIdx != Integer.MIN_VALUE && idx < lastLoggedLyricIdx;
+        boolean backwardEff = !reqChanged && lastLoggedLyricEffPosMs != Integer.MIN_VALUE
+            && (effectivePosMs + 300 < lastLoggedLyricEffPosMs);
+        boolean isBackward = backwardIdx || backwardEff;
+        if (isBackward) {
+            lyricBackwardJumps++;
+            lastLyricBackwardDesc = lastLoggedLyricIdx + "->" + idx
+                + " (" + (effectivePosMs - lastLoggedLyricEffPosMs) + "ms)";
+        }
+        if (!reqChanged && !isBackward
             && idx == lastLoggedLyricIdx
             && (now - lastLoggedLyricAtNs) < 3_500_000_000L) {
             return;
         }
+        int prevIdx = lastLoggedLyricIdx;
+        int prevEff = lastLoggedLyricEffPosMs;
         lastLoggedLyricReqKey = reqKey;
         lastLoggedLyricIdx = idx;
+        lastLoggedLyricEffPosMs = effectivePosMs;
         lastLoggedLyricAtNs = now;
         JSONObject evt = new JSONObject();
         try {
             evt.put("event", "lyrics_sync");
             evt.put("at_unix_ms", System.currentTimeMillis());
+            evt.put("pos_source", (started && activePlayer != null) ? "player" : "shazam_est");
+            evt.put("alt_index", activeLyricsAltIndex);
+            evt.put("alt_count", lyrics.alternates.size());
+            if (isBackward) {
+                evt.put("backward", true);
+                evt.put("prev_line_idx", prevIdx);
+                evt.put("prev_effective_pos_ms", prevEff);
+                evt.put("jump_delta_ms", effectivePosMs - prevEff);
+            }
             if (active != null) {
                 evt.put("session_id", active.sessionId);
                 evt.put("track", active.trackLabel.isEmpty() ? trackLabel : active.trackLabel);

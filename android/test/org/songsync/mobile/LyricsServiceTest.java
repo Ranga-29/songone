@@ -276,6 +276,14 @@ public final class LyricsServiceTest {
         assertEqual(-8500,
                 LyricsService.computeIntroShiftMs(50000.0, 58500.0, 220000, 220, 49000.0, true, -8400),
                 "Pre-verified acoustic shift should align lyrics when durations look close");
+        // Reject Shazam offset jitter (<5s) on studio-matched tracks (e.g. Loser +3869ms on 223s vs 223s).
+        assertEqual(0,
+                LyricsService.computeIntroShiftMs(63764.0, 59895.0, 223167, 223, 65508.0, true, 3831),
+                "Noisy <5s Shazam offset jitter on studio-matched track must not shift lyrics");
+        // Reject <5s Shazam offset jitter even when pre-verified on outro-trimmed YouTube video (Oh Baby Girl).
+        assertEqual(0,
+                LyricsService.computeIntroShiftMs(72012.0, 70290.0, 194421, 226, 68805.0, true, 4584),
+                "Noisy <5s Shazam offset jitter that does not resolve -31.6s duration diff must not shift lyrics");
         // Reject large stale Shazam seek when durations already match without pre-verifier confirmation.
         assertEqual(0,
                 LyricsService.computeIntroShiftMs(40000.0, 65000.0, 236000, 236, 120000.0, false, 0),
