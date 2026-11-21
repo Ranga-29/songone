@@ -13,6 +13,7 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
@@ -188,6 +189,23 @@ public final class MainActivity extends Activity {
     private String librarySearchQuery = "";
     private LinearLayout libraryListContainer;
     private LinearLayout queueListContainer;
+    private volatile VisualizerConfig activeVisualizerConfig = VisualizerConfig.defaults();
+    private LinearLayout homeResumeCard;
+    private TextView homeResumeTitle;
+    private TextView homeResumeSub;
+    private LinearLayout homeRecentContainer;
+    private String lastRenderedHomeSig = "";
+    private LinearLayout playerStatusChip;
+    private View playerStatusDot;
+    private TextView playerChipLabel;
+    private TextView playerConfidenceLabel;
+    private Button vizTypeButton;
+    private Button vizSourceButton;
+    private Button vizSmoothingButton;
+    private Button vizFpsButton;
+    private TextView vizSensLabel;
+    private SeekBar vizSensSeek;
+    private Switch vizOverArtSwitch;
     private final DeviceCalibration.Manager deviceCalibration = new DeviceCalibration.Manager();
     private AudioDeviceCallback deviceCallback;
     private volatile String activeOutputRouteLabel = "";
@@ -646,17 +664,27 @@ public final class MainActivity extends Activity {
         libraryEntries = libraryStore.load();
         historyStore = new HistoryStore(getFilesDir());
         historyEntries = historyStore.load();
+        activeVisualizerConfig = new VisualizerConfig(
+            VisualizerConfig.parseType(prefs().getString("viz_type", VisualizerConfig.Type.SPECTRUM.name())),
+            VisualizerConfig.parseSource(prefs().getString("viz_source", VisualizerConfig.Source.PLAYBACK.name())),
+            prefs().getFloat("viz_sensitivity", 1.0f),
+            VisualizerConfig.parseSmoothing(prefs().getString("viz_smoothing", VisualizerConfig.Smoothing.MEDIUM.name())),
+            prefs().getInt("viz_fps", 18),
+            prefs().getBoolean("viz_over_artwork", true));
         deviceCalibration.loadJsonString(prefs().getString("device_cal_profiles_v1", ""));
         PlaybackKeepAliveService.setStopCallback(() -> ui.post(() -> {
             if (!isDestroyed() && session != null) finishSession("Stopped.");
         }));
 
         mobile = new MobileUi(this, this::toggleSync);
+        mobile.setVisualizerConfig(activeVisualizerConfig);
+        onHistoryUpdatedHook = this::refreshHomeCards;
         buildHomeScreen();
         buildPlayerScreen();
         buildLibraryScreen();
         buildSettingsScreen();
         refreshLibraryUi();
+        refreshHomeCards();
         refreshCalibrateButton();
         refreshDevUi();
         refreshUiStatus();
@@ -693,14 +721,29 @@ public final class MainActivity extends Activity {
         artwork.setMarginStart(mobile.dp(8));
         introduction.addView(identifyArtwork, artwork);
         mobile.append(hero, introduction, 0);
-        online = mobile.button("Identify & sync", true, this::toggleOnline);
+        online = mobile.button("Start listening", true, this::toggleOnline);
         mobile.append(hero, online, 12);
-        mobile.append(hero, mobile.caption("Online identification sends an audio fingerprint to Shazam.",
+        mobile.append(hero, mobile.caption("Recognizes music via Shazam and syncs playback with zero offset tweaking.",
             12, MobileUi.MUTED), 9);
-        mobile.append(homeDetails, hero, 16);
+        mobile.append(homeDetails, hero, 14);
+
+        homeResumeCard = mobile.panel();
+        homeResumeCard.setVisibility(View.GONE);
+        homeResumeCard.setOnClickListener(v -> mobile.show(Tab.PLAYER));
+        TextView resumeKicker = mobile.caption("ACTIVE SESSION", 11, MobileUi.ACCENT);
+        resumeKicker.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        homeResumeTitle = mobile.caption("", 16, Color.WHITE);
+        homeResumeTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        homeResumeSub = mobile.caption("", 13, MobileUi.MUTED);
+        mobile.append(homeResumeCard, resumeKicker, 0);
+        mobile.append(homeResumeCard, homeResumeTitle, 3);
+        mobile.append(homeResumeCard, homeResumeSub, 2);
+        mobile.append(homeDetails, homeResumeCard, 10);
 
         homeActivity = mobile.panel();
         identifyStatus = mobile.caption("", 14, MobileUi.MUTED);
+        identifyStatus.setMaxLines(1);
+        identifyStatus.setEllipsize(TextUtils.TruncateAt.END);
         mobile.append(homeActivity, identifyStatus, 0);
         onlineResult = mobile.caption("", 18, Color.WHITE);
         onlineResult.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
@@ -712,14 +755,23 @@ public final class MainActivity extends Activity {
         mobile.append(homeDetails, homeActivity, 10);
         homeActivity.setVisibility(View.GONE);
 
-        mobile.section(homeDetails, "Quick actions", 22);
+        mobile.section(homeDetails, "Recent songs", 18);
+        LinearLayout recentPanel = mobile.panel();
+        homeRecentContainer = mobile.column();
+        mobile.append(recentPanel, homeRecentContainer, 0);
+        mobile.append(homeDetails, recentPanel, 8);
+
+        mobile.section(homeDetails, "Quick shortcuts", 18);
         homeFile = mobile.shortcut(Action.FOLDER, "Choose audio file", "Sync a recording from your phone",
             this::pickAudio);
-        View audioSetup = mobile.shortcut(Action.OUTPUT, "Audio setup", "Output, audio quality and calibration",
-            () -> mobile.show(Tab.SETTINGS));
-        View historyShortcut = mobile.shortcut(Action.LYRICS, "History", "Recognized, synced and played songs",
+        View libraryShortcut = mobile.shortcut(Action.PLAY, "Library & queue", "Play saved tracks offline or manage queue",
+            () -> mobile.show(Tab.LIBRARY));
+        View historyShortcut = mobile.shortcut(Action.LYRICS, "History", "Search, filter or export past songs",
             this::showHistoryDialog);
+        View audioSetup = mobile.shortcut(Action.OUTPUT, "Settings", "Channels, sound profile, visualizer and calibration",
+            () -> mobile.show(Tab.SETTINGS));
         mobile.append(homeDetails, homeFile, 8);
+        mobile.append(homeDetails, libraryShortcut, 8);
         mobile.append(homeDetails, historyShortcut, 8);
         mobile.append(homeDetails, audioSetup, 8);
     }
@@ -765,9 +817,31 @@ public final class MainActivity extends Activity {
         mobile.append(playerTrackDetails, track, 8);
         mobile.setPlayerDragAreas(playerArtSpace, trackLabels);
 
+        playerStatusChip = new LinearLayout(this);
+        playerStatusChip.setOrientation(LinearLayout.HORIZONTAL);
+        playerStatusChip.setGravity(Gravity.CENTER_VERTICAL);
+        playerStatusChip.setBackground(mobile.surface(0x28ffffff, 0x38ffffff, 16));
+        playerStatusChip.setPadding(mobile.dp(10), mobile.dp(5), mobile.dp(10), mobile.dp(5));
+        playerStatusDot = new View(this);
+        GradientDrawable dotShape = new GradientDrawable();
+        dotShape.setShape(GradientDrawable.OVAL);
+        dotShape.setColor(0xff9e9ea8);
+        playerStatusDot.setBackground(dotShape);
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(mobile.dp(8), mobile.dp(8));
+        dotLp.setMarginEnd(mobile.dp(8));
+        playerStatusChip.addView(playerStatusDot, dotLp);
+        playerChipLabel = mobile.caption("Idle", 12, Color.WHITE);
+        playerChipLabel.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        playerStatusChip.addView(playerChipLabel, new LinearLayout.LayoutParams(0, -2, 1f));
+        playerConfidenceLabel = mobile.caption("", 12, MobileUi.MUTED);
+        playerStatusChip.addView(playerConfidenceLabel, new LinearLayout.LayoutParams(-2, -2));
+        mobile.append(playerTrackDetails, playerStatusChip, 8);
+
         status = mobile.caption(PLAYER_IDLE, 14, MobileUi.MUTED);
-        mobile.append(playerTrackDetails, status, 8);
-        retryActionButton = mobile.button("Retry download", false, this::retryLastDownload);
+        status.setMaxLines(1);
+        status.setEllipsize(TextUtils.TruncateAt.END);
+        mobile.append(playerTrackDetails, status, 6);
+        retryActionButton = mobile.button("Retry", false, this::retryLastAction);
         retryActionButton.setVisibility(View.GONE);
         mobile.append(playerTrackDetails, retryActionButton, 8);
 
@@ -1092,6 +1166,46 @@ public final class MainActivity extends Activity {
         mobile.append(audio, hqModeButton, 8);
         mobile.append(content, audio, 8);
 
+        mobile.section(content, "Visualization", 20);
+        LinearLayout vizPanel = mobile.panel();
+        vizTypeButton = mobile.button("Style: " + activeVisualizerConfig.type.label, false, this::showVizTypeDialog);
+        vizSourceButton = mobile.button("Signal source: " + activeVisualizerConfig.source.label, false,
+            this::showVizSourceDialog);
+        vizSmoothingButton = mobile.button("Smoothing: " + activeVisualizerConfig.smoothing.label, false,
+            this::showVizSmoothingDialog);
+        vizFpsButton = mobile.button("Frame rate: " + activeVisualizerConfig.updateFps + " fps", false,
+            this::showVizFpsDialog);
+        vizSensLabel = mobile.caption(
+            String.format(Locale.ROOT, "Sensitivity: %.1fx", activeVisualizerConfig.sensitivity),
+            14, MobileUi.MUTED);
+        vizSensSeek = new SeekBar(this);
+        vizSensSeek.setMax(15);
+        vizSensSeek.setProgress(Math.max(0, Math.min(15,
+            Math.round((activeVisualizerConfig.sensitivity - VisualizerConfig.MIN_SENSITIVITY) * 10f))));
+        vizSensSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int val, boolean fromUser) {
+                float sens = VisualizerConfig.MIN_SENSITIVITY + val * 0.1f;
+                if (vizSensLabel != null) {
+                    vizSensLabel.setText(String.format(Locale.ROOT, "Sensitivity: %.1fx", sens));
+                }
+                if (fromUser) saveVisualizerConfig(activeVisualizerConfig.withSensitivity(sens));
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {}
+        });
+        vizOverArtSwitch = mobile.toggleSwitch("Show visualizer over artwork",
+            activeVisualizerConfig.showOverArtwork,
+            enabled -> saveVisualizerConfig(activeVisualizerConfig.withShowOverArtwork(enabled)));
+        mobile.append(vizPanel, vizTypeButton, 0);
+        mobile.append(vizPanel, vizSourceButton, 8);
+        mobile.append(vizPanel, vizSmoothingButton, 8);
+        mobile.append(vizPanel, vizSensLabel, 10);
+        mobile.append(vizPanel, vizSensSeek, 4);
+        mobile.append(vizPanel, vizFpsButton, 8);
+        mobile.append(vizPanel, vizOverArtSwitch, 8);
+        mobile.append(content, vizPanel, 8);
+
         mobile.section(content, "Calibration", 20);
         LinearLayout calibration = mobile.panel();
         mobile.append(calibration, mobile.caption("Calibrate in a quiet room when using the phone's built-in speaker.",
@@ -1214,6 +1328,8 @@ public final class MainActivity extends Activity {
                 PlaybackKeepAliveService.updateNotification(this, notifTitle, notifStatus);
             }
         }
+        refreshPlayerStatusChip(active, message);
+        refreshHomeCards();
         updateKeepScreenOn();
         announceStatusTransition(message);
     }
@@ -1381,7 +1497,7 @@ public final class MainActivity extends Activity {
             identifyArtwork.setActive(session != null && session.file == null && !calibrating
                 && mobile.currentTab() == Tab.IDENTIFY);
             int nextDelayMs = (mobile.currentTab() == Tab.PLAYER && (showingVisualizer || (lyricsVisible && activeLyrics != null && activeLyrics.hasSynced())))
-                ? 55
+                ? (showingVisualizer ? activeVisualizerConfig.frameDelayMs() : 55)
                 : 250;
             ui.postDelayed(this, nextDelayMs);
         }
@@ -1389,7 +1505,8 @@ public final class MainActivity extends Activity {
 
     private void refreshAudioVisualizer(Session active, PcmPlayer activePlayer) {
         long now = System.nanoTime();
-        boolean useOutput = started && activePlayer != null && (active == null || !active.sourcePaused);
+        boolean preferMic = activeVisualizerConfig.source == VisualizerConfig.Source.MIC;
+        boolean useOutput = !preferMic && started && activePlayer != null && (active == null || !active.sourcePaused);
         boolean hasSamples = false;
         if (useOutput && now - activePlayer.outputVizAtNs <= 250_000_000L) {
             synchronized (activePlayer.outputVizSamples) {
@@ -1399,6 +1516,11 @@ public final class MainActivity extends Activity {
         } else if (active != null && now - active.micVizAtNs <= 350_000_000L) {
             synchronized (active.micVizSamples) {
                 System.arraycopy(active.micVizSamples, 0, vizInputScratch, 0, vizInputScratch.length);
+            }
+            hasSamples = true;
+        } else if (preferMic && started && activePlayer != null && now - activePlayer.outputVizAtNs <= 250_000_000L) {
+            synchronized (activePlayer.outputVizSamples) {
+                System.arraycopy(activePlayer.outputVizSamples, 0, vizInputScratch, 0, vizInputScratch.length);
             }
             hasSamples = true;
         }
@@ -1428,12 +1550,14 @@ public final class MainActivity extends Activity {
             sumSq += (double) s * s;
         }
         double rms = Math.sqrt(sumSq / vizInputScratch.length);
-        float energy = (float) Math.max(0.0, Math.min(1.0, (Math.log10(Math.max(rms, 1e-6)) + 3.4) / 2.6));
+        float sens = activeVisualizerConfig.sensitivity;
+        float energy = (float) Math.max(0.0, Math.min(1.0,
+            ((Math.log10(Math.max(rms, 1e-6)) + 3.4) / 2.6) * sens));
         for (int i = 0; i < 64; i++) {
             int srcIdx = i * 4;
             float avg = (vizInputScratch[srcIdx] + vizInputScratch[srcIdx + 1]
                 + vizInputScratch[srcIdx + 2] + vizInputScratch[srcIdx + 3]) * 0.25f;
-            float boosted = avg * (2.6f + energy * 1.4f);
+            float boosted = avg * (2.6f + energy * 1.4f) * sens;
             vizWave[i] = Math.max(-1f, Math.min(1f, boosted));
         }
         int base = bWindowOffset();
@@ -1447,7 +1571,8 @@ public final class MainActivity extends Activity {
                 im += sample * vizSinCache[row + n];
             }
             double mag = Math.sqrt(re * re + im * im) / 48.0;
-            double norm = Math.max(0.0, Math.min(1.0, (Math.log10(Math.max(mag, 1e-5)) + 3.3) / 2.5));
+            double norm = Math.max(0.0, Math.min(1.0,
+                ((Math.log10(Math.max(mag, 1e-5)) + 3.3) / 2.5) * sens));
             vizSpectrum[b] = (float) norm;
         }
         mobile.updateVisualizer(vizSpectrum, vizWave, energy);
@@ -2582,7 +2707,7 @@ public final class MainActivity extends Activity {
         listen.setEnabled(false);
         calibrateSpeaker.setEnabled(false);
         openVideo.setEnabled(false);
-        online.setText("Cancel online task");
+        online.setText("Stop listening");
         status.setText(message);
         PlaybackKeepAliveService.startOrUpdate(this, trackLabel, message);
         return active;
@@ -3652,7 +3777,7 @@ public final class MainActivity extends Activity {
         exportLog.setEnabled(false);
         choose.setEnabled(false);
         online.setEnabled(false);
-        online.setText("Identify & sync");
+        online.setText("Start listening");
         calibrateSpeaker.setEnabled(false);
         openVideo.setEnabled(true);
         listen.setEnabled(true);
@@ -6056,7 +6181,7 @@ public final class MainActivity extends Activity {
             retryActionButton.setVisibility(View.GONE);
         }
         online.setEnabled(true);
-        online.setText("Identify & sync");
+        online.setText("Start listening");
         calibrateSpeaker.setEnabled(true);
         refreshCalibrateButton();
         openVideo.setEnabled(true);
@@ -6379,6 +6504,249 @@ public final class MainActivity extends Activity {
             if (item.stableId().equals(gk)) return item;
         }
         return null;
+    }
+
+    private void refreshHomeCards() {
+        if (homeResumeCard == null || homeRecentContainer == null) return;
+        Session active = session;
+        boolean hasSession = active != null || started;
+        if (hasSession) {
+            String curTitle = playerTitle != null ? playerTitle.getText().toString() : trackLabel;
+            if (curTitle.isEmpty() || NO_RECORDING.equals(curTitle)) {
+                curTitle = (active != null && !active.trackLabel.isEmpty()) ? active.trackLabel : "Active session";
+            }
+            homeResumeCard.setVisibility(View.VISIBLE);
+            setTextIfChanged(homeResumeTitle, curTitle);
+            setTextIfChanged(homeResumeSub, status != null ? status.getText() : "Tap to open Player");
+        } else {
+            homeResumeCard.setVisibility(View.GONE);
+        }
+
+        List<HistoryEntry> recent = HistoryFilter.recentDistinctSongs(historyEntries, 5);
+        StringBuilder sig = new StringBuilder();
+        for (HistoryEntry e : recent) {
+            sig.append(e.stableGroupKey()).append(':').append(e.timestampMs)
+                .append(':').append(findLibraryMatch(e) != null).append('|');
+        }
+        String sigStr = sig.toString();
+        if (sigStr.equals(lastRenderedHomeSig) && homeRecentContainer.getChildCount() > 0) return;
+        lastRenderedHomeSig = sigStr;
+        homeRecentContainer.removeAllViews();
+        if (recent.isEmpty()) {
+            homeRecentContainer.addView(mobile.caption(
+                "Songs you identify or sync will appear here for quick replay.", 13, MobileUi.MUTED));
+            return;
+        }
+        for (HistoryEntry entry : recent) {
+            QueueModel.TrackEntry saved = findLibraryMatch(entry);
+            LinearLayout row = mobile.row();
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(0, mobile.dp(7), 0, mobile.dp(7));
+            LinearLayout info = mobile.column();
+            TextView tv = mobile.caption(entry.displayTitle(), 15, Color.WHITE);
+            tv.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            tv.setMaxLines(1);
+            tv.setEllipsize(TextUtils.TruncateAt.END);
+            mobile.append(info, tv, 0);
+            String sub = entry.album.isEmpty() ? entry.type.label : (entry.album + " · " + entry.type.label);
+            TextView sv = mobile.caption(sub, 12, MobileUi.MUTED);
+            sv.setMaxLines(1);
+            sv.setEllipsize(TextUtils.TruncateAt.END);
+            mobile.append(info, sv, 1);
+            row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+            TextView pill = mobile.caption(saved != null ? "Offline" : "Sync", 12,
+                saved != null ? 0xff7ce38b : MobileUi.ACCENT);
+            pill.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            pill.setPadding(mobile.dp(10), 0, 0, 0);
+            row.addView(pill);
+            row.setOnClickListener(v -> {
+                if (saved != null) {
+                    queueModel.playNow(saved);
+                    startManualPlayback(saved);
+                } else {
+                    syncSearchedTrack(
+                        new OnlineService.Track(entry.title, entry.artist, entry.recordingKey, null, "", null,
+                            entry.album, entry.released),
+                        0);
+                }
+            });
+            homeRecentContainer.addView(row);
+        }
+    }
+
+    private void refreshPlayerStatusChip(Session active, CharSequence message) {
+        if (playerStatusChip == null || playerChipLabel == null || playerStatusDot == null) return;
+        String chipText;
+        int dotColor;
+        double conf = Double.NaN;
+        boolean showRetry = lastDownloadRetry != null;
+        String msgStr = message == null ? "" : message.toString();
+
+        if (active == null) {
+            boolean isFail = msgStr.contains("timed out") || msgStr.contains("No confident")
+                || msgStr.contains("No next song") || msgStr.contains("Couldn’t")
+                || msgStr.contains("failed");
+            chipText = isFail ? "Needs attention" : (selected != null ? "Ready" : "Idle");
+            dotColor = isFail ? 0xffff5252 : 0xff9e9ea8;
+            if (isFail && selected != null) showRetry = true;
+        } else if (active.manualMode) {
+            chipText = active.manualPaused ? "Manual · Paused" : "Manual playback";
+            dotColor = 0xff64b5f6;
+        } else if (active.file == null) {
+            RecognitionState.Phase ph = active.recognitionPhase;
+            chipText = RecognitionState.label(ph);
+            if (ph == RecognitionState.Phase.ERROR || ph == RecognitionState.Phase.NO_MATCH) {
+                dotColor = 0xffff5252;
+                showRetry = true;
+            } else if (ph == RecognitionState.Phase.UNSURE || ph == RecognitionState.Phase.RECHECKING) {
+                dotColor = 0xffffc107;
+            } else {
+                dotColor = MobileUi.ACCENT;
+            }
+            conf = active.syncTracker.lastIdConfidence;
+        } else {
+            PlaybackTiming.SyncState st = active.syncTracker.state;
+            conf = active.syncTracker.lastAlignmentConfidence > 0.0
+                ? active.syncTracker.lastAlignmentConfidence : active.syncTracker.lastIdConfidence;
+            if (st == PlaybackTiming.SyncState.SYNCED) {
+                chipText = "Synced";
+                dotColor = 0xff3ddc84;
+            } else if (st == PlaybackTiming.SyncState.HOLDING) {
+                chipText = "Holding · Quiet section";
+                dotColor = 0xffffc107;
+            } else if (st == PlaybackTiming.SyncState.NO_MATCH) {
+                chipText = "Lost sync";
+                dotColor = 0xffff5252;
+                showRetry = true;
+            } else if (st == PlaybackTiming.SyncState.DRIFT_DETECTED || st == PlaybackTiming.SyncState.RESYNCING) {
+                chipText = "Adjusting timing";
+                dotColor = 0xffffc107;
+            } else {
+                chipText = "Verifying sync";
+                dotColor = MobileUi.ACCENT;
+            }
+        }
+        setTextIfChanged(playerChipLabel, chipText);
+        if (playerStatusDot.getBackground() instanceof GradientDrawable) {
+            ((GradientDrawable) playerStatusDot.getBackground()).setColor(dotColor);
+        }
+        if (playerConfidenceLabel != null) {
+            String confText = "";
+            if (Double.isFinite(conf) && conf > 0.0) {
+                confText = conf >= 0.72 ? "High confidence" : (conf >= 0.40 ? "Medium confidence" : "Low confidence");
+            }
+            setTextIfChanged(playerConfidenceLabel, confText);
+        }
+        if (retryActionButton != null) {
+            retryActionButton.setVisibility(showRetry ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    private void retryLastAction() {
+        Runnable dl = lastDownloadRetry;
+        if (dl != null) {
+            retryLastDownload();
+            return;
+        }
+        if (retryActionButton != null) retryActionButton.setVisibility(View.GONE);
+        if (session == null && selected != null) {
+            startWithMic(false);
+        } else {
+            if (session != null) finishSession("Retrying recognition…");
+            startWithMic(true);
+        }
+    }
+
+    private void saveVisualizerConfig(VisualizerConfig next) {
+        activeVisualizerConfig = next == null ? VisualizerConfig.defaults() : next;
+        prefs().edit()
+            .putString("viz_type", activeVisualizerConfig.type.name())
+            .putString("viz_source", activeVisualizerConfig.source.name())
+            .putFloat("viz_sensitivity", activeVisualizerConfig.sensitivity)
+            .putString("viz_smoothing", activeVisualizerConfig.smoothing.name())
+            .putInt("viz_fps", activeVisualizerConfig.updateFps)
+            .putBoolean("viz_over_artwork", activeVisualizerConfig.showOverArtwork)
+            .apply();
+        mobile.setVisualizerConfig(activeVisualizerConfig);
+        if (vizTypeButton != null) vizTypeButton.setText("Style: " + activeVisualizerConfig.type.label);
+        if (vizSourceButton != null) vizSourceButton.setText("Signal source: " + activeVisualizerConfig.source.label);
+        if (vizSmoothingButton != null) vizSmoothingButton.setText("Smoothing: " + activeVisualizerConfig.smoothing.label);
+        if (vizFpsButton != null) vizFpsButton.setText("Frame rate: " + activeVisualizerConfig.updateFps + " fps");
+        if (vizOverArtSwitch != null && vizOverArtSwitch.isChecked() != activeVisualizerConfig.showOverArtwork) {
+            vizOverArtSwitch.setChecked(activeVisualizerConfig.showOverArtwork);
+        }
+    }
+
+    private void showVizTypeDialog() {
+        VisualizerConfig.Type[] vals = VisualizerConfig.Type.values();
+        String[] labels = new String[vals.length];
+        int sel = 0;
+        for (int i = 0; i < vals.length; i++) {
+            labels[i] = vals[i].label;
+            if (vals[i] == activeVisualizerConfig.type) sel = i;
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("Visualizer style")
+            .setSingleChoiceItems(labels, sel, (d, which) -> {
+                saveVisualizerConfig(activeVisualizerConfig.withType(vals[which]));
+                d.dismiss();
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+
+    private void showVizSourceDialog() {
+        VisualizerConfig.Source[] vals = VisualizerConfig.Source.values();
+        String[] labels = new String[vals.length];
+        int sel = 0;
+        for (int i = 0; i < vals.length; i++) {
+            labels[i] = vals[i].label;
+            if (vals[i] == activeVisualizerConfig.source) sel = i;
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("Visualizer signal source")
+            .setSingleChoiceItems(labels, sel, (d, which) -> {
+                saveVisualizerConfig(activeVisualizerConfig.withSource(vals[which]));
+                d.dismiss();
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+
+    private void showVizSmoothingDialog() {
+        VisualizerConfig.Smoothing[] vals = VisualizerConfig.Smoothing.values();
+        String[] labels = new String[vals.length];
+        int sel = 0;
+        for (int i = 0; i < vals.length; i++) {
+            labels[i] = vals[i].label;
+            if (vals[i] == activeVisualizerConfig.smoothing) sel = i;
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("Visualizer smoothing")
+            .setSingleChoiceItems(labels, sel, (d, which) -> {
+                saveVisualizerConfig(activeVisualizerConfig.withSmoothing(vals[which]));
+                d.dismiss();
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+
+    private void showVizFpsDialog() {
+        int[] fpsVals = VisualizerConfig.VALID_FPS;
+        String[] labels = new String[fpsVals.length];
+        int sel = 0;
+        for (int i = 0; i < fpsVals.length; i++) {
+            labels[i] = fpsVals[i] + " fps";
+            if (fpsVals[i] == activeVisualizerConfig.updateFps) sel = i;
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("Visualizer update rate")
+            .setSingleChoiceItems(labels, sel, (d, which) -> {
+                saveVisualizerConfig(activeVisualizerConfig.withUpdateFps(fpsVals[which]));
+                d.dismiss();
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
     }
 
     private void refreshLibraryUi() {
