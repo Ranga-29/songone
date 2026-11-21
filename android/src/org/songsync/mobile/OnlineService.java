@@ -68,7 +68,7 @@ final class OnlineService {
 
         boolean sameSong(Track other) {
             if (other == null) return false;
-            if (!key.isEmpty() && key.equals(other.key)) return true;
+            if (!key.isEmpty() && !other.key.isEmpty()) return key.equals(other.key);
             return title.equalsIgnoreCase(other.title) && artist.equalsIgnoreCase(other.artist);
         }
     }

@@ -79,6 +79,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -87,9 +88,10 @@ public final class MainActivity extends Activity {
     private static final int MIC_PERMISSION = 2;
     private static final int EXPORT_LOG = 3;
     private static final int MIC_RATE = 16000;
-    private static final int[] ONLINE_CHECK_SECONDS = {2, 3, 5, 8, 12};
+    private static final int[] ONLINE_CHECK_SECONDS = {2, 3, 5, 8, 12, 16, 20, 25, 30};
     private static final int ONLINE_SAMPLES = 12 * MIC_RATE;
-    private static final int MAX_LOOKUP_SAMPLES = 16 * MIC_RATE;
+    private static final int MAX_LOOKUP_SAMPLES = 30 * MIC_RATE;
+    private static final int IDENTITY_CHECK_SAMPLES = 8 * MIC_RATE;
     private static final int QUERY_SAMPLES = 8 * Matcher.RATE;
     private static final int EARLY_QUERY_SAMPLES = 3 * Matcher.RATE;
     private static final int MIN_RECORDING_SAMPLES = 6 * Matcher.RATE;
@@ -304,6 +306,16 @@ public final class MainActivity extends Activity {
         volatile int preVerifiedIntroShiftMs;
         volatile boolean hasPreVerifiedIntroShift;
         volatile PreCapture preCapture;
+        volatile long quietStartNs;
+        volatile long quietAccumNs;
+        volatile long continuousQuietStartNs;
+        volatile long weakMusicStartNs;
+        volatile double noiseFloorRms = 1e-4;
+        volatile RecognitionState.Phase recognitionPhase = RecognitionState.Phase.LISTENING;
+        final SongIdentityTracker identityTracker = new SongIdentityTracker();
+        final AtomicBoolean identityCheckInFlight = new AtomicBoolean(false);
+        final AtomicLong identityCheckSeq = new AtomicLong(0L);
+        volatile String lockedRecordingKey = "";
         int totalChecks;
         int matchedChecks;
         int speakerHoldChecks;
@@ -463,6 +475,55 @@ public final class MainActivity extends Activity {
         private long endNs;
         private boolean timestamped;
         private long sequence;
+        private final short[] circular16k = new short[ONLINE_SAMPLES];
+        private final short[] resampleScratch16k = new short[2048];
+        private int next16k;
+        private int filled16k;
+        private long end16kNs;
+        private LookupResampler resampler16k;
+        private int resamplerRate;
+
+        static final class Clip16k {
+            final short[] samples;
+            final long endNs;
+
+            Clip16k(short[] samples, long endNs) {
+                this.samples = samples;
+                this.endNs = endNs;
+            }
+        }
+
+        synchronized void feed16k(short[] pcm, int count, int micRate, long batchEndNs) {
+            if (pcm == null || count <= 0) return;
+            if (resampler16k == null || resamplerRate != micRate) {
+                resampler16k = new LookupResampler(micRate);
+                resamplerRate = micRate;
+            }
+            int offset = 0;
+            while (offset < count) {
+                int step = Math.min(count - offset, resampleScratch16k.length);
+                short[] chunk = offset == 0 && step == count
+                    ? pcm : Arrays.copyOfRange(pcm, offset, offset + step);
+                int produced = resampler16k.feed(chunk, step, resampleScratch16k, 0, resampleScratch16k.length);
+                for (int i = 0; i < produced; i++) {
+                    circular16k[next16k] = resampleScratch16k[i];
+                    next16k = (next16k + 1) % circular16k.length;
+                    if (filled16k < circular16k.length) filled16k++;
+                }
+                offset += step;
+            }
+            this.end16kNs = batchEndNs;
+        }
+
+        synchronized Clip16k snapshot16k(int length) {
+            if (filled16k < length || end16kNs == 0L) return null;
+            short[] out = new short[length];
+            int start = (next16k + circular16k.length - length) % circular16k.length;
+            int first = Math.min(length, circular16k.length - start);
+            System.arraycopy(circular16k, start, out, 0, first);
+            System.arraycopy(circular16k, 0, out, first, length - first);
+            return new Clip16k(out, end16kNs);
+        }
 
         @Override
         public synchronized void write(float sample) {
@@ -1505,9 +1566,9 @@ public final class MainActivity extends Activity {
             audioDurMs = activePlayer.durationMs();
             liveSyncActive = active != null && active.matching && !active.uncertain && !active.sourcePaused;
         } else if (active != null && Double.isFinite(active.shazamOffsetSec)
-            && active.shazamOffsetSec >= 0 && active.shazamClipStartNs > 0) {
-            posMs = (int) Math.round(
-                active.shazamOffsetSec * 1000.0 + (System.nanoTime() - active.shazamClipStartNs) / 1_000_000.0);
+            && active.shazamOffsetSec >= -15.0 && active.shazamClipStartNs > 0) {
+            posMs = Math.max(0, (int) Math.round(
+                active.shazamOffsetSec * 1000.0 + (System.nanoTime() - active.shazamClipStartNs) / 1_000_000.0));
         }
 
         if (active != null && active == lyricClockSession && (active.paused || active.sourcePaused)
@@ -1621,13 +1682,13 @@ public final class MainActivity extends Activity {
         Session active, PcmPlayer activePlayer, LyricsService.Lyrics lyrics, int audioDurMs
     ) {
         if (active == null || active.sync == null || lyrics == null
-            || !Double.isFinite(active.shazamOffsetSec) || active.shazamOffsetSec < 0.0
+            || !Double.isFinite(active.shazamOffsetSec) || active.shazamOffsetSec < -15.0
             || active.shazamClipStartNs <= 0L) {
             return 0;
         }
         long nowNs = System.nanoTime();
         double elapsedMs = (nowNs - active.shazamClipStartNs) / 1_000_000.0;
-        double shazamNowMs = active.shazamOffsetSec * 1000.0 + elapsedMs;
+        double shazamNowMs = Math.max(0.0, active.shazamOffsetSec * 1000.0 + elapsedMs);
         double hqOff = activePlayer != null ? activePlayer.hqOffsetMs : 0.0;
         double audioNowMs = active.sync.millisecondsAt(nowNs) + hqOff;
         return LyricsService.computeIntroShiftMs(
@@ -2429,6 +2490,7 @@ public final class MainActivity extends Activity {
                             }
                             synchronized (preRef.window) {
                                 for (int i = 0; i < count; i++) ds.feed(buffer[i] / 32768f, preRef.window);
+                                preRef.window.feed16k(buffer, count, micRate, end);
                                 preRef.window.markBatch(end, timestamped);
                             }
                             if (!audibleStarted[0]) {
@@ -2486,6 +2548,7 @@ public final class MainActivity extends Activity {
                 double confirmedOffsetSec = Double.NaN;
                 double tentativeOffsetSec = Double.NaN;
                 long confirmedClipStartNs = 0L;
+                long tentativeClipStartNs = 0L;
                 final AtomicReference<String> speculativeKey = new AtomicReference<>("");
                 final AtomicReference<String> speculativeVideo = new AtomicReference<>();
                 final CountDownLatch speculativeDone = new CountDownLatch(1);
@@ -2495,6 +2558,7 @@ public final class MainActivity extends Activity {
                 final long lookupDeadlineNs = lookupStartNs + PlaybackTiming.LOOKUP_MAX_BUDGET_NS;
                 IOException lastLookupError = null;
                 boolean hadOnlineResponse = false;
+                active.recognitionPhase = RecognitionState.Phase.LISTENING;
                 for (int sec : ONLINE_CHECK_SECONDS) {
                     if (session != active || active.syncTracker.attemptId != myAttemptId) return;
                     if (System.nanoTime() >= lookupDeadlineNs) {
@@ -2512,12 +2576,23 @@ public final class MainActivity extends Activity {
                     }
 
                     active.syncTracker.retryCount++;
+                    final boolean verifyingCandidate = tentative != null;
+                    active.recognitionPhase = verifyingCandidate
+                        ? RecognitionState.Phase.VERIFYING
+                        : RecognitionState.Phase.IDENTIFYING;
                     final int stageSec = sec;
-                    update(active, () -> status.setText("Checking at " + stageSec + "s…"));
+                    update(active, () -> status.setText(
+                        verifyingCandidate
+                            ? "Confirming candidate (" + stageSec + "s)…"
+                            : "Identifying song (" + stageSec + "s)…"));
+                    int winFrom = sec > 12 ? Math.max(0, target - ONLINE_SAMPLES) : 0;
+                    short[] winClip = winFrom > 0 ? Arrays.copyOfRange(snapshot, winFrom, target) : snapshot;
+                    long winClipStartNs = lookupOriginNs[0] + Math.round((long) winFrom * 1_000_000_000L / MIC_RATE);
                     OnlineService.Recognition rec = null;
+                    long usedClipStartNs = winClipStartNs;
                     try {
                         rec = OnlineService.recognizeDetails(
-                            prepareLookupClip(snapshot),
+                            prepareLookupClip(winClip, active.noiseFloorRms),
                             () -> session == active && active.syncTracker.attemptId == myAttemptId
                                 && System.nanoTime() < lookupDeadlineNs);
                         hadOnlineResponse = true;
@@ -2525,16 +2600,21 @@ public final class MainActivity extends Activity {
                         lastLookupError = transientErr;
                     }
                     if (rec == null && sec >= 8 && System.nanoTime() < lookupDeadlineNs) {
-                        // Also probe freshest trailing 6s so early intro noise/speech doesn't block lock.
+                        // Probe freshest trailing 6s so early intro noise/speech doesn't block lock.
                         int trailFrom = Math.max(0, target - 6 * MIC_RATE);
-                        if (trailFrom > 0) {
+                        if (trailFrom > winFrom) {
                             short[] trailing = Arrays.copyOfRange(snapshot, trailFrom, target);
+                            long trailClipStartNs = lookupOriginNs[0] + Math.round((long) trailFrom * 1_000_000_000L / MIC_RATE);
                             try {
-                                rec = OnlineService.recognizeDetails(
-                                    prepareLookupClip(trailing),
+                                OnlineService.Recognition trailRec = OnlineService.recognizeDetails(
+                                    prepareLookupClip(trailing, active.noiseFloorRms),
                                     () -> session == active && active.syncTracker.attemptId == myAttemptId
                                         && System.nanoTime() < lookupDeadlineNs);
                                 hadOnlineResponse = true;
+                                if (trailRec != null) {
+                                    rec = trailRec;
+                                    usedClipStartNs = trailClipStartNs;
+                                }
                             } catch (IOException transientErr) {
                                 lastLookupError = transientErr;
                             }
@@ -2542,21 +2622,37 @@ public final class MainActivity extends Activity {
                     }
                     if (session != active || active.syncTracker.attemptId != myAttemptId) return;
 
+                    if (rec != null && isSelfPlaybackEcho(rec, usedClipStartNs)) {
+                        active.recognitionPhase = RecognitionState.Phase.LISTENING;
+                        update(active, () -> status.setText("Hearing this phone’s own speaker · ignoring…"));
+                        rec = null;
+                    }
+
                     if (rec != null) {
-                        boolean agreesWithPrevious = tentative != null && tentative.sameSong(rec.track);
+                        boolean agreesWithPrevious = tentative != null && (
+                            (!tentative.key.isEmpty() && !rec.track.key.isEmpty())
+                                ? RecognitionState.RecognitionEvidence.agrees(
+                                    tentative.key, tentativeOffsetSec, tentativeClipStartNs,
+                                    rec.track.key, rec.offsetSeconds, usedClipStartNs)
+                                : tentative.sameSong(rec.track));
                         if (rec.confident || agreesWithPrevious) {
                             confirmed = rec.track;
                             confirmedOffsetSec = rec.offsetSeconds;
-                            confirmedClipStartNs = lookupOriginNs[0];
+                            confirmedClipStartNs = usedClipStartNs;
+                            active.recognitionPhase = RecognitionState.Phase.CONFIRMED;
                             active.syncTracker.lastIdConfidence = rec.confident ? 1.0 : 0.78;
                             active.syncTracker.lastRecognitionOutcome = PlaybackTiming.RecognitionOutcome.MATCHED;
                             break;
                         }
                         if (tentative != null && !tentative.sameSong(rec.track)) {
                             active.syncTracker.lastRecognitionOutcome = PlaybackTiming.RecognitionOutcome.AMBIGUOUS;
+                            active.recognitionPhase = RecognitionState.Phase.UNSURE;
+                        } else {
+                            active.recognitionPhase = RecognitionState.Phase.CANDIDATE_FOUND;
                         }
                         tentative = rec.track;
                         tentativeOffsetSec = rec.offsetSeconds;
+                        tentativeClipStartNs = usedClipStartNs;
                         final OnlineService.Track maybe = tentative;
                         if (maybe.video == null && !speculativeStarted) {
                             speculativeStarted = true;
@@ -2576,50 +2672,76 @@ public final class MainActivity extends Activity {
                         }
                         update(active, () -> {
                             showTrack(maybe);
-                            showTrackLabel("Identifying: " + maybe.displayName());
+                            showTrackLabel("Confirming: " + maybe.displayName());
                             progress.setProgress(0);
                             resetDisplayedTime();
-                            status.setText("Checking: " + maybe.displayName() + " (" + stageSec + "s)…");
+                            status.setText("Confirming: " + maybe.displayName() + " (" + stageSec + "s)…");
                         });
                     } else if (sec < 8) {
-                        final int nextSec = sec + 2;
+                        active.recognitionPhase = RecognitionState.Phase.LISTENING;
+                        final int nextSec = sec + (sec == 2 ? 1 : 2);
                         final boolean retryingAfterTimeout = lastLookupError != null && !hadOnlineResponse;
                         update(active, () -> status.setText(
                             retryingAfterTimeout
                                 ? "Retrying online lookup (" + nextSec + "s)…"
                                 : "Listening for the song (" + nextSec + "s)…"));
-                    } else if (sec == 8) {
+                    } else if (sec == 8 || sec == 16) {
+                        active.recognitionPhase = RecognitionState.Phase.UNSURE;
                         update(active, () -> status.setText(
-                            "Listening a bit longer for older or quiet tracks…"));
+                            "Listening longer for quiet or slow-intro tracks…"));
+                    } else if (sec >= 20) {
+                        active.recognitionPhase = RecognitionState.Phase.RECHECKING;
+                        update(active, () -> status.setText(
+                            "Still listening (" + stageSec + "s / 30s)…"));
                     }
                 }
                 if (confirmed == null && session == active
                     && active.syncTracker.attemptId == myAttemptId
                     && System.nanoTime() < lookupDeadlineNs) {
+                    active.recognitionPhase = RecognitionState.Phase.RECHECKING;
                     update(active, () -> status.setText(
-                        "Trying a fresh section for older or quiet tracks…"));
+                        "Trying a fresh section for quiet or slow tracks…"));
+                    int freshTo;
+                    synchronized (lookupLock) {
+                        freshTo = Math.min(MAX_LOOKUP_SAMPLES, Math.max(12 * MIC_RATE, filledRef[0]));
+                    }
+                    int freshFrom = Math.max(0, freshTo - ONLINE_SAMPLES);
                     short[] shifted = waitLookupClip(active, lookupLock, lookupClip, filledRef,
-                        lookupDone, captureError, 4 * MIC_RATE, MAX_LOOKUP_SAMPLES, lookupDeadlineNs);
+                        lookupDone, captureError, freshFrom, freshTo, lookupDeadlineNs);
                     if (shifted != null && session == active) {
+                        long freshClipStartNs = lookupOriginNs[0] + Math.round((long) freshFrom * 1_000_000_000L / MIC_RATE);
                         active.syncTracker.retryCount++;
                         OnlineService.Recognition rec = null;
                         try {
                             rec = OnlineService.recognizeDetails(
-                                prepareLookupClip(shifted), () -> session == active);
+                                prepareLookupClip(shifted, active.noiseFloorRms), () -> session == active);
                             hadOnlineResponse = true;
                         } catch (IOException transientErr) {
                             lastLookupError = transientErr;
                         }
-                        if (rec != null && (rec.confident || (tentative != null && tentative.sameSong(rec.track)))) {
-                            confirmed = rec.track;
-                            confirmedOffsetSec = rec.offsetSeconds;
-                            confirmedClipStartNs = lookupOriginNs[0] + 4_000_000_000L;
-                            active.syncTracker.lastIdConfidence = rec.confident ? 1.0 : 0.78;
-                            active.syncTracker.lastRecognitionOutcome = PlaybackTiming.RecognitionOutcome.MATCHED;
+                        if (rec != null && isSelfPlaybackEcho(rec, freshClipStartNs)) {
+                            rec = null;
+                        }
+                        if (rec != null) {
+                            boolean agreesWithPrevious = tentative != null && (
+                                (!tentative.key.isEmpty() && !rec.track.key.isEmpty())
+                                    ? RecognitionState.RecognitionEvidence.agrees(
+                                        tentative.key, tentativeOffsetSec, tentativeClipStartNs,
+                                        rec.track.key, rec.offsetSeconds, freshClipStartNs)
+                                    : tentative.sameSong(rec.track));
+                            if (rec.confident || agreesWithPrevious) {
+                                confirmed = rec.track;
+                                confirmedOffsetSec = rec.offsetSeconds;
+                                confirmedClipStartNs = freshClipStartNs;
+                                active.recognitionPhase = RecognitionState.Phase.CONFIRMED;
+                                active.syncTracker.lastIdConfidence = rec.confident ? 1.0 : 0.78;
+                                active.syncTracker.lastRecognitionOutcome = PlaybackTiming.RecognitionOutcome.MATCHED;
+                            }
                         }
                     }
                 }
                 if (confirmed == null && !hadOnlineResponse && lastLookupError != null) {
+                    active.recognitionPhase = RecognitionState.Phase.ERROR;
                     throw lastLookupError;
                 }
                 active.syncTracker.lastLookupDurationMs = Math.max(0L, (System.nanoTime() - lookupStartNs) / 1_000_000L);
@@ -2630,6 +2752,7 @@ public final class MainActivity extends Activity {
                 }
                 if (session != active || active.syncTracker.attemptId != myAttemptId) return;
                 if (confirmed == null) {
+                    active.recognitionPhase = RecognitionState.Phase.NO_MATCH;
                     if (active.syncTracker.lastRecognitionOutcome == PlaybackTiming.RecognitionOutcome.NONE) {
                         active.syncTracker.lastRecognitionOutcome = System.nanoTime() >= lookupDeadlineNs
                             ? PlaybackTiming.RecognitionOutcome.TIMEOUT
@@ -2645,8 +2768,8 @@ public final class MainActivity extends Activity {
                     devLogStructured("lookup_failed", "WARNING", failReason, active, System.nanoTime(), null, null,
                         active.syncTracker.lastLookupDurationMs, PlaybackTiming.SyncState.IDENTIFYING);
                     final String uiFail = active.syncTracker.lastRecognitionOutcome == PlaybackTiming.RecognitionOutcome.TIMEOUT
-                        ? "Song lookup timed out. Keep music clearer and try again."
-                        : "No confident song match. Try again while the music is clearer.";
+                        ? "Song lookup timed out after 30s. Keep music clearer and try again."
+                        : "No confident song match after 30s. Try again while the music is clearer.";
                     update(active, () -> finishSession(uiFail));
                     return;
                 }
@@ -2664,6 +2787,8 @@ public final class MainActivity extends Activity {
                 }
                 OnlineService.Track discovered = confirmed;
                 active.discoveredTrack = discovered;
+                active.lockedRecordingKey = discovered.key == null ? "" : discovered.key;
+                active.identityTracker.confirm(active.lockedRecordingKey, System.currentTimeMillis());
                 active.trackLabel = discovered.displayName();
                 active.shazamOffsetSec = confirmedOffsetSec;
                 active.shazamClipStartNs = confirmedClipStartNs;
@@ -2753,21 +2878,22 @@ public final class MainActivity extends Activity {
                                 return "reject:too_short";
                             }
                             Matcher candMatcher = new Matcher(candDecoded.matching);
-                            double alignedHint = verOffsetHint;
-                            if (Double.isFinite(alignedHint) && alignedHint >= 0.0
+                            double rawAlignedHint = verOffsetHint;
+                            if (Double.isFinite(rawAlignedHint) && rawAlignedHint >= -15.0
                                 && verClipStartNs > 0L && micSnap.endNs > 0L) {
                                 double snapStartNs = micSnap.endNs
                                     - (micSnap.query.length * 1_000_000_000.0 / Matcher.RATE);
-                                alignedHint = Math.max(
-                                    0.0, alignedHint + (snapStartNs - verClipStartNs) / 1_000_000_000.0);
+                                rawAlignedHint = rawAlignedHint + (snapStartNs - verClipStartNs) / 1_000_000_000.0;
                             }
+                            double alignedHint = Double.isFinite(rawAlignedHint) && rawAlignedHint >= -15.0
+                                ? Math.max(0.0, rawAlignedHint) : Double.NaN;
                             Matcher.VersionVerdict verdict = candMatcher.verifyCandidateAudio(
                                 micSnap.query, alignedHint, versionKind);
                             boolean longTrack = candDecoded.matching.length > 420 * Matcher.RATE;
                             double minSectionScore = longTrack ? 0.65 : 0.55;
                             boolean provableMismatch = ("MISMATCH_TEMPO".equals(verdict.status) && verdict.score >= 0.40)
                                 || ("MISMATCH_SECTION".equals(verdict.status) && verdict.score >= minSectionScore);
-                            if (!verdict.compatible && provableMismatch && verifierRejections[0] < 1) {
+                            if (!verdict.compatible && provableMismatch && verifierRejections[0] < 3) {
                                 verifierRejections[0]++;
                                 String rej = link + " -> " + verdict.status + ":" + verdict.reason;
                                 active.syncTracker.lastRejectionReason = rej;
@@ -2779,9 +2905,9 @@ public final class MainActivity extends Activity {
                                 verifiedDecodedByLink.put(link, candDecoded);
                                 verifiedMatcherByLink.put(link, candMatcher);
                                 if (verdict.compatible && !verdict.ambiguousPosition
-                                    && Double.isFinite(alignedHint) && alignedHint >= 0.0) {
+                                    && Double.isFinite(rawAlignedHint) && rawAlignedHint >= -15.0) {
                                     int estIntroShift = (int) Math.round(
-                                        alignedHint * 1000.0 - verdict.offsetSample * 1000.0 / Matcher.RATE);
+                                        rawAlignedHint * 1000.0 - verdict.offsetSample * 1000.0 / Matcher.RATE);
                                     if (Math.abs(estIntroShift) <= 90_000) {
                                         verifiedIntroShiftByLink.put(link, estIntroShift);
                                     }
@@ -2806,14 +2932,15 @@ public final class MainActivity extends Activity {
                                 dlTrack.title, dlTrack.artist, dlTrack.key);
                             if (found != null && session == active) {
                                 update(active, () -> {
-                                    if (foundTrack == null || foundTrack.video == null) {
+                                    if (session == active && isSameLockedRecording(active, dlTrack)
+                                        && (foundTrack == null || (foundTrack.sameSong(dlTrack) && foundTrack.video == null))) {
                                         showTrack(dlTrack.withVideo(found));
                                     }
                                 });
                             }
                             return found;
                         }, audioVerifier);
-                    if (video != null) {
+                    if (video != null && session == active && isSameLockedRecording(active, dlTrack)) {
                         active.hqVideoUrl = video;
                         active.preDecoded = verifiedDecodedByLink.get(video);
                         active.preMatcher = verifiedMatcherByLink.get(video);
@@ -2822,7 +2949,11 @@ public final class MainActivity extends Activity {
                             active.preVerifiedIntroShiftMs = preShift.intValue();
                             active.hasPreVerifiedIntroShift = true;
                         }
-                        update(active, () -> showTrack(dlTrack.withVideo(video)));
+                        update(active, () -> {
+                            if (session == active && isSameLockedRecording(active, dlTrack)) {
+                                showTrack(dlTrack.withVideo(video));
+                            }
+                        });
                     }
                     verifiedDecodedByLink.clear();
                     verifiedMatcherByLink.clear();
@@ -2886,29 +3017,35 @@ public final class MainActivity extends Activity {
     }
 
     private static short[] prepareLookupClip(short[] raw) {
-        if (raw.length == 0) return raw;
-        double sum = 0.0;
-        for (short s : raw) sum += s;
-        double mean = sum / raw.length;
-        double sumSq = 0.0;
-        double peak = 0.0;
-        for (short s : raw) {
-            double centered = s - mean;
-            sumSq += centered * centered;
-            double abs = Math.abs(centered);
-            if (abs > peak) peak = abs;
+        return RecognitionState.prepareLookupClip(raw, 0.0);
+    }
+
+    private static short[] prepareLookupClip(short[] raw, double noiseFloorRms) {
+        return RecognitionState.prepareLookupClip(raw, noiseFloorRms);
+    }
+
+    private static boolean isSameLockedRecording(Session active, OnlineService.Track candidate) {
+        if (active == null || candidate == null) return false;
+        String locked = active.lockedRecordingKey;
+        if (locked != null && !locked.isEmpty()) {
+            return locked.equals(candidate.key);
         }
-        double rms = Math.sqrt(sumSq / raw.length);
-        double gain = (rms > 6.0 && peak > 0.0 && peak < 12000.0)
-            ? Math.min(12.0, 18000.0 / peak)
-            : 1.0;
-        if (Math.abs(mean) < 1.0 && gain <= 1.01) return raw;
-        short[] out = new short[raw.length];
-        for (int i = 0; i < raw.length; i++) {
-            long v = Math.round((raw[i] - mean) * gain);
-            out[i] = (short) Math.max(-32767, Math.min(32767, v));
-        }
-        return out;
+        return active.discoveredTrack == null || active.discoveredTrack.sameSong(candidate);
+    }
+
+    private boolean isSelfPlaybackEcho(OnlineService.Recognition rec, long clipStartNs) {
+        PcmPlayer player = pcmPlayer;
+        Session cur = session;
+        if (!started || player == null || cur == null || rec == null) return false;
+        boolean speaker = SpeakerSync.isBuiltInSpeakerLabel(player.routedOutputDevice);
+        boolean playing = !cur.paused && !cur.sourcePaused;
+        double localPosAtClipStart = player.positionMs() - Math.max(0L, (System.nanoTime() - clipStartNs) / 1_000_000.0);
+        String localKey = cur.lockedRecordingKey != null && !cur.lockedRecordingKey.isEmpty()
+            ? cur.lockedRecordingKey
+            : (cur.discoveredTrack != null ? cur.discoveredTrack.key : "");
+        return SelfPlaybackGuard.isLikelySelfEcho(
+            rec.track.key, localKey, rec.offsetSeconds * 1000.0,
+            localPosAtClipStart, speaker, playing);
     }
 
     private void showTrack(OnlineService.Track track) {
@@ -3180,6 +3317,7 @@ public final class MainActivity extends Activity {
         Session previous = session;
         if (previous != null) {
             active.discoveredTrack = previous.discoveredTrack;
+            active.lockedRecordingKey = previous.lockedRecordingKey;
             active.preVerifiedIntroShiftMs = previous.preVerifiedIntroShiftMs;
             active.hasPreVerifiedIntroShift = previous.hasPreVerifiedIntroShift;
             active.syncTracker.lastIdConfidence = previous.syncTracker.lastIdConfidence;
@@ -3190,6 +3328,12 @@ public final class MainActivity extends Activity {
             active.syncTracker.versionStatus = previous.syncTracker.versionStatus;
             if (active.discoveredTrack != null) {
                 active.trackLabel = active.discoveredTrack.displayName();
+                if (active.lockedRecordingKey.isEmpty() && active.discoveredTrack.key != null) {
+                    active.lockedRecordingKey = active.discoveredTrack.key;
+                }
+            }
+            if (!active.lockedRecordingKey.isEmpty()) {
+                active.identityTracker.confirm(active.lockedRecordingKey, System.currentTimeMillis());
             }
         }
         synchronized (handed.handoffLock) {
@@ -3223,8 +3367,16 @@ public final class MainActivity extends Activity {
                 if (session != active || !active.captureActive || fastDecoded == null || player == null) {
                     return;
                 }
-                int shiftSamples6k = SpeakerSync.findAlignmentOffsetSamples(
-                    fastDecoded.matching, hqDecoded.matching);
+                int[] lagSamples = new int[1];
+                double hqCorr = SpeakerSync.measureAlignment(
+                    fastDecoded.matching, hqDecoded.matching, lagSamples);
+                if (hqCorr < 0.35) {
+                    devLog("hq_rejected",
+                        String.format(Locale.ROOT, "corr=%.3f", hqCorr),
+                        active, System.nanoTime(), null, hqCorr, 0L);
+                    return;
+                }
+                int shiftSamples6k = lagSamples[0];
                 int fastRate = fastDecoded.sampleRate;
                 int hqRate = hqDecoded.sampleRate;
                 player.upgradeAudio(hqDecoded, shiftSamples6k);
@@ -3236,8 +3388,9 @@ public final class MainActivity extends Activity {
                     cachedHqUpgraded = true;
                 }
                 devLog("hq_upgraded",
-                    String.format(Locale.ROOT, "%dHz->%dHz shift6k=%d", fastRate, hqRate, shiftSamples6k),
-                    active, System.nanoTime(), null, null, 0L);
+                    String.format(Locale.ROOT, "%dHz->%dHz shift6k=%d corr=%.3f",
+                        fastRate, hqRate, shiftSamples6k, hqCorr),
+                    active, System.nanoTime(), null, hqCorr, 0L);
             } catch (IOException | RuntimeException ignored) {
                 // Keep playing the initial stream smoothly if HQ upgrade fails.
             } finally {
@@ -3727,7 +3880,8 @@ public final class MainActivity extends Activity {
                         || (!existingLyrics.instrumental && durSec > 0
                             && (existingLyrics.durationSec <= 0
                                 || Math.abs(existingLyrics.durationSec - durSec) > 4));
-                    if (track != null && needsExactDurationRefetch && !"loading".equals(lyricsStatusText)) {
+                    if (track != null && isSameLockedRecording(active, track)
+                        && needsExactDurationRefetch && !"loading".equals(lyricsStatusText)) {
                         fetchLyricsAsync(
                             "track:" + track.key + ":" + track.title + ":studio" + durSec,
                             track.title, track.artist, durSec, track.fallbackLyrics);
@@ -3929,6 +4083,7 @@ public final class MainActivity extends Activity {
                 }
                 synchronized (window) {
                     for (int i = 0; i < count; i++) downsampler.feed(buffer[i] / 32768f, window);
+                    window.feed16k(buffer, count, micRate, end);
                     window.markBatch(end, timestamped);
                 }
                 int vizLen = active.micVizSamples.length;
@@ -3950,6 +4105,7 @@ public final class MainActivity extends Activity {
 
     private void matchLoop(Session active, Matcher matcher, Window window, int querySamples) {
         long lastCheck = 0;
+        long lastIdentityCheckAtMs = 0L;
         boolean wasPaused = false;
         int durationMs = active.decoded != null ? active.decoded.durationMs() : 0;
         while (session == active && active.captureActive) {
@@ -3994,7 +4150,30 @@ public final class MainActivity extends Activity {
             double rms = Math.sqrt(sumSq / snap.query.length);
             active.lastMicDbfs = 20.0 * Math.log10(Math.max(rms, 1e-9));
             Matcher.SignalQuality sigQuality = Matcher.evaluateSignal(snap.query, Matcher.RATE);
-            boolean quiet = sigQuality.isSilence || rms < 5e-5;
+            double prevFloor = active.noiseFloorRms;
+            if (sigQuality.isSilence || rms < Math.max(8e-5, prevFloor * 1.4)) {
+                double rate = rms < prevFloor ? 0.25 : 0.04;
+                double nextFloor = prevFloor + rate * (rms - prevFloor);
+                active.noiseFloorRms = Math.max(2e-5, Math.min(0.02, nextFloor));
+            }
+            boolean quiet = sigQuality.isSilence || rms < Math.max(5e-5, active.noiseFloorRms * 1.4);
+            boolean weakMusic = !quiet && rms < 4.0 * active.noiseFloorRms;
+            if (quiet) {
+                if (active.continuousQuietStartNs == 0L) active.continuousQuietStartNs = end;
+                active.weakMusicStartNs = 0L;
+                if (last != null && active.quietStartNs == 0L) active.quietStartNs = end;
+            } else {
+                active.continuousQuietStartNs = 0L;
+                if (active.quietStartNs > 0L) {
+                    active.quietAccumNs += Math.max(0L, end - active.quietStartNs);
+                    active.quietStartNs = 0L;
+                }
+                if (weakMusic && last == null) {
+                    if (active.weakMusicStartNs == 0L) active.weakMusicStartNs = end;
+                } else if (!weakMusic) {
+                    active.weakMusicStartNs = 0L;
+                }
+            }
             long trackAt = end - snap.tracking.length * 1_000_000_000L / Matcher.RATE;
             long queryAt = end - snap.query.length * 1_000_000_000L / Matcher.RATE;
             long at = trackAt;
@@ -4039,7 +4218,7 @@ public final class MainActivity extends Activity {
             if (!quiet) {
                 if (last == null) {
                     if (Double.isFinite(active.shazamOffsetSec)
-                        && active.shazamOffsetSec >= 0.0
+                        && active.shazamOffsetSec >= -15.0
                         && active.shazamClipStartNs > 0L
                         && active.decoded != null) {
                         double expectedTrackSec = active.shazamOffsetSec
@@ -4058,7 +4237,7 @@ public final class MainActivity extends Activity {
                             double expectedQuerySec = active.shazamOffsetSec
                                 + (queryAt - active.shazamClipStartNs) / 1_000_000_000.0;
                             int expectedQuerySample = (int) Math.round(expectedQuerySec * Matcher.RATE);
-                            if (expectedQuerySample >= -8 * Matcher.RATE
+                            if (expectedQuerySample >= -15 * Matcher.RATE
                                 && expectedQuerySample < active.decoded.matching.length) {
                                 Matcher.Hit nearHit = matcher.trackNear(
                                     snap.query,
@@ -4133,7 +4312,7 @@ public final class MainActivity extends Activity {
                         }
                         if (hit == null && snap.query.length >= EARLY_QUERY_SAMPLES) {
                             boolean hasShazamHint = Double.isFinite(active.shazamOffsetSec)
-                                && active.shazamOffsetSec >= 0.0
+                                && active.shazamOffsetSec >= -15.0
                                 && active.shazamClipStartNs > 0L;
                             if (active.chorusCandidates == null && !hasShazamHint) {
                                 Matcher.Hit[] chorusCands = matcher.locateCandidates(snap.query, 5);
@@ -4148,10 +4327,10 @@ public final class MainActivity extends Activity {
                             if (active.initialMisses >= (active.chorusCandidates != null ? 2 : 1)) {
                                 int hintSample = -1;
                                 if (Double.isFinite(active.shazamOffsetSec)
-                                    && active.shazamOffsetSec >= 0.0
+                                    && active.shazamOffsetSec >= -15.0
                                     && active.shazamClipStartNs > 0L) {
-                                    hintSample = (int) Math.round((active.shazamOffsetSec
-                                        + (queryAt - active.shazamClipStartNs) / 1_000_000_000.0) * Matcher.RATE);
+                                    hintSample = Math.max(0, (int) Math.round((active.shazamOffsetSec
+                                        + (queryAt - active.shazamClipStartNs) / 1_000_000_000.0) * Matcher.RATE));
                                 }
                                 // Recover even when repeated hooks keep producing >=2 chorus candidates.
                                 hit = matcher.locateBestEffort(snap.query, hintSample);
@@ -4367,18 +4546,15 @@ public final class MainActivity extends Activity {
                     ? Math.max(0L, (end - active.lastRealMatchNs) / 1_000_000L) : 0L;
                 long holdUnmatched = active.unmatchedMusicStartNs > 0L
                     ? Math.max(0L, (end - active.unmatchedMusicStartNs) / 1_000_000L) : 0L;
-                if (!active.autoScanTriggered && holdUnmatched >= 18_000L && holdSinceReal >= 22_000L) {
-                    active.autoScanTriggered = true;
-                    active.captureActive = false;
-                    devLog("auto_next_scan",
-                        "speaker_hold_lost_ms=" + holdSinceReal + " new_music_ms=" + holdUnmatched,
-                        active, now, null, null, holdSinceReal);
-                    update(active, () -> {
-                        if (session == active) {
-                            startNextSongAutoScan("Song changed · listening for next song…");
-                        }
-                    });
-                    break;
+                long nowMs = System.currentTimeMillis();
+                long delayMs = active.identityTracker.nextCheckDelayMs(holdSinceReal, holdUnmatched >= 12_000L);
+                if (started && !active.autoScanTriggered
+                    && !active.lockedRecordingKey.isEmpty()
+                    && holdUnmatched >= 12_000L && holdSinceReal >= 16_000L
+                    && nowMs - lastIdentityCheckAtMs >= delayMs
+                    && active.identityCheckInFlight.compareAndSet(false, true)) {
+                    lastIdentityCheckAtMs = nowMs;
+                    triggerBackgroundIdentityCheck(active, window);
                 }
                 update(active, () -> {
                     if (active.sync == held && !active.paused) {
@@ -4387,13 +4563,15 @@ public final class MainActivity extends Activity {
                 });
             } else if (observation == null || needsConfirmation) {
                 boolean lastStillFresh = last != null && end - last.capturedAtNs <= PlaybackTiming.MAX_MATCH_AGE_NS;
-                active.matching = lastStillFresh;
+                active.matching = lastStillFresh || (quiet && last != null);
                 active.uncertain = true;
-                active.consecutiveMisses++;
+                if (!quiet) active.consecutiveMisses++;
                 active.syncTracker.observeMiss(end, quiet, last != null || active.initialMisses >= 10);
                 active.sourcePaused = false;
                 if (last != null && active.lastRealMatchNs > 0L) {
                     long msSinceReal = Math.max(0L, (end - active.lastRealMatchNs) / 1_000_000L);
+                    long quietExtraNs = active.quietStartNs > 0L ? Math.max(0L, end - active.quietStartNs) : 0L;
+                    long msQuietSinceReal = Math.max(0L, (active.quietAccumNs + quietExtraNs) / 1_000_000L);
                     boolean audibleUnmatchedMusic = !quiet && (!aecActive || residualRms >= 0.0012);
                     if (audibleUnmatchedMusic) {
                         if (active.unmatchedMusicStartNs == 0L) active.unmatchedMusicStartNs = end;
@@ -4402,14 +4580,25 @@ public final class MainActivity extends Activity {
                     }
                     long msUnmatchedMusic = active.unmatchedMusicStartNs > 0L
                         ? Math.max(0L, (end - active.unmatchedMusicStartNs) / 1_000_000L) : 0L;
+                    long nowMs = System.currentTimeMillis();
+                    long delayMs = active.identityTracker.nextCheckDelayMs(msSinceReal, audibleUnmatchedMusic);
+                    if (started && audibleUnmatchedMusic && msUnmatchedMusic >= 6_000L
+                        && !active.autoScanTriggered
+                        && !active.lockedRecordingKey.isEmpty()
+                        && nowMs - lastIdentityCheckAtMs >= delayMs
+                        && active.identityCheckInFlight.compareAndSet(false, true)) {
+                        lastIdentityCheckAtMs = nowMs;
+                        triggerBackgroundIdentityCheck(active, window);
+                    }
                     if (!active.autoScanTriggered && active.consecutiveMisses >= 3
-                        && PlaybackTiming.shouldAutoScanNextSong(msSinceReal, msUnmatchedMusic)) {
+                        && PlaybackTiming.shouldAutoScanNextSong(msSinceReal, msUnmatchedMusic, msQuietSinceReal)) {
                         active.autoScanTriggered = true;
                         active.captureActive = false;
                         long unsyncDur = active.devUnsyncStartNs > 0L
                             ? Math.max(0L, (now - active.devUnsyncStartNs) / 1_000_000L)
                             : msSinceReal;
-                        devLog("auto_next_scan", "lost_ms=" + msSinceReal + " new_music_ms=" + msUnmatchedMusic,
+                        devLog("auto_next_scan", "lost_ms=" + msSinceReal
+                            + " quiet_ms=" + msQuietSinceReal + " new_music_ms=" + msUnmatchedMusic,
                             active, now, null, null, unsyncDur);
                         update(active, () -> {
                             if (session == active) {
@@ -4419,10 +4608,20 @@ public final class MainActivity extends Activity {
                         break;
                     }
                 }
+                if (!quiet && weakMusic && last == null) {
+                    if (active.weakMusicStartNs == 0L) active.weakMusicStartNs = end;
+                } else if (observation == null && !quiet && weakMusic && last != null
+                    && active.weakMusicStartNs == 0L) {
+                    active.weakMusicStartNs = end;
+                }
+                long weakDurMs = active.weakMusicStartNs > 0L
+                    ? Math.max(0L, (end - active.weakMusicStartNs) / 1_000_000L) : 0L;
+                long continuousQuietMs = active.continuousQuietStartNs > 0L
+                    ? Math.max(0L, (end - active.continuousQuietStartNs) / 1_000_000L) : 0L;
                 outcome = needsConfirmation ? "needs_confirmation"
                     : (endGuardRejected ? "end_guard_rejected" : (quiet ? "quiet" : "no_match"));
                 active.lastCheckOutcome = outcome;
-                if (last != null && !lastStillFresh) {
+                if (last != null && !lastStillFresh && !quiet) {
                     if (active.devWasSynced) {
                         active.devWasSynced = false;
                         active.devUnsyncStartNs = now;
@@ -4432,13 +4631,24 @@ public final class MainActivity extends Activity {
                     }
                 }
                 final boolean confirming = needsConfirmation;
+                final boolean isHolding = active.syncTracker.state == PlaybackTiming.SyncState.HOLDING;
+                final boolean longQuiet = quiet && continuousQuietMs >= 45_000L;
+                final boolean sustainedWeak = !quiet && weakMusic && weakDurMs > 8_000L;
                 update(active, () -> {
                     if (!active.paused) {
-                        status.setText(started
-                            ? (confirming ? "Confirming timing change · still playing" : "Sync uncertain · still playing")
-                            : active.downloadedAudio
-                            ? "Audio downloaded. No sync match yet. Keep the same recording playing."
-                            : "No match yet. Keep the source playing.");
+                        if (longQuiet) {
+                            status.setText("No music heard · tap Pause if the source stopped");
+                        } else if (isHolding || (started && quiet)) {
+                            status.setText("Quiet passage · holding position");
+                        } else if (sustainedWeak) {
+                            status.setText("Music is very quiet · move closer or turn it up");
+                        } else {
+                            status.setText(started
+                                ? (confirming ? "Confirming timing change · still playing" : "Sync uncertain · still playing")
+                                : active.downloadedAudio
+                                ? "Audio downloaded. No sync match yet. Keep the same recording playing."
+                                : "No match yet. Keep the source playing.");
+                        }
                     }
                 });
             } else {
@@ -4454,6 +4664,11 @@ public final class MainActivity extends Activity {
                 active.trailingMisses = 0;
                 active.unmatchedMusicStartNs = 0L;
                 active.consecutiveMisses = 0;
+                active.quietStartNs = 0L;
+                active.quietAccumNs = 0L;
+                active.continuousQuietStartNs = 0L;
+                active.weakMusicStartNs = 0L;
+                active.identityTracker.onLocalMatch(System.currentTimeMillis());
                 outcome = "matched";
                 active.lastCheckOutcome = outcome;
                 Double obsErr = null;
@@ -4563,6 +4778,62 @@ public final class MainActivity extends Activity {
                 }
             }
         }
+    }
+
+    private void triggerBackgroundIdentityCheck(Session active, Window window) {
+        if (active == null || window == null || session != active || !active.captureActive || active.autoScanTriggered) {
+            if (active != null) active.identityCheckInFlight.set(false);
+            return;
+        }
+        final Window.Clip16k snap16 = window.snapshot16k(IDENTITY_CHECK_SAMPLES);
+        if (snap16 == null) {
+            active.identityCheckInFlight.set(false);
+            return;
+        }
+        final long clipStartNs = snap16.endNs - (long) (snap16.samples.length * 1_000_000_000.0 / OnlineFingerprint.RATE);
+        final long seq = active.identityCheckSeq.incrementAndGet();
+        final double noiseFloor = active.noiseFloorRms;
+        Thread checkThread = new Thread(() -> {
+            try {
+                if (session != active || !active.captureActive || active.autoScanTriggered) return;
+                OnlineService.Recognition rec = OnlineService.recognizeDetails(
+                    prepareLookupClip(snap16.samples, noiseFloor),
+                    () -> session == active && active.captureActive && !active.autoScanTriggered);
+                if (!active.identityTracker.acceptSequence(seq)) return;
+                if (rec == null || rec.track == null || session != active || active.autoScanTriggered) return;
+                if (isSelfPlaybackEcho(rec, clipStartNs)) {
+                    devLogStructured("identity_self_echo", "INFO",
+                        "Ignored self-playback echo key=" + rec.track.key + " off=" + rec.offsetSeconds,
+                        active, System.nanoTime(), null, null, 0L, null);
+                    return;
+                }
+                SongIdentityTracker.Decision decision = active.identityTracker.onOnlineResult(
+                    seq,
+                    rec.track.key,
+                    rec.confident,
+                    rec.offsetSeconds,
+                    clipStartNs / 1_000_000L,
+                    System.currentTimeMillis());
+                if (decision == SongIdentityTracker.Decision.SWITCH && !active.autoScanTriggered) {
+                    active.autoScanTriggered = true;
+                    active.captureActive = false;
+                    devLogStructured("identity_switch", "INFO",
+                        "Verified song change -> " + rec.track.displayName() + " key=" + rec.track.key,
+                        active, System.nanoTime(), null, null, 0L, null);
+                    update(active, () -> {
+                        if (session == active) {
+                            startNextSongAutoScan("Song changed to " + rec.track.displayName() + " · switching…");
+                        }
+                    });
+                }
+            } catch (IOException | RuntimeException ignored) {
+                // Transient network or audio recognition failure never drops the locked song.
+            } finally {
+                active.identityCheckInFlight.set(false);
+            }
+        }, "songsync-identity-check");
+        checkThread.setDaemon(true);
+        checkThread.start();
     }
 
     private static double rawLockScore(
@@ -4743,6 +5014,13 @@ public final class MainActivity extends Activity {
             }
             if (active != null && active.syncTracker != null
                 && active.syncTracker.state != PlaybackTiming.SyncState.SYNCED) {
+                if (active.syncTracker.state == PlaybackTiming.SyncState.HOLDING) {
+                    long qMs = active.continuousQuietStartNs > 0L
+                        ? Math.max(0L, (System.nanoTime() - active.continuousQuietStartNs) / 1_000_000L) : 0L;
+                    return qMs >= 45_000L
+                        ? "No music heard · tap Pause if the source stopped"
+                        : "Quiet passage · holding position";
+                }
                 if (active.syncTracker.state == PlaybackTiming.SyncState.DRIFT_DETECTED
                     || active.syncTracker.state == PlaybackTiming.SyncState.RESYNCING) {
                     return "Adjusting sync…";
@@ -4768,6 +5046,9 @@ public final class MainActivity extends Activity {
         }
         if (active != null && active.syncTracker != null
             && active.syncTracker.state != PlaybackTiming.SyncState.SYNCED) {
+            if (active.syncTracker.state == PlaybackTiming.SyncState.HOLDING) {
+                return "Holding position (quiet)" + hqTag;
+            }
             if (active.syncTracker.state == PlaybackTiming.SyncState.DRIFT_DETECTED) {
                 return "Drift detected · recovering…" + hqTag;
             }
@@ -4840,6 +5121,13 @@ public final class MainActivity extends Activity {
             PcmPlayer player = new PcmPlayer(active, decoded);
             pcmPlayer = player;
             started = true;
+            if (active.lockedRecordingKey.isEmpty() && active.discoveredTrack != null
+                && active.discoveredTrack.key != null && !active.discoveredTrack.key.isEmpty()) {
+                active.lockedRecordingKey = active.discoveredTrack.key;
+            }
+            if (!active.lockedRecordingKey.isEmpty()) {
+                active.identityTracker.confirm(active.lockedRecordingKey, System.currentTimeMillis());
+            }
             if (active.firstLockAtNs == 0L) active.firstLockAtNs = System.nanoTime();
             active.syncTracker.onPlaybackStarted(
                 active.trackLabel.isEmpty() ? trackLabel : active.trackLabel,

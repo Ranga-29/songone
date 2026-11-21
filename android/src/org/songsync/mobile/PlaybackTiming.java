@@ -12,9 +12,9 @@ final class PlaybackTiming {
     static final long MAX_MATCH_AGE_NS = 3_500_000_000L;
     static final long SPEAKER_HOLD_GRACE_NS = 6_000_000_000L;
     static final long CORRECTION_COOLDOWN_NS = 1_500_000_000L;
-    static final long LOOKUP_MAX_BUDGET_NS = 22_000_000_000L;
+    static final long LOOKUP_MAX_BUDGET_NS = 40_000_000_000L;
     static final long AUTO_SCAN_IDLE_BUDGET_NS = 15_000_000_000L;
-    static final int LOOKUP_MAX_RETRIES = 5;
+    static final int LOOKUP_MAX_RETRIES = 9;
     static final double SYNC_TOLERANCE_MS = 80.0;
     static final double DRIFT_TRIGGER_MS = 120.0;
     static final double MAX_STABLE_SPREAD_MS = 65.0;
@@ -48,6 +48,7 @@ final class PlaybackTiming {
         IDENTIFYING,
         MATCH_CANDIDATE,
         VERIFYING,
+        HOLDING,
         SYNCED,
         DRIFT_DETECTED,
         RESYNCING,
@@ -133,6 +134,9 @@ final class PlaybackTiming {
                     : VerificationStatus.SYNC_LOST;
                 this.stabilityCount = 0;
                 this.recentErrorCount = 0;
+            } else if (next == SyncState.HOLDING) {
+                this.verification = VerificationStatus.INSUFFICIENT_EVIDENCE;
+                this.stabilityCount = 0;
             } else if (next == SyncState.VERIFYING || next == SyncState.DRIFT_DETECTED || next == SyncState.RESYNCING) {
                 this.verification = liveLink
                     ? VerificationStatus.VERIFICATION_UNAVAILABLE
@@ -270,8 +274,22 @@ final class PlaybackTiming {
         }
 
         void observeMiss(long nowNs, boolean quiet, boolean hasTrack) {
+            if (quiet) {
+                quietStreak++;
+                if (hasTrack && lastVerifiedAtNs > 0L) {
+                    state = SyncState.HOLDING;
+                    verification = VerificationStatus.INSUFFICIENT_EVIDENCE;
+                    stabilityCount = 0;
+                    return;
+                }
+                if (!hasTrack) {
+                    state = SyncState.LISTENING;
+                    verification = VerificationStatus.INSUFFICIENT_EVIDENCE;
+                }
+                return;
+            }
+            quietStreak = 0;
             consecutiveMisses++;
-            quietStreak = quiet ? (quietStreak + 1) : 0;
             long age = lastVerifiedAtNs > 0L ? (nowNs - lastVerifiedAtNs) : Long.MAX_VALUE;
             if (state == SyncState.SYNCED) {
                 if (age > MAX_MATCH_AGE_NS || consecutiveMisses >= 2) {
@@ -289,13 +307,13 @@ final class PlaybackTiming {
                     verification = VerificationStatus.UNVERIFIED_SYNC;
                 }
             } else {
-                state = quiet ? SyncState.LISTENING : SyncState.NO_MATCH;
+                state = SyncState.NO_MATCH;
                 verification = VerificationStatus.INSUFFICIENT_EVIDENCE;
             }
         }
 
         long nextCheckIntervalNs(boolean hasStarted) {
-            if (quietStreak >= 3) return SILENCE_CHECK_INTERVAL_NS;
+            if (state == SyncState.HOLDING || quietStreak >= 3) return SILENCE_CHECK_INTERVAL_NS;
             if (!hasStarted || state == SyncState.VERIFYING || state == SyncState.DRIFT_DETECTED
                 || state == SyncState.RESYNCING || state == SyncState.NO_MATCH) {
                 return FAST_CHECK_INTERVAL_NS;
@@ -573,11 +591,14 @@ final class PlaybackTiming {
         return trailingMisses >= 5 && msSinceTrailingMatch >= 2500L;
     }
 
-    static boolean shouldAutoScanNextSong(long msSinceRealMatch, long msUnmatchedMusic) {
-        if (msUnmatchedMusic >= 20000L && msSinceRealMatch >= 22000L) {
+    static boolean shouldAutoScanNextSong(
+        long msSinceRealMatch, long msUnmatchedMusic, long msQuietSinceReal
+    ) {
+        long effectiveLostMs = Math.max(0L, msSinceRealMatch - Math.max(0L, msQuietSinceReal));
+        if (msUnmatchedMusic >= 20_000L && effectiveLostMs >= 22_000L) {
             return true;
         }
-        return msSinceRealMatch >= 28000L;
+        return msUnmatchedMusic >= 8_000L && effectiveLostMs >= 28_000L;
     }
 
     static float speedFor(double errorMs) {

@@ -31,11 +31,22 @@ final class SpeakerSync {
      * or 0 if signals already align within 1 ms or cannot be matched reliably.
      */
     static int findAlignmentOffsetSamples(float[] fastRef, float[] hqRef) {
-        if (fastRef == null || hqRef == null) return 0;
+        int[] outLag = new int[1];
+        double corr = measureAlignment(fastRef, hqRef, outLag);
+        return corr >= 0.45 ? outLag[0] : 0;
+    }
+
+    /**
+     * Measure normalized correlation between fastRef and hqRef at the best shift lag within +/-180ms.
+     * Used before committing an HQ hot-swap so a different language/version cannot replace the recording.
+     */
+    static double measureAlignment(float[] fastRef, float[] hqRef, int[] outLagSamples) {
+        if (outLagSamples != null && outLagSamples.length > 0) outLagSamples[0] = 0;
+        if (fastRef == null || hqRef == null) return 0.0;
         int winLen = Math.min(3 * Matcher.RATE, Math.min(fastRef.length, hqRef.length) / 2);
         int maxLag = (180 * Matcher.RATE) / 1000;
         if (winLen < Matcher.RATE || fastRef.length < winLen + maxLag * 2 || hqRef.length < winLen + maxLag * 2) {
-            return 0;
+            return 0.0;
         }
         int anchor = Math.max(maxLag, Math.min(fastRef.length - winLen - maxLag, fastRef.length / 3));
         double fastEnergy = 0.0;
@@ -50,7 +61,7 @@ final class SpeakerSync {
                 double v = fastRef[anchor + i];
                 fastEnergy += v * v;
             }
-            if (fastEnergy < 1e-4) return 0;
+            if (fastEnergy < 1e-4) return 0.0;
         }
         int bestLag = 0;
         double bestCorr = -1.0;
@@ -74,10 +85,10 @@ final class SpeakerSync {
                 bestLag = lag;
             }
         }
-        if (bestCorr < 0.45 || Math.abs(bestLag) <= 3 || bestCorr <= zeroCorr + 0.02) {
-            return 0;
+        if (outLagSamples != null && outLagSamples.length > 0 && bestCorr >= 0.45 && Math.abs(bestLag) > 3 && bestCorr > zeroCorr + 0.02) {
+            outLagSamples[0] = bestLag;
         }
-        return bestLag;
+        return bestCorr;
     }
 
     static boolean isLikelySpeakerEchoShift(

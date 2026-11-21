@@ -189,12 +189,16 @@ public final class PlaybackTimingTest {
             "Loud audible music must not falsely pause playback after only 6 unmatched checks");
         check(PlaybackTiming.shouldAutoPause(12500L, 10, false, true),
             "Sustained loss >= 12s must still auto-pause even with ambient/external noise");
-        check(!PlaybackTiming.shouldAutoScanNextSong(12000L, 10000L),
+        check(!PlaybackTiming.shouldAutoScanNextSong(12000L, 10000L, 0L),
             "Brief pause or short lost sync (<20s) should not trigger next-song scan yet");
-        check(PlaybackTiming.shouldAutoScanNextSong(22500L, 20500L),
+        check(PlaybackTiming.shouldAutoScanNextSong(22500L, 20500L, 0L),
             "Extended unmatched audible music (>=20s) must trigger next-song scan");
-        check(PlaybackTiming.shouldAutoScanNextSong(28500L, 0L),
-            "Extended lost sync (>=28s) must trigger next-song scan");
+        check(!PlaybackTiming.shouldAutoScanNextSong(35000L, 0L, 35000L),
+            "Pure sustained silence without unmatched music must NEVER trigger next-song scan");
+        check(!PlaybackTiming.shouldAutoScanNextSong(40000L, 9000L, 30000L),
+            "Silence subtracted from elapsed loss (effective 10s < 28s) must not prematurely rescan");
+        check(PlaybackTiming.shouldAutoScanNextSong(28500L, 8500L, 0L),
+            "Extended lost sync (>=28s non-quiet) with audible unmatched music (>=8s) must trigger next-song scan");
 
         // v14 SyncTracker state machine, signed alignment error, mandatory verification, and Marana Mass regression.
         near(250.0, PlaybackTiming.alignmentErrorMs(10250.0, 10000.0));
@@ -253,12 +257,17 @@ public final class PlaybackTimingTest {
         local.observeMiss(ns + 12_500_000_000L, true, true);
         local.observeMiss(ns + 13_000_000_000L, true, true);
         local.observeMiss(ns + 15_500_000_000L, true, true);
+        check(local.state == PlaybackTiming.SyncState.HOLDING,
+            "Sustained silence with an active track must transition to HOLDING rather than NO_MATCH");
         check(local.nextCheckIntervalNs(true) == PlaybackTiming.SILENCE_CHECK_INTERVAL_NS,
             "Sustained silence must widen interval to 2.5s");
+        local.observeMiss(ns + 70_000_000_000L, true, true);
+        check(local.state == PlaybackTiming.SyncState.HOLDING,
+            "Extended silence (60s+) must still remain in HOLDING, not NO_MATCH");
 
-        // v15 bounded lookup constants and explicit outcome/version tracking.
-        check(PlaybackTiming.LOOKUP_MAX_BUDGET_NS <= 25_000_000_000L,
-            "Lookup budget must remain bounded");
+        // v19.5 bounded lookup constants (expanded for 30s incremental lookup) and explicit outcome/version tracking.
+        check(PlaybackTiming.LOOKUP_MAX_BUDGET_NS <= 45_000_000_000L,
+            "Lookup budget must remain bounded within 45s");
         check(PlaybackTiming.AUTO_SCAN_IDLE_BUDGET_NS <= 20_000_000_000L,
             "Auto scan idle wait must stay bounded");
         check(local.lastRecognitionOutcome == PlaybackTiming.RecognitionOutcome.NONE,
