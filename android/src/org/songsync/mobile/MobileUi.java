@@ -101,7 +101,6 @@ final class MobileUi {
     private boolean miniAvailable;
     private boolean playerOpen;
     private boolean visualizerActive;
-    private VisualizerConfig visualizerConfig = VisualizerConfig.defaults();
 
     MobileUi(Activity activity, Runnable toggleSync) {
         this.activity = activity;
@@ -457,17 +456,8 @@ final class MobileUi {
         playerBackdrop.setCover(bitmap);
     }
 
-    void setVisualizerConfig(VisualizerConfig config) {
-        visualizerConfig = config == null ? VisualizerConfig.defaults() : config;
-        playerBackdrop.setVisualizerConfig(visualizerConfig);
-    }
-
     boolean setVisualizerActive(boolean requested) {
-        boolean allowOver = currentCover == null || visualizerConfig.showOverArtwork;
-        boolean active = requested && playerOpen
-            && visualizerConfig.type != VisualizerConfig.Type.OFF
-            && allowOver
-            && motionEnabled();
+        boolean active = requested && playerOpen && currentCover == null && motionEnabled();
         if (visualizerActive != active) {
             visualizerActive = active;
             if (!active) playerBackdrop.clearVisualizer();
@@ -1046,9 +1036,7 @@ final class MobileUi {
         private final float[] spectrum = new float[VIZ_BARS];
         private final float[] wave = new float[VIZ_WAVE_POINTS];
         private float energy;
-        private float peakHold;
         private float phase;
-        private VisualizerConfig visualizerConfig = VisualizerConfig.defaults();
         private Bitmap cover;
         private Bitmap blurredCover;
         private int tone = PLAYER_TOP;
@@ -1060,28 +1048,16 @@ final class MobileUi {
             super(activity);
         }
 
-        void setVisualizerConfig(VisualizerConfig config) {
-            visualizerConfig = config == null ? VisualizerConfig.defaults() : config;
-            if (visualizerConfig.type == VisualizerConfig.Type.OFF) {
-                clearVisualizer();
-            } else {
-                invalidate();
-            }
-        }
-
         void updateVisualizer(float[] nextSpectrum, float[] nextWave, float nextEnergy) {
             float targetEnergy = Math.max(0f, Math.min(1f, nextEnergy));
-            float rise = visualizerConfig.smoothing.riseRate;
-            float fall = visualizerConfig.smoothing.fallRate;
-            float energyRate = targetEnergy > energy ? rise : fall;
+            float energyRate = targetEnergy > energy ? 0.45f : 0.18f;
             energy += (targetEnergy - energy) * energyRate;
-            peakHold = Math.max(energy, peakHold * 0.94f);
             phase = (phase + 0.14f + energy * 0.22f) % 628.3185f;
             if (nextSpectrum != null) {
                 int len = Math.min(VIZ_BARS, nextSpectrum.length);
                 for (int i = 0; i < len; i++) {
                     float target = Math.max(0f, Math.min(1f, nextSpectrum[i]));
-                    float rate = target > spectrum[i] ? rise : fall;
+                    float rate = target > spectrum[i] ? 0.50f : 0.22f;
                     spectrum[i] += (target - spectrum[i]) * rate;
                 }
             }
@@ -1089,10 +1065,10 @@ final class MobileUi {
                 int len = Math.min(VIZ_WAVE_POINTS, nextWave.length);
                 for (int i = 0; i < len; i++) {
                     float target = Math.max(-1f, Math.min(1f, nextWave[i]));
-                    wave[i] += (target - wave[i]) * rise;
+                    wave[i] += (target - wave[i]) * 0.52f;
                 }
             }
-            if (cover == null || visualizerConfig.showOverArtwork) invalidate();
+            if (cover == null) invalidate();
         }
 
         void setCover(Bitmap cover) {
@@ -1127,9 +1103,8 @@ final class MobileUi {
             Arrays.fill(spectrum, 0f);
             Arrays.fill(wave, 0f);
             energy = 0f;
-            peakHold = 0f;
             phase = 0f;
-            invalidate();
+            if (cover == null) invalidate();
         }
 
         void setLyricsShowing(boolean visible) {
@@ -1204,8 +1179,8 @@ final class MobileUi {
                 paint.setAlpha(135);
                 canvas.drawBitmap(blurredCover, blurSource, blurTarget, paint);
                 paint.setAlpha(255);
-            } else if (cover == null && lyricsShade == 0 && visualizerConfig.type != VisualizerConfig.Type.OFF) {
-                drawAudioVisualizer(canvas, getWidth(), getHeight(), 1.0f);
+            } else if (cover == null && lyricsShade == 0) {
+                drawAudioVisualizer(canvas, getWidth(), getHeight());
             }
             paint.setShader(fade);
             canvas.drawRect(0, 0, getWidth(), getHeight(), paint);
@@ -1216,140 +1191,80 @@ final class MobileUi {
                 canvas.clipPath(artClip);
                 canvas.drawBitmap(cover, source, target, paint);
                 canvas.restoreToCount(save);
-                if (lyricsShade == 0 && visualizerConfig.type != VisualizerConfig.Type.OFF
-                    && visualizerConfig.showOverArtwork) {
-                    drawAudioVisualizer(canvas, getWidth(), getHeight(), 0.72f);
-                }
             }
             if (lyricsShade > 0) canvas.drawColor(Color.argb(lyricsShade, 16, 13, 19));
         }
 
-        private void drawAudioVisualizer(Canvas canvas, int w, int h, float alphaScale) {
-            if (w <= 0 || h <= 0 || visualizerConfig.type == VisualizerConfig.Type.OFF) return;
+        private void drawAudioVisualizer(Canvas canvas, int w, int h) {
+            if (w <= 0 || h <= 0) return;
             float cx = w / 2f;
-            float cy = cover != null ? (target.isEmpty() ? h * 0.45f : target.bottom - dp(26)) : h * 0.265f;
+            float cy = h * 0.265f;
             float baseRadius = Math.min(w, h) / 10.5f;
 
             // Soft sound-reactive concentric ambient halos
             vizPaint.setStyle(Paint.Style.STROKE);
             vizPaint.setStrokeWidth(dp(1));
             float pulseScale = 1f + energy * 0.16f;
-            if (cover == null) {
-                for (int i = 1; i <= 4; i++) {
-                    int alpha = Math.max(12, Math.min(68, Math.round((20f + energy * 34f) * (5 - i) / 4f * alphaScale)));
-                    vizPaint.setColor(Color.argb(alpha, 255, 196, 214));
-                    canvas.drawCircle(cx, cy, baseRadius * i * pulseScale, vizPaint);
-                }
+            for (int i = 1; i <= 4; i++) {
+                int alpha = Math.max(12, Math.min(68, Math.round((20f + energy * 34f) * (5 - i) / 4f)));
+                vizPaint.setColor(Color.argb(alpha, 255, 196, 214));
+                canvas.drawCircle(cx, cy, baseRadius * i * pulseScale, vizPaint);
             }
 
+            // Symmetric spectrum equalizer bars
             float sidePad = dp(24);
             float stageW = Math.max(dp(40), w - sidePad * 2f);
-            if (visualizerConfig.type == VisualizerConfig.Type.SPECTRUM) {
-                float slotW = stageW / VIZ_BARS;
-                float barW = Math.max(dp(3), slotW * 0.54f);
-                float maxHalfBar = cover != null ? dp(28) : h * 0.145f;
-                vizPaint.setStyle(Paint.Style.FILL);
-                for (int i = 0; i < VIZ_BARS; i++) {
-                    float mag = spectrum[i];
-                    float idle = 0.045f + 0.025f * (float) Math.sin(phase * 0.7f + i * 0.35f);
-                    float level = Math.max(idle, mag);
-                    float halfH = dp(3) + level * maxHalfBar;
-                    float x0 = sidePad + i * slotW + (slotW - barW) * 0.5f;
-                    int barAlpha = Math.max(45, Math.min(225, Math.round((72 + level * 145) * alphaScale)));
-                    vizPaint.setColor(i % 2 == 0
-                        ? Color.argb(barAlpha, 255, 92, 128)
-                        : Color.argb(barAlpha, 255, 148, 174));
-                    barRect.set(x0, cy - halfH, x0 + barW, cy + halfH);
-                    canvas.drawRoundRect(barRect, barW * 0.5f, barW * 0.5f, vizPaint);
-                }
-            } else if (visualizerConfig.type == VisualizerConfig.Type.LEVEL_METER) {
-                float meterW = Math.max(dp(120), stageW * 0.76f);
-                float leftX = (w - meterW) * 0.5f;
-                float barH = dp(12);
-                vizPaint.setStyle(Paint.Style.FILL);
-                vizPaint.setColor(Color.argb(Math.round(80 * alphaScale), 255, 255, 255));
-                barRect.set(leftX, cy - barH * 0.5f, leftX + meterW, cy + barH * 0.5f);
-                canvas.drawRoundRect(barRect, barH * 0.5f, barH * 0.5f, vizPaint);
-                float fillW = Math.max(barH, meterW * energy);
-                vizPaint.setColor(Color.argb(Math.round(220 * alphaScale), 255, 102, 138));
-                barRect.set(leftX, cy - barH * 0.5f, leftX + fillW, cy + barH * 0.5f);
-                canvas.drawRoundRect(barRect, barH * 0.5f, barH * 0.5f, vizPaint);
-                float peakX = leftX + Math.min(meterW - dp(3), meterW * peakHold);
-                vizPaint.setColor(Color.argb(Math.round(240 * alphaScale), 255, 224, 234));
-                barRect.set(peakX, cy - barH * 0.85f, peakX + dp(3), cy + barH * 0.85f);
-                canvas.drawRoundRect(barRect, dp(2), dp(2), vizPaint);
-            } else if (visualizerConfig.type == VisualizerConfig.Type.BASS_MID_TREBLE) {
-                float[] bands = {
-                    bandAverage(0, 6),
-                    bandAverage(6, 17),
-                    bandAverage(17, VIZ_BARS)
-                };
-                String[] bandLabels = {"BASS", "MID", "TREBLE"};
-                float colW = Math.min(dp(56), stageW / 5f);
-                float gap = dp(20);
-                float totalW = colW * 3 + gap * 2;
-                float startX = (w - totalW) * 0.5f;
-                float maxBar = cover != null ? dp(44) : h * 0.19f;
-                vizPaint.setTextAlign(Paint.Align.CENTER);
-                vizPaint.setTextSize(dp(10));
-                for (int b = 0; b < 3; b++) {
-                    float bx = startX + b * (colW + gap);
-                    float level = Math.max(0.08f, Math.min(1f, bands[b]));
-                    float bh = dp(6) + level * maxBar;
-                    vizPaint.setStyle(Paint.Style.FILL);
-                    vizPaint.setColor(Color.argb(Math.round((110 + level * 130) * alphaScale),
-                        b == 0 ? 255 : (b == 1 ? 255 : 190),
-                        b == 0 ? 84 : (b == 1 ? 136 : 168),
-                        b == 0 ? 120 : (b == 1 ? 168 : 255)));
-                    barRect.set(bx, cy - bh * 0.5f, bx + colW, cy + bh * 0.5f);
-                    canvas.drawRoundRect(barRect, dp(8), dp(8), vizPaint);
-                    vizPaint.setColor(Color.argb(Math.round(210 * alphaScale), 255, 255, 255));
-                    canvas.drawText(bandLabels[b], bx + colW * 0.5f, cy + maxBar * 0.55f + dp(14), vizPaint);
-                }
+            float slotW = stageW / VIZ_BARS;
+            float barW = Math.max(dp(3), slotW * 0.54f);
+            float maxHalfBar = h * 0.145f;
+            vizPaint.setStyle(Paint.Style.FILL);
+            for (int i = 0; i < VIZ_BARS; i++) {
+                float mag = spectrum[i];
+                float idle = 0.045f + 0.025f * (float) Math.sin(phase * 0.7f + i * 0.35f);
+                float level = Math.max(idle, mag);
+                float halfH = dp(4) + level * maxHalfBar;
+                float x0 = sidePad + i * slotW + (slotW - barW) * 0.5f;
+                int barAlpha = Math.max(60, Math.min(220, Math.round(72 + level * 145)));
+                vizPaint.setColor(i % 2 == 0
+                    ? Color.argb(barAlpha, 255, 92, 128)
+                    : Color.argb(barAlpha, 255, 148, 174));
+                barRect.set(x0, cy - halfH, x0 + barW, cy + halfH);
+                canvas.drawRoundRect(barRect, barW * 0.5f, barW * 0.5f, vizPaint);
             }
 
-            if (visualizerConfig.type == VisualizerConfig.Type.SPECTRUM
-                || visualizerConfig.type == VisualizerConfig.Type.WAVEFORM) {
-                wavePath.reset();
-                haloWavePath.reset();
-                float waveAmp = (cover != null ? dp(24) : h * (0.045f + energy * 0.11f));
-                float haloAmp = waveAmp * 1.28f;
-                for (int i = 0; i < VIZ_WAVE_POINTS; i++) {
-                    float u = i / (float) (VIZ_WAVE_POINTS - 1);
-                    float env = (float) Math.sin(u * Math.PI);
-                    float x = sidePad * 0.5f + (w - sidePad) * u;
-                    float sample = wave[i];
-                    float ripple = (float) Math.sin(u * 12.566f - phase * 1.4f) * (0.08f + energy * 0.22f);
-                    float y = cy + (sample + ripple) * waveAmp * env;
-                    float hy = cy + (-sample * 0.75f + (float) Math.cos(u * 9.42f + phase) * (0.10f + energy * 0.18f))
-                        * haloAmp * env;
-                    if (i == 0) {
-                        wavePath.moveTo(x, y);
-                        haloWavePath.moveTo(x, hy);
-                    } else {
-                        wavePath.lineTo(x, y);
-                        haloWavePath.lineTo(x, hy);
-                    }
+            // Live continuous sound waveform + soft harmonic halo wave
+            wavePath.reset();
+            haloWavePath.reset();
+            float waveAmp = h * (0.045f + energy * 0.11f);
+            float haloAmp = waveAmp * 1.28f;
+            for (int i = 0; i < VIZ_WAVE_POINTS; i++) {
+                float u = i / (float) (VIZ_WAVE_POINTS - 1);
+                float env = (float) Math.sin(u * Math.PI);
+                float x = sidePad * 0.5f + (w - sidePad) * u;
+                float sample = wave[i];
+                float ripple = (float) Math.sin(u * 12.566f - phase * 1.4f) * (0.08f + energy * 0.22f);
+                float y = cy + (sample + ripple) * waveAmp * env;
+                float hy = cy + (-sample * 0.75f + (float) Math.cos(u * 9.42f + phase) * (0.10f + energy * 0.18f))
+                    * haloAmp * env;
+                if (i == 0) {
+                    wavePath.moveTo(x, y);
+                    haloWavePath.moveTo(x, hy);
+                } else {
+                    wavePath.lineTo(x, y);
+                    haloWavePath.lineTo(x, hy);
                 }
-                vizPaint.setStyle(Paint.Style.STROKE);
-                vizPaint.setStrokeCap(Paint.Cap.ROUND);
-                vizPaint.setStrokeJoin(Paint.Join.ROUND);
-                vizPaint.setStrokeWidth(dp(4));
-                vizPaint.setColor(Color.argb(Math.min(130, Math.round((44 + energy * 75) * alphaScale)), 255, 113, 139));
-                canvas.drawPath(haloWavePath, vizPaint);
-
-                vizPaint.setStrokeWidth(dp(2));
-                vizPaint.setColor(Color.argb(Math.min(245, Math.round((145 + energy * 100) * alphaScale)), 255, 224, 234));
-                canvas.drawPath(wavePath, vizPaint);
-                vizPaint.setStyle(Paint.Style.FILL);
             }
-        }
+            vizPaint.setStyle(Paint.Style.STROKE);
+            vizPaint.setStrokeCap(Paint.Cap.ROUND);
+            vizPaint.setStrokeJoin(Paint.Join.ROUND);
+            vizPaint.setStrokeWidth(dp(4));
+            vizPaint.setColor(Color.argb(Math.min(130, Math.round(44 + energy * 75)), 255, 113, 139));
+            canvas.drawPath(haloWavePath, vizPaint);
 
-        private float bandAverage(int from, int to) {
-            if (to <= from) return 0f;
-            float sum = 0f;
-            for (int i = from; i < to && i < VIZ_BARS; i++) sum += spectrum[i];
-            return sum / (to - from);
+            vizPaint.setStrokeWidth(dp(2));
+            vizPaint.setColor(Color.argb(Math.min(245, Math.round(145 + energy * 100)), 255, 224, 234));
+            canvas.drawPath(wavePath, vizPaint);
+            vizPaint.setStyle(Paint.Style.FILL);
         }
     }
 
