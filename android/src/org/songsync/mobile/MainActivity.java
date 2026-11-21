@@ -117,6 +117,7 @@ public final class MainActivity extends Activity {
     private URI onlineCoverUri;
     private String selectedTitle = "";
     private String selectedArtist = "";
+    private String selectedAlbum = "";
     private int selectedDurationMs;
     private File downloaded;
     private volatile OnlineService.Track cachedDownloadedTrack;
@@ -143,6 +144,7 @@ public final class MainActivity extends Activity {
     private volatile String trackLabel = NO_RECORDING;
     private TextView playerTitle;
     private TextView playerArtist;
+    private TextView playerAlbum;
     private TextView status;
     private TextView position;
     private TextView remaining;
@@ -714,6 +716,11 @@ public final class MainActivity extends Activity {
         playerArtist.setEllipsize(TextUtils.TruncateAt.END);
         playerArtist.setVisibility(View.GONE);
         mobile.append(trackLabels, playerArtist, 2);
+        playerAlbum = mobile.caption("", 13, 0xb5ffffff);
+        playerAlbum.setMaxLines(1);
+        playerAlbum.setEllipsize(TextUtils.TruncateAt.END);
+        playerAlbum.setVisibility(View.GONE);
+        mobile.append(trackLabels, playerAlbum, 2);
         track.addView(trackLabels, new LinearLayout.LayoutParams(0, -2, 1));
 
         playerMore = mobile.actionButton("More options", Action.MORE, 23, false, this::showPlayerMenu);
@@ -1027,16 +1034,21 @@ public final class MainActivity extends Activity {
         CharSequence message = status.getText();
         String title = trackLabel;
         String artist = "";
+        String albumLine = "";
         if (selected != null && downloaded == null && title.equals(selectedRecordingName)) {
             if (!selectedTitle.isEmpty()) title = selectedTitle;
             artist = selectedArtist;
+            albumLine = selectedAlbum;
         } else if (foundTrack != null && title.equals(foundTrack.displayName())) {
             title = foundTrack.title;
             artist = foundTrack.artist;
+            albumLine = foundTrack.albumAndYear();
         }
         setTextIfChanged(playerTitle, title);
         setTextIfChanged(playerArtist, artist);
         playerArtist.setVisibility(artist.isEmpty() ? View.GONE : View.VISIBLE);
+        setTextIfChanged(playerAlbum, albumLine);
+        playerAlbum.setVisibility(albumLine.isEmpty() ? View.GONE : View.VISIBLE);
         setTextIfChanged(identifyStatus, message);
         homeActivity.setVisibility(TextUtils.equals(message, PLAYER_IDLE)
             && onlineResult.getVisibility() != View.VISIBLE ? View.GONE : View.VISIBLE);
@@ -1107,6 +1119,7 @@ public final class MainActivity extends Activity {
         selectedCover = null;
         selectedTitle = "";
         selectedArtist = "";
+        selectedAlbum = "";
         selectedDurationMs = 0;
         showTrackLabel(title);
     }
@@ -1394,7 +1407,7 @@ public final class MainActivity extends Activity {
                 } else if (foundTrack != null) {
                     fetchLyricsAsync(
                         "track:" + foundTrack.key + ":" + foundTrack.title,
-                        foundTrack.title, foundTrack.artist, 0, foundTrack.fallbackLyrics);
+                        foundTrack.title, foundTrack.artist, foundTrack.album, 0, foundTrack.fallbackLyrics);
                 }
             }
             renderLyricsNow();
@@ -1404,6 +1417,12 @@ public final class MainActivity extends Activity {
 
     private void fetchLyricsAsync(
         String requestKey, String title, String artist, int durationSec, String fallbackPlain
+    ) {
+        fetchLyricsAsync(requestKey, title, artist, "", durationSec, fallbackPlain);
+    }
+
+    private void fetchLyricsAsync(
+        String requestKey, String title, String artist, String album, int durationSec, String fallbackPlain
     ) {
         if (title == null || title.trim().isEmpty()) return;
         lyricsRequestKey = requestKey;
@@ -1421,13 +1440,14 @@ public final class MainActivity extends Activity {
         lyricsStatusText = "loading";
         ui.post(this::renderLyricsNow);
         Thread t = new Thread(() -> {
-            LyricsService.Lyrics fetched = LyricsService.fetch(
-                title, artist, durationSec, fallbackPlain, () -> requestKey.equals(lyricsRequestKey));
+            LyricsService.FetchResult result = LyricsService.fetchDetailed(
+                title, artist, album, durationSec, fallbackPlain, () -> requestKey.equals(lyricsRequestKey));
+            LyricsService.Lyrics fetched = result.lyrics;
             logLyricsLoaded(requestKey, title, artist, durationSec, fetched);
             ui.post(() -> {
                 if (!requestKey.equals(lyricsRequestKey)) return;
                 activeLyrics = fetched;
-                lyricsStatusText = fetched != null ? "ready" : "none";
+                lyricsStatusText = fetched != null ? "ready" : (result.scriptMismatch ? "mismatch" : "none");
                 renderLyricsNow();
             });
             if (fetched != null && LyricsService.shouldOfferEnglishSubtitles(fetched)
@@ -1464,6 +1484,8 @@ public final class MainActivity extends Activity {
         Thread t = new Thread(() -> {
             String metaTitle = "";
             String metaArtist = "";
+            String metaAlbum = "";
+            String metaYear = "";
             int durationSec = 0;
             int durationMs = 0;
             Bitmap cover = null;
@@ -1473,9 +1495,13 @@ public final class MainActivity extends Activity {
                 cover = readCover(retriever.getEmbeddedPicture());
                 String tVal = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE);
                 String aVal = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST);
+                String albVal = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM);
+                String yVal = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_YEAR);
                 String dVal = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
                 if (tVal != null) metaTitle = tVal.trim();
                 if (aVal != null) metaArtist = aVal.trim();
+                if (albVal != null) metaAlbum = albVal.trim();
+                if (yVal != null) metaYear = yVal.trim();
                 if (dVal != null) {
                     durationMs = (int) Math.max(0L, Math.min(Integer.MAX_VALUE, Long.parseLong(dVal)));
                     durationSec = (int) Math.round(durationMs / 1000.0);
@@ -1496,25 +1522,31 @@ public final class MainActivity extends Activity {
             Bitmap recordingCover = cover;
             String recordingTitle = metaTitle;
             String recordingArtist = metaArtist;
+            String recordingAlbum = !metaAlbum.isEmpty() && !metaYear.isEmpty() && !metaAlbum.contains(metaYear)
+                ? metaAlbum + " · " + metaYear
+                : (!metaAlbum.isEmpty() ? metaAlbum : metaYear);
+            String plainAlbum = metaAlbum;
             int recordingDuration = durationMs;
             ui.post(() -> {
                 if (!isDestroyed() && file.equals(selected) && key.equals(lyricsRequestKey)) {
                     selectedCover = recordingCover;
                     selectedTitle = recordingTitle;
                     selectedArtist = recordingArtist;
+                    selectedAlbum = recordingAlbum;
                     selectedDurationMs = recordingDuration;
                     if (!started && trackLabel.equals(selectedRecordingName)) resetDisplayedTime();
                     refreshPlayerArtwork();
                     refreshUiStatus();
                 }
             });
-            LyricsService.Lyrics fetched = LyricsService.fetch(
-                metaTitle, metaArtist, durationSec, "", () -> key.equals(lyricsRequestKey));
+            LyricsService.FetchResult result = LyricsService.fetchDetailed(
+                metaTitle, metaArtist, plainAlbum, durationSec, "", () -> key.equals(lyricsRequestKey));
+            LyricsService.Lyrics fetched = result.lyrics;
             logLyricsLoaded(key, metaTitle, metaArtist, durationSec, fetched);
             ui.post(() -> {
                 if (!key.equals(lyricsRequestKey)) return;
                 activeLyrics = fetched;
-                lyricsStatusText = fetched != null ? "ready" : "none";
+                lyricsStatusText = fetched != null ? "ready" : (result.scriptMismatch ? "mismatch" : "none");
                 renderLyricsNow();
             });
             if (fetched != null && LyricsService.shouldOfferEnglishSubtitles(fetched)
@@ -1592,7 +1624,7 @@ public final class MainActivity extends Activity {
                     lyricsStudioRefetchKey = refetchToken;
                     fetchLyricsAsync(
                         "track:" + foundTrack.key + ":" + foundTrack.title + ":studio" + studioDurSec,
-                        foundTrack.title, foundTrack.artist, studioDurSec, foundTrack.fallbackLyrics);
+                        foundTrack.title, foundTrack.artist, foundTrack.album, studioDurSec, foundTrack.fallbackLyrics);
                     return;
                 }
             }
@@ -1614,11 +1646,16 @@ public final class MainActivity extends Activity {
             return;
         }
         if (lyrics == null) {
-            setTextIfChanged(lyricsHeader, foundTrack == null && selected == null ? "Lyrics" : "No lyrics found");
+            boolean mismatch = "mismatch".equals(lyricsStatusText);
+            setTextIfChanged(lyricsHeader, foundTrack == null && selected == null
+                ? "Lyrics"
+                : (mismatch ? "No lyrics matching this recording" : "No lyrics found"));
             setLyricLines(
                 foundTrack == null && selected == null
                     ? "Choose or identify a song to load lyrics."
-                    : "Synced or plain lyrics weren’t found for this track.",
+                    : (mismatch
+                        ? "Available lyrics didn’t match this recording’s language or script."
+                        : "Synced or plain lyrics weren’t found for this track."),
                 "", null, "", "");
             lyricsPlainScroll.setVisibility(View.GONE);
             return;
@@ -2811,7 +2848,7 @@ public final class MainActivity extends Activity {
                 });
                 fetchLyricsAsync(
                     "track:" + discovered.key + ":" + discovered.title,
-                    discovered.title, discovered.artist, 0, discovered.fallbackLyrics);
+                    discovered.title, discovered.artist, discovered.album, 0, discovered.fallbackLyrics);
                 if (sameCached) {
                     PreCapture handedToClaim = active.preCapture;
                     if (handedToClaim != null) {
@@ -3168,7 +3205,7 @@ public final class MainActivity extends Activity {
         int searchDurSec = durationMs > 0 ? Math.max(0, (int) Math.round(durationMs / 1000.0)) : 0;
         fetchLyricsAsync(
             "track:" + picked.key + ":" + picked.title + ":" + searchDurSec,
-            picked.title, picked.artist, searchDurSec, picked.fallbackLyrics);
+            picked.title, picked.artist, picked.album, searchDurSec, picked.fallbackLyrics);
         if (sameCached) {
             downloaded = cachedFile;
             showRecording(Uri.fromFile(cachedFile), picked.displayName());
@@ -3884,7 +3921,7 @@ public final class MainActivity extends Activity {
                         && needsExactDurationRefetch && !"loading".equals(lyricsStatusText)) {
                         fetchLyricsAsync(
                             "track:" + track.key + ":" + track.title + ":studio" + durSec,
-                            track.title, track.artist, durSec, track.fallbackLyrics);
+                            track.title, track.artist, track.album, durSec, track.fallbackLyrics);
                     }
                 } catch (Throwable error) {
                     prepareError.set(error);

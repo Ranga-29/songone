@@ -14,6 +14,7 @@ public final class LyricsServiceTest {
         testRejectsMismatchedLanguageAndScriptLyricsForTamilTracks();
         testDurationVerificationAndStatusLabels();
         testWordHighlightingAndForeignSubtitleDetection();
+        testAlbumBonusAndScriptMismatchReporting();
         System.out.println("LyricsServiceTest: ok");
     }
 
@@ -127,6 +128,40 @@ public final class LyricsServiceTest {
                 "முன்பே வா"
         );
         assertTrue(pickedInitials == arRahmanMatch, "merged initials artist + Tamil script match should pass");
+    }
+
+    private static void testAlbumBonusAndScriptMismatchReporting() {
+        LyricsService.Candidate wrongAlbum = new LyricsService.Candidate(
+                "One", "U2", 276, false,
+                "Is it getting better", "[00:12.00]Is it getting better", "Live Collection"
+        );
+        LyricsService.Candidate exactAlbum = new LyricsService.Candidate(
+                "One", "U2", 276, false,
+                "Is it getting better", "[00:12.00]Is it getting better", "Achtung Baby"
+        );
+        LyricsService.Candidate winner = LyricsService.pickBestCandidate(
+                Arrays.asList(wrongAlbum, exactAlbum),
+                "One", "U2", "Achtung Baby", 276, ""
+        );
+        assertTrue(winner == exactAlbum, "albumName tie-breaker bonus (+6) must pick matching album recording");
+
+        LyricsService.Candidate mismatchOnly = new LyricsService.Candidate(
+                "Kaavaalaa", "Anirudh Ravichander", 190, false,
+                "كلمات أغنية عربية طويلة لا علاقة لها بالأغنية العربية",
+                "[00:05.00]كلمات أغنية عربية طويلة جداً"
+        );
+        assertTrue(
+                LyricsService.hadOnlyScriptMismatch(
+                        Collections.singletonList(mismatchOnly),
+                        "Kaavaalaa", "Anirudh Ravichander", "காவாலா"),
+                "candidates rejected strictly by script compatibility must flag scriptMismatch"
+        );
+        assertTrue(
+                LyricsService.rankCandidates(
+                        Collections.singletonList(mismatchOnly),
+                        "Kaavaalaa", "Anirudh Ravichander", "", 190, "காவாலா").isEmpty(),
+                "script-incompatible lyrics must not be returned"
+        );
     }
 
     private static void testDurationVerificationAndStatusLabels() {

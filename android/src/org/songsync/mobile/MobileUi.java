@@ -1007,6 +1007,10 @@ final class MobileUi {
         private final Paint vizPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Rect source = new Rect();
         private final Rect target = new Rect();
+        private final Rect blurSource = new Rect();
+        private final Rect blurTarget = new Rect();
+        private final Path artClip = new Path();
+        private final RectF artRect = new RectF();
         private final RectF barRect = new RectF();
         private final Path wavePath = new Path();
         private final Path haloWavePath = new Path();
@@ -1015,6 +1019,7 @@ final class MobileUi {
         private float energy;
         private float phase;
         private Bitmap cover;
+        private Bitmap blurredCover;
         private int tone = PLAYER_TOP;
         private LinearGradient fade;
         private int lyricsShade;
@@ -1049,9 +1054,30 @@ final class MobileUi {
 
         void setCover(Bitmap cover) {
             this.cover = cover;
+            this.blurredCover = makeBlurredBackdrop(cover);
             tone = cover == null ? PLAYER_TOP : artworkTone(cover);
             updateBounds(getWidth(), getHeight());
             invalidate();
+        }
+
+        private Bitmap makeBlurredBackdrop(Bitmap src) {
+            if (src == null || src.getWidth() <= 0 || src.getHeight() <= 0) return null;
+            try {
+                int maxDim = Math.max(src.getWidth(), src.getHeight());
+                int w = Math.max(8, Math.min(24, Math.round(24f * src.getWidth() / maxDim)));
+                int h = Math.max(8, Math.min(24, Math.round(24f * src.getHeight() / maxDim)));
+                Bitmap small = Bitmap.createScaledBitmap(src, w, h, true);
+                Bitmap softer = Bitmap.createScaledBitmap(small, Math.max(6, w / 2), Math.max(6, h / 2), true);
+                if (softer != small) {
+                    Bitmap smooth = Bitmap.createScaledBitmap(softer, w, h, true);
+                    if (softer != src) softer.recycle();
+                    if (small != src && small != smooth) small.recycle();
+                    return smooth;
+                }
+                return small;
+            } catch (RuntimeException ignored) {
+                return null;
+            }
         }
 
         void clearVisualizer() {
@@ -1098,28 +1124,55 @@ final class MobileUi {
             fade = new LinearGradient(0, 0, 0, height,
                 new int[] {0x880f0c12, 0x220f0c12, 0x550f0c12, tone, bottom},
                 new float[] {0f, 0.13f, 0.33f, 0.64f, 1f}, Shader.TileMode.CLAMP);
-            target.set(0, 0, width, imageHeight);
+            blurTarget.set(0, 0, width, imageHeight);
+            target.setEmpty();
+            artClip.reset();
             if (cover == null) return;
-            float scale = Math.max(width / (float) cover.getWidth(), imageHeight / (float) cover.getHeight());
-            int cropWidth = Math.max(1, Math.round(width / scale));
-            int cropHeight = Math.max(1, Math.round(imageHeight / scale));
-            int left = (cover.getWidth() - cropWidth) / 2;
-            int top = (cover.getHeight() - cropHeight) / 2;
-            source.set(left, top, left + cropWidth, top + cropHeight);
+            if (blurredCover != null && blurredCover.getWidth() > 0 && blurredCover.getHeight() > 0) {
+                float bgScale = Math.max(
+                    width / (float) blurredCover.getWidth(),
+                    imageHeight / (float) blurredCover.getHeight());
+                int cropW = Math.max(1, Math.min(blurredCover.getWidth(), Math.round(width / bgScale)));
+                int cropH = Math.max(1, Math.min(blurredCover.getHeight(), Math.round(imageHeight / bgScale)));
+                int bgLeft = (blurredCover.getWidth() - cropW) / 2;
+                int bgTop = (blurredCover.getHeight() - cropH) / 2;
+                blurSource.set(bgLeft, bgTop, bgLeft + cropW, bgTop + cropH);
+            }
+            int topPad = Math.min(dp(64), imageHeight / 4);
+            int availW = Math.max(dp(96), width - dp(48));
+            int availH = Math.max(dp(96), imageHeight - topPad - dp(14));
+            int squareSide = Math.max(1, Math.min(availW, availH));
+            float fgScale = Math.min(squareSide / (float) cover.getWidth(), squareSide / (float) cover.getHeight());
+            int drawW = Math.max(1, Math.round(cover.getWidth() * fgScale));
+            int drawH = Math.max(1, Math.round(cover.getHeight() * fgScale));
+            int fgLeft = Math.round((width - drawW) * 0.5f);
+            int fgTop = topPad + Math.round((availH - drawH) * 0.5f);
+            source.set(0, 0, cover.getWidth(), cover.getHeight());
+            target.set(fgLeft, fgTop, fgLeft + drawW, fgTop + drawH);
+            artRect.set(target);
+            artClip.addRoundRect(artRect, dp(14), dp(14), Path.Direction.CW);
         }
 
         @Override
         protected void onDraw(Canvas canvas) {
             canvas.drawColor(tone);
-            if (cover != null) {
-                canvas.drawBitmap(cover, source, target, paint);
-            } else if (lyricsShade == 0) {
+            if (cover != null && blurredCover != null && !blurSource.isEmpty()) {
+                paint.setAlpha(135);
+                canvas.drawBitmap(blurredCover, blurSource, blurTarget, paint);
+                paint.setAlpha(255);
+            } else if (cover == null && lyricsShade == 0) {
                 drawAudioVisualizer(canvas, getWidth(), getHeight());
             }
             paint.setShader(fade);
             canvas.drawRect(0, 0, getWidth(), getHeight(), paint);
             paint.setShader(null);
             paint.setColor(Color.WHITE);
+            if (cover != null && !target.isEmpty() && lyricsShade < 220) {
+                int save = canvas.save();
+                canvas.clipPath(artClip);
+                canvas.drawBitmap(cover, source, target, paint);
+                canvas.restoreToCount(save);
+            }
             if (lyricsShade > 0) canvas.drawColor(Color.argb(lyricsShade, 16, 13, 19));
         }
 

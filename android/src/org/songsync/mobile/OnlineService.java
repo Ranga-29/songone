@@ -40,30 +40,61 @@ final class OnlineService {
         final String video;
         final String fallbackLyrics;
         final URI artwork;
+        final String album;
+        final String released;
 
         Track(String title, String artist, String key, String video) {
-            this(title, artist, key, video, "", null);
+            this(title, artist, key, video, "", null, "", "");
         }
 
         Track(String title, String artist, String key, String video, String fallbackLyrics) {
-            this(title, artist, key, video, fallbackLyrics, null);
+            this(title, artist, key, video, fallbackLyrics, null, "", "");
         }
 
         Track(String title, String artist, String key, String video, String fallbackLyrics, URI artwork) {
+            this(title, artist, key, video, fallbackLyrics, artwork, "", "");
+        }
+
+        Track(
+            String title,
+            String artist,
+            String key,
+            String video,
+            String fallbackLyrics,
+            URI artwork,
+            String album,
+            String released
+        ) {
             this.title = title;
             this.artist = artist;
             this.key = key;
             this.video = video;
             this.fallbackLyrics = fallbackLyrics == null ? "" : fallbackLyrics;
             this.artwork = artwork;
+            this.album = album == null ? "" : album.trim();
+            this.released = released == null ? "" : released.trim();
         }
 
         Track withVideo(String link) {
-            return new Track(title, artist, key, link, fallbackLyrics, artwork);
+            return new Track(title, artist, key, link, fallbackLyrics, artwork, album, released);
         }
 
         String displayName() {
             return artist.isEmpty() ? title : title + " · " + artist;
+        }
+
+        String releasedYear() {
+            if (released.isEmpty()) return "";
+            java.util.regex.Matcher ym = Pattern.compile("\\b((?:19|20)\\d{2})\\b").matcher(released);
+            return ym.find() ? ym.group(1) : released;
+        }
+
+        String albumAndYear() {
+            String yr = releasedYear();
+            if (!album.isEmpty() && !yr.isEmpty() && !album.contains(yr)) {
+                return album + " · " + yr;
+            }
+            return !album.isEmpty() ? album : yr;
         }
 
         boolean sameSong(Track other) {
@@ -152,7 +183,8 @@ final class OnlineService {
             URI artwork = rawArtwork.isEmpty() ? null : artworkUri(rawArtwork);
             Track parsed = new Track(
                 title, artist, track.optString("key"), extractDirectVideo(track),
-                extractFallbackLyrics(track), artwork);
+                extractFallbackLyrics(track), artwork,
+                extractMetadataValue(track, "Album"), extractMetadataValue(track, "Released"));
             boolean confident = isConfidentMatch(sampleMs, matchCount, timeSkew, freqSkew);
             return new Recognition(parsed, matchCount, timeSkew, freqSkew, confident, offsetSeconds);
         } catch (JSONException error) {
@@ -187,6 +219,26 @@ final class OnlineService {
             }
         }
         return null;
+    }
+
+    static String extractMetadataValue(JSONObject track, String metadataTitle) {
+        if (track == null || metadataTitle == null) return "";
+        JSONArray sections = track.optJSONArray("sections");
+        if (sections == null) return "";
+        for (int i = 0; i < sections.length(); i++) {
+            JSONObject section = sections.optJSONObject(i);
+            if (section == null || !"SONG".equals(section.optString("type"))) continue;
+            JSONArray meta = section.optJSONArray("metadata");
+            if (meta == null) continue;
+            for (int j = 0; j < meta.length(); j++) {
+                JSONObject item = meta.optJSONObject(j);
+                if (item != null && metadataTitle.equalsIgnoreCase(item.optString("title").trim())) {
+                    String text = item.optString("text", "").trim();
+                    if (!text.isEmpty()) return text;
+                }
+            }
+        }
+        return "";
     }
 
     static String extractFallbackLyrics(JSONObject track) {
@@ -464,8 +516,10 @@ final class OnlineService {
                 if (!seen.add(dedupKey)) continue;
                 String trackId = String.valueOf(item.optLong("trackId", i + 1L));
                 URI artwork = artworkUri(item.optString("artworkUrl100"));
-                Track track = new Track(title, artist, "itunes:" + trackId, null, "", artwork);
-                out.add(new SearchResult(track, item.optString("collectionName"), item.optInt("trackTimeMillis", 0)));
+                String album = item.optString("collectionName").trim();
+                String released = item.optString("releaseDate").trim();
+                Track track = new Track(title, artist, "itunes:" + trackId, null, "", artwork, album, released);
+                out.add(new SearchResult(track, album, item.optInt("trackTimeMillis", 0)));
             }
             return out;
         } catch (JSONException error) {
