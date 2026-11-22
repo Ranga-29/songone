@@ -233,6 +233,7 @@ public final class MainActivity extends Activity {
     private String lastLyricBackwardDesc = "";
     private Button lyricsAltToggle;
     private Button lyricsDiagToggle;
+    private ScrollView lyricsDiagScroll;
     private TextView lyricsDiagView;
     private boolean lyricsDiagOpen;
     private int activeLyricsAltIndex;
@@ -261,6 +262,8 @@ public final class MainActivity extends Activity {
     private TextView logStatus;
     private TextView settingsLogStatus;
     private SyncLog syncLog;
+    private LyricsDiagStore lyricsDiagStore;
+    private volatile List<LyricsDiagStore.Entry> lyricsDiagEntries = Collections.emptyList();
     private String versionName;
     private TextView onlineResult;
     private Button openVideo;
@@ -642,6 +645,8 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         syncLog = new SyncLog(getFilesDir());
+        lyricsDiagStore = new LyricsDiagStore(getFilesDir());
+        lyricsDiagEntries = lyricsDiagStore.loadNewestFirst();
         try {
             versionName = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (PackageManager.NameNotFoundException ignored) {
@@ -1012,12 +1017,32 @@ public final class MainActivity extends Activity {
         headerRow.addView(lyricsSubtitleToggle, new LinearLayout.LayoutParams(-2, -2));
         mobile.append(lyricsCard, headerRow, 0);
 
+        lyricsDiagScroll = new ScrollView(this) {
+            @Override
+            protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+                int maxH = mobile.dp(170);
+                int hMode = View.MeasureSpec.getMode(heightMeasureSpec);
+                int hSize = View.MeasureSpec.getSize(heightMeasureSpec);
+                int capped = (hMode == View.MeasureSpec.UNSPECIFIED || hSize > maxH)
+                    ? View.MeasureSpec.makeMeasureSpec(maxH, View.MeasureSpec.AT_MOST)
+                    : heightMeasureSpec;
+                super.onMeasure(widthMeasureSpec, capped);
+            }
+        };
+        lyricsDiagScroll.setNestedScrollingEnabled(true);
+        lyricsDiagScroll.setOnTouchListener((v, event) -> {
+            if (v.canScrollVertically(1) || v.canScrollVertically(-1)) {
+                v.getParent().requestDisallowInterceptTouchEvent(true);
+            }
+            return false;
+        });
+        lyricsDiagScroll.setVisibility(View.GONE);
         lyricsDiagView = mobile.caption("", 11, 0xffe4dce6);
         lyricsDiagView.setTypeface(Typeface.MONOSPACE);
         lyricsDiagView.setBackground(mobile.surface(0x66000000, 0x33ffffff, 10));
         lyricsDiagView.setPadding(mobile.dp(10), mobile.dp(7), mobile.dp(10), mobile.dp(7));
-        lyricsDiagView.setVisibility(View.GONE);
-        mobile.append(lyricsCard, lyricsDiagView, 6);
+        lyricsDiagScroll.addView(lyricsDiagView, new FrameLayout.LayoutParams(-1, -2));
+        mobile.append(lyricsCard, lyricsDiagScroll, 6);
 
         lyricRows = mobile.column();
         mobile.append(lyricsCard, lyricRows, 8);
@@ -1155,7 +1180,7 @@ public final class MainActivity extends Activity {
         mobile.section(content, "Diagnostics", 20);
         LinearLayout diagnostics = mobile.panel();
         exportLog = mobile.button("Export sync log", false, this::pickLogDestination);
-        exportLog.setEnabled(syncLog.hasMarks());
+        exportLog.setEnabled(hasExportableLogs());
         Button historyBtn = mobile.button("View recognition history", false, this::showHistoryDialog);
         devToggle = mobile.toggleSwitch("Developer mode", devMode, this::setDevMode);
         devClear = mobile.button("Clear logs", false, this::clearDevLogs);
@@ -1849,6 +1874,7 @@ public final class MainActivity extends Activity {
                 lyricsAutoShiftMs = 0;
                 lyricsAutoShiftSessionId = -1L;
                 lyricsAutoShiftTarget = null;
+                recordLyricsDiagEntry(session, pcmPlayer, aligned);
                 renderLyricsNow();
             });
             if (switchedAlt && LyricsService.shouldOfferEnglishSubtitles(aligned)
@@ -2174,6 +2200,7 @@ public final class MainActivity extends Activity {
                 } catch (IOException ignored) {
                 }
             });
+            recordLyricsDiagEntry(active, player, fetched);
         } catch (JSONException ignored) {
         }
     }
@@ -2218,6 +2245,7 @@ public final class MainActivity extends Activity {
             });
         } catch (JSONException ignored) {
         }
+        recordLyricsDiagEntry(active, pcmPlayer, rawPicked);
         renderLyricsNow();
         if (active != null && !rawPicked.instrumental) {
             Thread t = new Thread(() -> {
@@ -2230,6 +2258,7 @@ public final class MainActivity extends Activity {
                     if (!reqKey.equals(lyricsRequestKey) || activeLyricsAltIndex != nextIdx) return;
                     activeLyrics = aligned;
                     displayedLyrics = null;
+                    recordLyricsDiagEntry(session, pcmPlayer, aligned);
                     renderLyricsNow();
                 });
                 if (LyricsService.shouldOfferEnglishSubtitles(aligned) && reqKey.equals(lyricsRequestKey)) {
@@ -2275,12 +2304,12 @@ public final class MainActivity extends Activity {
         if (lyricsDiagToggle != null) {
             setTextIfChanged(lyricsDiagToggle, showDiag ? "Diag ▾" : "Diag");
         }
-        if (lyricsDiagView == null) return;
+        if (lyricsDiagView == null || lyricsDiagScroll == null) return;
         if (!showDiag) {
-            lyricsDiagView.setVisibility(View.GONE);
+            lyricsDiagScroll.setVisibility(View.GONE);
             return;
         }
-        lyricsDiagView.setVisibility(View.VISIBLE);
+        lyricsDiagScroll.setVisibility(View.VISIBLE);
         String src = posIsAudioTimeline ? "player" : "shazam_est";
         String st = active != null ? active.syncTracker.state.name() : "IDLE";
         float spd = activePlayer != null ? activePlayer.currentSpeed : 1f;
@@ -2321,7 +2350,67 @@ public final class MainActivity extends Activity {
             "align=%s | shz=%s pre=%+dms hq=%+.1fms | bwd=%d%s",
             alignStr, shz, preShift, hqOff, lyricBackwardJumps,
             lastLyricBackwardDesc.isEmpty() ? "" : (" [" + lastLyricBackwardDesc + "]")));
+        List<LyricsDiagStore.Entry> prevEntries = new ArrayList<>();
+        long activeSid = active != null ? active.sessionId : -1L;
+        for (LyricsDiagStore.Entry e : lyricsDiagEntries) {
+            if (activeSid > 0L && e.sessionId == activeSid) continue;
+            prevEntries.add(e);
+        }
+        if (!prevEntries.isEmpty()) {
+            sb.append("\n\nPrevious songs (").append(prevEntries.size()).append("):");
+            for (LyricsDiagStore.Entry e : prevEntries) {
+                sb.append('\n').append(e.formatSummary());
+            }
+        }
         setTextIfChanged(lyricsDiagView, sb.toString());
+    }
+
+    private boolean hasExportableLogs() {
+        return (syncLog != null && syncLog.hasMarks()) || !lyricsDiagEntries.isEmpty();
+    }
+
+    private void recordLyricsDiagEntry(Session active, PcmPlayer player, LyricsService.Lyrics lyrics) {
+        if (lyricsDiagStore == null || active == null || active.sessionId <= 0L) return;
+        String track = !active.trackLabel.isEmpty()
+            ? active.trackLabel
+            : (trackLabel != null ? trackLabel : "");
+        if (track.isEmpty() && lyrics != null && !lyrics.title.isEmpty()) {
+            track = lyrics.artist.isEmpty() ? lyrics.title : (lyrics.artist + " - " + lyrics.title);
+        }
+        int audioDurMs = (started && player != null)
+            ? player.durationMs()
+            : (active.decoded != null ? active.decoded.durationMs()
+                : (player != null ? player.durationMs() : selectedDurationMs));
+        LyricsDiagStore.Entry entry = new LyricsDiagStore.Entry(
+            active.sessionId,
+            System.currentTimeMillis(),
+            track,
+            lyrics != null ? lyrics.source : "",
+            audioDurMs,
+            lyrics != null ? lyrics.durationSec : 0,
+            lyrics != null ? lyrics.synced.size() : 0,
+            lyrics != null && lyrics.acousticallyAligned,
+            lyrics != null ? lyrics.alignedShiftMs : 0,
+            lyrics != null ? lyrics.alignedTempoScale : 1.0,
+            lyrics != null ? lyrics.alignedConfidence : 0.0,
+            active.shazamOffsetSec,
+            active.hasPreVerifiedIntroShift ? active.preVerifiedIntroShiftMs : 0,
+            activeLyricsAltIndex,
+            lyrics != null ? lyrics.alternates.size() : 0,
+            lyricBackwardJumps,
+            lastLyricBackwardDesc,
+            active.syncTracker != null ? active.syncTracker.state.name() : ""
+        );
+        logWriter.execute(() -> {
+            List<LyricsDiagStore.Entry> updated = lyricsDiagStore.upsert(entry);
+            ui.post(() -> {
+                lyricsDiagEntries = updated;
+                if (!isDestroyed()) {
+                    if (session == null && exportLog != null) exportLog.setEnabled(hasExportableLogs());
+                    if (lyricsDiagOpen || devMode) renderLyricsNow();
+                }
+            });
+        });
     }
 
     private static String formatMsClock(int ms) {
@@ -2352,6 +2441,7 @@ public final class MainActivity extends Activity {
             lyricBackwardJumps++;
             lastLyricBackwardDesc = lastLoggedLyricIdx + "->" + idx
                 + " (" + (effectivePosMs - lastLoggedLyricEffPosMs) + "ms)";
+            recordLyricsDiagEntry(active, activePlayer, lyrics);
         }
         if (!reqChanged && !isBackward
             && idx == lastLoggedLyricIdx
@@ -2622,6 +2712,7 @@ public final class MainActivity extends Activity {
             try (OutputStream output = getContentResolver().openOutputStream(destination)) {
                 if (output == null) throw new IOException("No output stream");
                 syncLog.export(output);
+                lyricsDiagStore.export(output);
             } catch (IOException | RuntimeException error) {
                 ui.post(() -> showLogStatus("Couldn’t export the sync log."));
                 return;
@@ -2658,9 +2749,12 @@ public final class MainActivity extends Activity {
                 }
                 logWriter.execute(() -> {
                     syncLog.clear();
+                    lyricsDiagStore.clear();
                     ui.post(() -> {
-                        if (session == null) exportLog.setEnabled(syncLog.hasMarks());
+                        lyricsDiagEntries = Collections.emptyList();
+                        if (session == null) exportLog.setEnabled(hasExportableLogs());
                         refreshDevUi();
+                        renderLyricsNow();
                         showLogStatus("Logs cleared.");
                     });
                 });
@@ -6451,12 +6545,13 @@ public final class MainActivity extends Activity {
                         } catch (IOException ignored) {
                         }
                         ui.post(() -> {
-                            if (session == null) exportLog.setEnabled(syncLog.hasMarks());
+                            if (session == null) exportLog.setEnabled(hasExportableLogs());
                         });
                     });
                 } catch (JSONException ignored) {
                 }
             }
+            recordLyricsDiagEntry(previous, previousPlayer, activeLyrics);
             previous.decoded = null;
         }
         if (previousPlayer != null) {
@@ -6481,7 +6576,7 @@ public final class MainActivity extends Activity {
         pause.setText("Pause sync");
         pause.setEnabled(false);
         markIssue.setEnabled(false);
-        exportLog.setEnabled(syncLog.hasMarks());
+        exportLog.setEnabled(hasExportableLogs());
         lastNotifTitle = "";
         lastNotifStatus = "";
         PlaybackKeepAliveService.stopService(this);
