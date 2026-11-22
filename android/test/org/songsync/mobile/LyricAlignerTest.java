@@ -15,6 +15,7 @@ public final class LyricAlignerTest {
         testRespectsStrongAcousticIntroHintOverSkitIntroNoise();
         testOutroTrimmedTrackWithSmallHintDoesNotJumpBackAcrossIntro();
         testFastModeAlignsShiftedVocalsAccurately();
+        testPreservesFullLineCountAlternateAndAvoidsMatchingDurBarAlias();
         System.out.println("LyricAlignerTest: ok");
     }
 
@@ -266,6 +267,40 @@ public final class LyricAlignerTest {
         LyricsService.Lyrics aligned = LyricAligner.alignFast(lrc, feat, null);
         assertTrue(aligned.acousticallyAligned && Math.abs(aligned.alignedShiftMs - shiftMs) <= 400,
             "fast mode alignment should lock within +/-400ms of true +3200ms shift, got " + aligned.alignedShiftMs);
+    }
+
+    private static void testPreservesFullLineCountAlternateAndAvoidsMatchingDurBarAlias() {
+        // Periodic 5s vocal bursts spanning 45s matching both studio duration (45s) and 5s bar rhythm.
+        int[][] spans = {
+            {5000, 7200},
+            {10000, 12200},
+            {15000, 17200},
+            {20000, 22200},
+            {25000, 27200},
+            {30000, 32200},
+            {35000, 37200},
+            {40000, 42200},
+        };
+        float[] audio = synthSong(45000, spans, 0.015);
+        LyricAligner.VocalFeatures feat = LyricAligner.extractFeatures(audio);
+        LyricsService.Lyrics full = new LyricsService.Lyrics(
+            "Periodic", "Artist", 45, false,
+            LyricsService.parseLrc(
+                "[00:05.00]Line 1\n[00:10.00]Line 2\n[00:15.00]Line 3\n[00:20.00]Line 4\n"
+                    + "[00:25.00]Line 5\n[00:30.00]Line 6\n[00:35.00]Line 7\n[00:40.00]Line 8\n"),
+            "", "lrclib");
+        LyricsService.Lyrics sparseAlt = new LyricsService.Lyrics(
+            "Periodic", "Artist", 45, false,
+            LyricsService.parseLrc(
+                "[00:10.00]Only chorus 2\n[00:20.00]Only chorus 4\n[00:30.00]Only chorus 6\n"),
+            "", "lrclib");
+        LyricsService.Lyrics aligned = LyricAligner.align(
+            full.withAlternates(Arrays.asList(full, sparseAlt)), feat, null);
+        assertEqual(8, aligned.synced.size(),
+            "aligner must keep complete 8-line lyrics over incomplete 3-line sparse subset");
+        assertTrue(Math.abs(aligned.alignedShiftMs) <= 600,
+            "matching duration periodic song must stay anchored near 0ms instead of jumping +/-5s bar alias, got "
+                + aligned.alignedShiftMs);
     }
 
     private static void assertTrue(boolean cond, String message) {

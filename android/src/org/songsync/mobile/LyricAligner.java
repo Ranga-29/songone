@@ -361,6 +361,12 @@ final class LyricAligner {
             for (int i = 1; i < maxAlts; i++) {
                 LyricsService.Lyrics alt = lyrics.alternates.get(i);
                 if (alt == null || !alt.hasSynced()) continue;
+                boolean altComparableCount = alt.synced.size() >= Math.max(4, (int) Math.ceil(bestAlt.synced.size() * 0.80));
+                boolean altBetterDurFit = features.durationMs > 0
+                    && alt.durationSec > 0 && bestAlt.durationSec > 0
+                    && Math.abs(features.durationMs - alt.durationSec * 1000) + 4000
+                        < Math.abs(features.durationMs - bestAlt.durationSec * 1000);
+                if (!altComparableCount && !altBetterDurFit) continue;
                 GlobalFit altFit = findGlobalFit(alt, features, shazamHintAudioShiftMs, fastMode);
                 if (altFit.score > bestAltFit.score + 0.045) {
                     bestAlt = alt;
@@ -509,7 +515,12 @@ final class LyricAligner {
             maxShift = fastMode ? 22_000 : 30_000;
             if (audioDurMs > 0 && lrcDurMs > 0) {
                 int durDiff = audioDurMs - lrcDurMs;
-                if (durDiff > 4000) {
+                if (Math.abs(durDiff) <= 3500) {
+                    // Studio audio and studio LRC already match duration within 3.5s:
+                    // keep shift bounds tight so repeating chorus bars (~5s apart) cannot false-alias.
+                    minShift = -4_200;
+                    maxShift = 4_200;
+                } else if (durDiff > 4000) {
                     // Longer audio (e.g. MV with intro): expand positive search around durDiff.
                     maxShift = Math.max(maxShift, durDiff + (fastMode ? 10_000 : 15_000));
                 } else if (durDiff < -4000) {
@@ -607,7 +618,12 @@ final class LyricAligner {
         } else if (Math.abs(bestOffset) <= 600 && Math.abs(bestTempo - 1.0) < 1e-4) {
             accept = gainOverZero > 0.018;
         } else {
-            double requiredMargin = (hintMatches || durDiffHelps) ? 0.014 : 0.032;
+            boolean matchingDurBigShift = audioDurMs > 0 && lrcDurMs > 0
+                && Math.abs(audioDurMs - lrcDurMs) <= 3500
+                && shazamHintAudioShiftMs == null
+                && Math.abs(bestOffset) > 1500;
+            double requiredMargin = (hintMatches || durDiffHelps)
+                ? 0.014 : (matchingDurBigShift ? 0.042 : 0.032);
             accept = gainOverZero > requiredMargin;
         }
 

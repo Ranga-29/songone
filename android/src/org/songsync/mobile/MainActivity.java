@@ -1899,6 +1899,8 @@ public final class MainActivity extends Activity {
                 if (switchedAlt) activeLyricsTranslation = null;
                 displayedLyrics = null;
                 displayedLyricIndex = Integer.MIN_VALUE;
+                lastLoggedLyricEffPosMs = Integer.MIN_VALUE;
+                lastLoggedLyricAtNs = 0L;
                 lyricsAutoShiftMs = 0;
                 lyricsAutoShiftSessionId = -1L;
                 lyricsAutoShiftTarget = null;
@@ -2287,6 +2289,8 @@ public final class MainActivity extends Activity {
                     if (!reqKey.equals(lyricsRequestKey) || activeLyricsAltIndex != nextIdx) return;
                     activeLyrics = aligned;
                     displayedLyrics = null;
+                    lastLoggedLyricEffPosMs = Integer.MIN_VALUE;
+                    lastLoggedLyricAtNs = 0L;
                     recordLyricsDiagEntry(session, pcmPlayer, aligned);
                     renderLyricsNow();
                 });
