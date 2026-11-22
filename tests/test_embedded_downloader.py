@@ -799,19 +799,84 @@ def test_fast_mode_options_and_fetch_budget(tmp_path, monkeypatch):
     ed = _load_embedded_downloader(monkeypatch)
     fast_opts = ed.options(tmp_path, tmp_path / "qjs", lambda _p: None, fast_mode=True)
     assert fast_opts["format"] == ed.FAST_PLAYABLE
-    assert fast_opts["socket_timeout"] == 4
+    assert fast_opts["socket_timeout"] == 5
     assert fast_opts["retries"] == 1
-    assert fast_opts["throttledratelimit"] == 65536
+    assert fast_opts["throttledratelimit"] == 49152
     assert ed.FAST_FETCH_BUDGET_S < ed.MAX_FETCH_BUDGET_S
 
     short_opts = ed.options(
         tmp_path, tmp_path / "qjs", lambda _p: None, fast_mode=True, short_track=True
     )
     assert short_opts["format"] == ed.SHORT_PLAYABLE
-    assert short_opts["socket_timeout"] == 3
-    assert short_opts["throttledratelimit"] == 81920
+    assert short_opts["socket_timeout"] == 4
+    assert short_opts["throttledratelimit"] == 49152
     assert ed.SHORT_DURATION_S == 140
     assert ed.SHORT_FETCH_BUDGET_S < ed.FAST_FETCH_BUDGET_S
+
+
+def test_fetch_does_not_abort_during_post_download_verification(tmp_path, monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    monkeypatch.setattr(ed, "FAST_FETCH_BUDGET_S", 0.25)
+    target = tmp_path / "verified.audio"
+    quickjs = tmp_path / "qjs"
+    quickjs.write_bytes(b"")
+
+    class _VerifyState:
+        def isActive(self):
+            return True
+
+        def stage(self, _msg):
+            pass
+
+        def lookupVideo(self):
+            return None
+
+        def verifyCandidate(self, _path, _link, _kind, _title):
+            # Verification completes after the 0.25s fetch budget expires, inside grace window.
+            time.sleep(0.4)
+            return "ok"
+
+    class FakeYoutubeDL:
+        def __init__(self, opts):
+            self.outtmpl = opts["outtmpl"]
+            self.base_filter = opts["match_filter"]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def download(self, links):
+            info = {
+                "webpage_url": links[0],
+                "title": "R.E.M (Official Audio)",
+                "channel": "Ariana Grande - Topic",
+                "duration": 246,
+                "tags": [],
+            }
+            if self.base_filter(info):
+                return
+            out = Path(self.outtmpl.replace("%(ext)s", "m4a"))
+            out.write_bytes(b"verified-audio")
+
+    monkeypatch.setattr(ed, "YoutubeDL", FakeYoutubeDL)
+    monkeypatch.setattr(
+        ed,
+        "_iter_search",
+        lambda *_args, **_kwargs: iter([]),
+    )
+    raw = ed.fetch(
+        "https://www.youtube.com/watch?v=AVPEP_KSldA",
+        "R.E.M",
+        "Ariana Grande",
+        target,
+        quickjs,
+        _VerifyState(),
+        fast_mode=True,
+    )
+    assert json.loads(raw) == {"video": "https://www.youtube.com/watch?v=AVPEP_KSldA"}
+    assert target.read_bytes() == b"verified-audio"
 
 
 def test_short_track_auto_detected_by_duration_under_140s(tmp_path, monkeypatch):

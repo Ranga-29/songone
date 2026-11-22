@@ -23,9 +23,9 @@ ALTERNATE_ALWAYS = re.compile(
     r"teaser|promo|trailer|ringtone)\b"
 )
 MAX_FETCH_BUDGET_S = 40.0
-FAST_FETCH_BUDGET_S = 18.0
+FAST_FETCH_BUDGET_S = 24.0
 SHORT_DURATION_S = 140
-SHORT_FETCH_BUDGET_S = 11.0
+SHORT_FETCH_BUDGET_S = 14.0
 EXPLICIT_VERSION_RE = re.compile(r"\b(?:explicit|dirty|uncensored|nsfw|parental advisory)\b")
 CLEAN_VERSION_RE = re.compile(
     r"\b(?:clean(?:\s+(?:version|edit|mix|audio))?|radio\s+(?:edit|version)|censored|edited\s+version)\b"
@@ -214,8 +214,6 @@ def options(
             "skip": ["translated_subs"],
             "player_client": ["tv_samsung", "android_vr", "web"],
         }
-    elif fast_mode or short_track:
-        yt_args = {"skip": ["translated_subs"], "player_client": ["android_vr", "visionos"]}
     else:
         yt_args = {"skip": ["translated_subs"], "player_client": ["visionos", "android_vr"]}
     base_fmt = (
@@ -255,9 +253,9 @@ def options(
             12
             if high_quality
             else (
-                (4 if short_track else (6 if fast_mode else 8))
+                (5 if short_track else (6 if fast_mode else 8))
                 if fallback
-                else (3 if short_track else (4 if fast_mode else 6))
+                else (4 if short_track else (5 if fast_mode else 6))
             )
         ),
         "retries": 3 if high_quality else (1 if compact else (2 if fallback else 1)),
@@ -278,7 +276,7 @@ def options(
     }
     if not high_quality and not fallback:
         # Keep primary single-stream (avoids per-MB Range reconnect stalls on mobile/VPN) and bail fast if throttled.
-        opts["throttledratelimit"] = 81920 if short_track else (65536 if fast_mode else 49152)
+        opts["throttledratelimit"] = 49152
     elif fallback:
         opts["http_chunk_size"] = 1048576
         opts["source_address"] = "0.0.0.0"
@@ -793,6 +791,7 @@ def fetch(
         )
     )
     deadline_ref = [start_time + budget_s]
+    verifying_count = [0]
 
     last_meta = {}
 
@@ -978,6 +977,8 @@ def fetch(
                     with verify_lock:
                         if not still_running():
                             return False
+                        with winner_lock:
+                            verifying_count[0] += 1
                         set_phase(f"verify:{vid}")
                         try:
                             verdict = str(
@@ -985,6 +986,10 @@ def fetch(
                             )
                         except Exception:
                             verdict = ""
+                        finally:
+                            with winner_lock:
+                                verifying_count[0] = max(0, verifying_count[0] - 1)
+                                done_cond.notify_all()
                     if verdict.startswith("reject:"):
                         reason = f"{link} -> {verdict}"
                         with winner_lock:
@@ -1087,7 +1092,7 @@ def fetch(
             not winner_event.is_set()
             and active.isActive()
             and remaining[0] > 0
-            and time.monotonic() < deadline_ref[0]
+            and time.monotonic() < (deadline_ref[0] + (6.0 if verifying_count[0] > 0 else 0.0))
         ):
             done_cond.wait(timeout=0.1)
         if winner_event.is_set():

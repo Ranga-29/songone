@@ -3957,7 +3957,9 @@ public final class MainActivity extends Activity {
         if (retryActionButton != null) ui.post(() -> retryActionButton.setVisibility(View.GONE));
         final File[] holder = new File[1];
         try {
-            DownloadRetry.runWithRetry(DownloadRetry.MAX_ATTEMPTS, () -> session == active, attempt -> {
+            int retryLimit = (fastModeEnabled || active.fastMode || active.shortTrack)
+                ? 2 : DownloadRetry.MAX_ATTEMPTS;
+            DownloadRetry.runWithRetry(retryLimit, () -> session == active, attempt -> {
                 if (holder[0] != null) {
                     holder[0].delete();
                     holder[0] = null;

@@ -17,6 +17,9 @@ public class DownloadRetryTest {
         check(DownloadRetry.isRetryable(new SocketTimeoutException("timed out")), "SocketTimeout is retryable");
         check(!DownloadRetry.isRetryable(new IllegalArgumentException("bad url")), "IllegalArgumentException non-retryable");
         check(!DownloadRetry.isRetryable(new IOException("The audio file exceeds 48 MB.")), "Size limit non-retryable");
+        check(!DownloadRetry.isRetryable(
+            new IOException("No matching video supplied playable audio (timed out at verify:AVPEP_KSldA).")),
+            "Exhausted multi-source downloader error must not loop outer retries");
 
         // Succeeds on 3rd attempt cleanly.
         final int[] calls = {0};

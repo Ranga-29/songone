@@ -54,6 +54,7 @@ final class DownloadRetry {
                     || lower.contains("direct audio file link")
                     || lower.contains("direct https link")
                     || lower.contains("webpage or unsupported file")
+                    || lower.contains("no matching video supplied playable audio")
                     || lower.contains("exceeds 48 mb")) {
                     return false;
                 }
