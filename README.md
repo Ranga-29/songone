@@ -2,7 +2,7 @@
 
 **Hear the music playing nearby in your own headphones, in sync with the source.** Melodia uses your microphone to find where a recording is playing and starts your copy at that position. The Android app is called **Song Sync**.
 
-**Android preview 0.19.5** · Android 8.0+ (64-bit) · ARM64 and x86-64
+**Android preview 0.19.7** · Android 8.0+ (64-bit) · ARM64 and x86-64
 
 [Build and install Android](#build-and-install-android) · [Android guide](android/README.md) · [Desktop](#desktop) · [MIT license](LICENSE)
 

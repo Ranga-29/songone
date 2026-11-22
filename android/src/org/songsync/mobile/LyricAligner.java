@@ -130,9 +130,7 @@ final class LyricAligner {
         double[] re = new double[FFT_SIZE];
         double[] im = new double[FFT_SIZE];
         int bandCount = VOCAL_BIN_MAX - VOCAL_BIN_MIN + 1;
-        double[] prevSpec = new double[bandCount];
-        double[] curSpec = new double[bandCount];
-        double[] binPower = new double[bandCount];
+        float[][] magSpec = new float[numFrames][bandCount];
 
         for (int f = 0; f < numFrames; f++) {
             int start = f * HOP_SAMPLES - (FFT_SIZE - HOP_SAMPLES) / 2;
@@ -144,18 +142,60 @@ final class LyricAligner {
             }
             fft256(re, im);
 
-            double sumLog = 0.0;
-            double totalPow = 0.0;
-            double flux = 0.0;
+            float[] row = magSpec[f];
             for (int k = VOCAL_BIN_MIN; k <= VOCAL_BIN_MAX; k++) {
                 int bi = k - VOCAL_BIN_MIN;
                 double p = re[k] * re[k] + im[k] * im[k];
-                double mag = Math.sqrt(p);
-                double lmag = Math.log1p(1200.0 * mag);
-                curSpec[bi] = lmag;
-                binPower[bi] = p;
+                row[bi] = (float) Math.sqrt(p);
+            }
+        }
+
+        // Lightweight 2D median HPSS over the vocal band:
+        // temporal 5-frame median (~100 ms) isolates sustained harmonic vocals while rejecting
+        // brief drum transients; spectral 5-bin median isolates broadband percussion stripes.
+        double[] prevSpec = new double[bandCount];
+        double[] binPower = new double[bandCount];
+        float[] tWin = new float[5];
+        float[] fWin = new float[5];
+
+        for (int f = 0; f < numFrames; f++) {
+            float[] curRow = magSpec[f];
+            double sumLog = 0.0;
+            double totalPow = 0.0;
+            double flux = 0.0;
+
+            for (int bi = 0; bi < bandCount; bi++) {
+                int tCount = 0;
+                for (int dt = -2; dt <= 2; dt++) {
+                    int tf = f + dt;
+                    if (tf >= 0 && tf < numFrames) {
+                        tWin[tCount++] = magSpec[tf][bi];
+                    }
+                }
+                Arrays.sort(tWin, 0, tCount);
+                float harmEst = tWin[tCount / 2];
+
+                int fCount = 0;
+                for (int df = -2; df <= 2; df++) {
+                    int bf = bi + df;
+                    if (bf >= 0 && bf < bandCount) {
+                        fWin[fCount++] = curRow[bf];
+                    }
+                }
+                Arrays.sort(fWin, 0, fCount);
+                float percEst = fWin[fCount / 2];
+
+                double h2 = (double) harmEst * harmEst;
+                double p2 = (double) percEst * percEst;
+                double mask = h2 / (h2 + p2 + 1e-18);
+                double harmMag = curRow[bi] * (0.20 + 0.80 * mask);
+                double harmPow = harmMag * harmMag;
+                double lmag = Math.log1p(1200.0 * harmMag);
+
+                binPower[bi] = harmPow;
                 sumLog += lmag;
-                totalPow += p;
+                totalPow += harmPow;
+                int k = VOCAL_BIN_MIN + bi;
                 if (f > 0 && k >= 14 && k <= 85) {
                     double diff = lmag - prevSpec[bi];
                     if (diff > 0.0) {
@@ -166,11 +206,11 @@ final class LyricAligner {
                 prevSpec[bi] = lmag;
             }
 
-            // Harmonic / tonal prominence: top-6 bins vs total band energy resists broadband drum clicks.
+            // Harmonic / tonal prominence: top-6 bins vs total band energy resists broadband residual noise.
             double harm = 0.5;
             if (totalPow > 1e-12) {
                 double top6 = sumTopK(binPower, 6);
-                double ratio = top6 / totalPow; // ~0.072 for white noise, ~0.30..0.75 for sung vowels
+                double ratio = top6 / totalPow;
                 harm = clamp((ratio - 0.10) / 0.35, 0.35, 1.15);
             }
             float boost = (centerBoost != null && f < centerBoost.length) ? centerBoost[f] : 1.0f;
@@ -732,6 +772,112 @@ final class LyricAligner {
         return wSum > 0.0 ? (sum / wSum) : 0.0;
     }
 
+    private static void applyPiecewiseLineDtw(
+        List<LyricsService.Line> lines,
+        List<Integer> vocalIndices,
+        int[] nomStartMs,
+        int[] nomEndMs,
+        VocalFeatures features
+    ) {
+        int nv = vocalIndices.size();
+        if (nv < 3 || features.numFrames <= 0 || features.durationMs <= 0) return;
+
+        final int stepMs = 150;
+        final int halfStates = 24; // +/- 3600 ms local non-linear warp
+        final int numStates = halfStates * 2 + 1;
+        double[][] emit = new double[nv][numStates];
+        double zeroTotal = 0.0;
+
+        for (int k = 0; k < nv; k++) {
+            int idx = vocalIndices.get(k).intValue();
+            int base = nomStartMs[idx];
+            int nextBase = k + 1 < nv ? nomStartMs[vocalIndices.get(k + 1).intValue()] : features.durationMs;
+            int rawSpan = nomEndMs[idx] > base ? nomEndMs[idx] - base : Math.max(400, nextBase - base);
+            double evalSpan = Math.min(1800.0, Math.max(350.0, rawSpan * 0.75));
+            boolean hasGap = k == 0 ? base >= 450 : (base - nomStartMs[vocalIndices.get(k - 1).intValue()]) >= 1600;
+
+            for (int s = 0; s < numStates; s++) {
+                int shift = (s - halfStates) * stepMs;
+                double sMs = base + shift;
+                if (sMs < 0.0 || sMs >= features.durationMs - 120.0) {
+                    emit[k][s] = -10.0;
+                    continue;
+                }
+                double eMs = Math.min(features.durationMs, sMs + evalSpan);
+                double inAct = features.meanActivityMs(sMs + 20.0, eMs);
+                double onset = features.maxOnsetFrames(
+                    features.frameForMs(sMs - 140.0), features.frameForMs(sMs + 160.0));
+                double preContrast = hasGap && sMs > 120.0
+                    ? inAct - features.meanActivityMs(Math.max(0.0, sMs - 650.0), Math.max(20.0, sMs - 80.0))
+                    : 0.0;
+                double prior = 0.025 * (shift / 1000.0) * (shift / 1000.0);
+                emit[k][s] = 0.42 * inAct + 0.35 * onset + 0.30 * preContrast - prior;
+            }
+            zeroTotal += emit[k][halfStates];
+        }
+
+        double[][] dp = new double[nv][numStates];
+        int[][] back = new int[nv][numStates];
+        System.arraycopy(emit[0], 0, dp[0], 0, numStates);
+
+        for (int k = 1; k < nv; k++) {
+            int curBase = nomStartMs[vocalIndices.get(k).intValue()];
+            int prevBase = nomStartMs[vocalIndices.get(k - 1).intValue()];
+            Arrays.fill(dp[k], Double.NEGATIVE_INFINITY);
+            for (int s = 0; s < numStates; s++) {
+                if (emit[k][s] <= -9.0) continue;
+                int curShift = (s - halfStates) * stepMs;
+                int curPos = curBase + curShift;
+                int pLo = Math.max(0, s - 6);
+                int pHi = Math.min(numStates - 1, s + 6);
+                double bestVal = Double.NEGATIVE_INFINITY;
+                int bestP = s;
+                for (int p = pLo; p <= pHi; p++) {
+                    if (!Double.isFinite(dp[k - 1][p])) continue;
+                    int prevShift = (p - halfStates) * stepMs;
+                    int prevPos = prevBase + prevShift;
+                    if (curPos - prevPos < 120) continue;
+                    double deltaSteps = Math.abs(s - p);
+                    double val = dp[k - 1][p] + emit[k][s] - 0.08 * deltaSteps * deltaSteps;
+                    if (val > bestVal) {
+                        bestVal = val;
+                        bestP = p;
+                    }
+                }
+                if (Double.isFinite(bestVal)) {
+                    dp[k][s] = bestVal;
+                    back[k][s] = bestP;
+                }
+            }
+        }
+
+        int bestFinalState = halfStates;
+        double bestFinalVal = Double.NEGATIVE_INFINITY;
+        for (int s = 0; s < numStates; s++) {
+            if (dp[nv - 1][s] > bestFinalVal) {
+                bestFinalVal = dp[nv - 1][s];
+                bestFinalState = s;
+            }
+        }
+        if (!Double.isFinite(bestFinalVal) || bestFinalVal < zeroTotal + 0.03 * nv) {
+            return;
+        }
+
+        int[] shifts = new int[nv];
+        int curState = bestFinalState;
+        for (int k = nv - 1; k >= 0; k--) {
+            shifts[k] = (curState - halfStates) * stepMs;
+            curState = back[k][curState];
+        }
+        for (int k = 0; k < nv; k++) {
+            int idx = vocalIndices.get(k).intValue();
+            nomStartMs[idx] = Math.max(0, nomStartMs[idx] + shifts[k]);
+            if (nomEndMs[idx] > 0) {
+                nomEndMs[idx] = Math.max(nomStartMs[idx] + 1, nomEndMs[idx] + shifts[k]);
+            }
+        }
+    }
+
     private static List<LyricsService.Line> refineLinesAndWords(
         List<LyricsService.Line> originalLines,
         VocalFeatures features,
@@ -756,9 +902,16 @@ final class LyricAligner {
             }
         }
 
-        // Stage 3A: Monotonic DP snapping of each vocal line's start timestamp onto nearby vocal onset.
+        // Stage 3A.0: Piecewise monotonic DTW line-shift refinement (tracks guitar solos/bridge cuts
+        // up to +/- 3.6 s before fine onset snapping).
         int[] snappedStartMs = Arrays.copyOf(nomStartMs, totalLines);
         int nv = vocalIndices.size();
+        if (nv >= 3) {
+            applyPiecewiseLineDtw(originalLines, vocalIndices, nomStartMs, nomEndMs, features);
+            System.arraycopy(nomStartMs, 0, snappedStartMs, 0, totalLines);
+        }
+
+        // Stage 3A: Monotonic DP snapping of each vocal line's start timestamp onto nearby vocal onset.
         if (nv > 0) {
             final int maxRadiusFrames = 32; // +/- 640 ms
             int[] minF = new int[nv];

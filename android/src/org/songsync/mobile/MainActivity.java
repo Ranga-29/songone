@@ -93,11 +93,12 @@ public final class MainActivity extends Activity {
     private static final int EXPORT_HISTORY = 5;
     private static final int MIC_RATE = 16000;
     private static final int[] ONLINE_CHECK_SECONDS = {2, 3, 5, 8, 12, 16, 20, 25, 30};
-    private static final int[] FAST_ONLINE_CHECK_SECONDS = {2, 3, 4, 6, 8, 11, 14, 18};
+    private static final int[] FAST_ONLINE_CHECK_SECONDS = {2, 3, 4, 5, 7, 9, 12};
     private static final int ONLINE_SAMPLES = 12 * MIC_RATE;
     private static final int MAX_LOOKUP_SAMPLES = 30 * MIC_RATE;
     private static final int IDENTITY_CHECK_SAMPLES = 8 * MIC_RATE;
-    private static final int FAST_IDENTITY_CHECK_SAMPLES = 6 * MIC_RATE;
+    private static final int FAST_IDENTITY_CHECK_SAMPLES = 5 * MIC_RATE;
+    private static final int FAST_RAPID_IDENTITY_CHECK_SAMPLES = 4 * MIC_RATE;
     private static final int QUERY_SAMPLES = 8 * Matcher.RATE;
     private static final int SHORT_QUERY_SAMPLES = 5 * Matcher.RATE;
     private static final int EARLY_QUERY_SAMPLES = 3 * Matcher.RATE;
@@ -327,6 +328,10 @@ public final class MainActivity extends Activity {
         volatile AudioInput.Decoded preDecoded;
         volatile Matcher preMatcher;
         final PlaybackTiming.SyncTracker syncTracker = new PlaybackTiming.SyncTracker();
+        final MultiHypothesisTracker multiTracker = new MultiHypothesisTracker();
+        volatile MultiHypothesisTracker.ChromaIndex chromaIndex;
+        volatile int localSeekHintSample = -1;
+        volatile long localSeekHintAtNs;
         volatile boolean liveLinkOpened;
         volatile Matcher.Hit[] chorusCandidates;
         volatile long chorusCapturedAtNs;
@@ -5137,17 +5142,12 @@ public final class MainActivity extends Activity {
             }
 
             if (!quiet && last != null && speakerLatencyKnown) {
-                float[] playedTrack = active.echoBuffer.extractAligned(
-                    end, snap.tracking.length, aecLagNs,
-                    SpeakerSync.EchoCanceller.PRE_SAMPLES, SpeakerSync.EchoCanceller.POST_SAMPLES);
-                if (playedTrack != null) {
-                    SpeakerSync.EchoCanceller.Result res =
-                        SpeakerSync.EchoCanceller.cancel(snap.tracking, playedTrack);
-                    if (res.active) {
-                        trackInput = res.residual;
-                        aecActive = true;
-                        aecErleDb = res.erleDb;
-                    }
+                AdaptiveEchoCanceller.Result res = cancelEcho6k(
+                    active, snap.tracking, end, aecLagNs);
+                if (res.active) {
+                    trackInput = res.residual;
+                    aecActive = true;
+                    aecErleDb = res.erleDb;
                 }
             }
 
@@ -5273,6 +5273,26 @@ public final class MainActivity extends Activity {
                                 }
                                 // Recover even when repeated hooks keep producing >=2 chorus candidates.
                                 hit = matcher.locateBestEffort(snap.query, hintSample);
+                                if (hit == null && snap.query.length >= EARLY_QUERY_SAMPLES) {
+                                    MultiHypothesisTracker.ChromaIndex chroma = ensureChromaIndex(active);
+                                    if (chroma != null && chroma.numFrames > 0) {
+                                        MultiHypothesisTracker.ChromaHit[] cHits = chroma.searchTopK(
+                                            snap.query, 3, 0.58, 4 * Matcher.RATE);
+                                        for (MultiHypothesisTracker.ChromaHit ch : cHits) {
+                                            Matcher.Hit narrowed = matcher.trackRange(
+                                                snap.query,
+                                                Math.max(0, ch.startSample - 2 * Matcher.RATE),
+                                                ch.startSample + 2 * Matcher.RATE,
+                                                "chroma_init",
+                                                fast ? 0.18 : 0.21,
+                                                1.10);
+                                            if (narrowed != null
+                                                && (hit == null || narrowed.score > hit.score)) {
+                                                hit = narrowed;
+                                            }
+                                        }
+                                    }
+                                }
                                 if (hit == null && fast) {
                                     hit = matcher.locateWithConcertTempoTolerance(snap.query, hintSample);
                                 }
@@ -5283,9 +5303,22 @@ public final class MainActivity extends Activity {
                         }
                     }
                 } else {
+                    // Check background zero-network seek detection hint first if fresh.
+                    int localSeekSample = active.localSeekHintSample;
+                    long localSeekAt = active.localSeekHintAtNs;
+                    if (localSeekSample >= 0 && localSeekAt > 0L && end - localSeekAt <= 4_000_000_000L) {
+                        active.localSeekHintSample = -1;
+                        int projectedSeek = localSeekSample
+                            + (int) Math.round((trackAt - localSeekAt) * Matcher.RATE / 1_000_000_000.0);
+                        Matcher.Hit seekHintHit = matcher.trackWide(
+                            trackInput, Math.max(0, projectedSeek), 3 * Matcher.RATE);
+                        if (seekHintHit != null && seekHintHit.score >= 0.26) {
+                            hit = seekHintHit;
+                        }
+                    }
                     // If a large seek candidate is pending, test it BEFORE expectedLast so old speaker echo
                     // on T_old cannot block confirming the new seeked position T_new.
-                    if (pending != null && end - pending.capturedAtNs <= 4_000_000_000L
+                    if (hit == null && pending != null && end - pending.capturedAtNs <= 4_000_000_000L
                         && Math.abs(pending.shiftFrom(last)) > 500.0) {
                         int expectedPending = (int) Math.round(
                             pending.millisecondsAt(trackAt) * Matcher.RATE / 1000.0);
@@ -5303,19 +5336,13 @@ public final class MainActivity extends Activity {
                     if (hit == null) {
                         if (speakerLatencyKnown && !queryEchoCancelled) {
                             queryEchoCancelled = true;
-                            float[] playedQuery = active.echoBuffer.extractAligned(
-                                end, snap.query.length, aecLagNs,
-                                SpeakerSync.EchoCanceller.PRE_SAMPLES,
-                                SpeakerSync.EchoCanceller.POST_SAMPLES);
-                            if (playedQuery != null) {
-                                SpeakerSync.EchoCanceller.Result qRes =
-                                    SpeakerSync.EchoCanceller.cancel(snap.query, playedQuery);
-                                if (qRes.active) {
-                                    queryInput = qRes.residual;
-                                    if (!aecActive) {
-                                        aecActive = true;
-                                        aecErleDb = qRes.erleDb;
-                                    }
+                            AdaptiveEchoCanceller.Result qRes = cancelEcho6k(
+                                active, snap.query, end, aecLagNs);
+                            if (qRes.active) {
+                                queryInput = qRes.residual;
+                                if (!aecActive) {
+                                    aecActive = true;
+                                    aecErleDb = qRes.erleDb;
                                 }
                             }
                         }
@@ -5342,19 +5369,13 @@ public final class MainActivity extends Activity {
                         if (hit == null) {
                             if (speakerLatencyKnown && !queryEchoCancelled) {
                                 queryEchoCancelled = true;
-                                float[] playedQuery = active.echoBuffer.extractAligned(
-                                    end, snap.query.length, aecLagNs,
-                                    SpeakerSync.EchoCanceller.PRE_SAMPLES,
-                                    SpeakerSync.EchoCanceller.POST_SAMPLES);
-                                if (playedQuery != null) {
-                                    SpeakerSync.EchoCanceller.Result qRes =
-                                        SpeakerSync.EchoCanceller.cancel(snap.query, playedQuery);
-                                    if (qRes.active) {
-                                        queryInput = qRes.residual;
-                                        if (!aecActive) {
-                                            aecActive = true;
-                                            aecErleDb = qRes.erleDb;
-                                        }
+                                AdaptiveEchoCanceller.Result qRes = cancelEcho6k(
+                                    active, snap.query, end, aecLagNs);
+                                if (qRes.active) {
+                                    queryInput = qRes.residual;
+                                    if (!aecActive) {
+                                        aecActive = true;
+                                        aecErleDb = qRes.erleDb;
                                     }
                                 }
                             }
@@ -5472,27 +5493,29 @@ public final class MainActivity extends Activity {
                 }
                 if (speakerHold) {
                     active.speakerHoldStreak++;
-                    if (active.speakerHoldStreak >= 2 && (active.speakerHoldStreak % 2) == 0
+                    if (active.speakerHoldStreak >= 1
                         && !quiet && (!aecActive || residualRms >= 0.0005)
                         && speakerHoldScore < 0.38) {
                         if (speakerLatencyKnown && !queryEchoCancelled) {
                             queryEchoCancelled = true;
-                            float[] playedQuery = active.echoBuffer.extractAligned(
-                                end, snap.query.length, aecLagNs,
-                                SpeakerSync.EchoCanceller.PRE_SAMPLES,
-                                SpeakerSync.EchoCanceller.POST_SAMPLES);
-                            if (playedQuery != null) {
-                                SpeakerSync.EchoCanceller.Result qRes =
-                                    SpeakerSync.EchoCanceller.cancel(snap.query, playedQuery);
-                                if (qRes.active) {
-                                    queryInput = qRes.residual;
-                                }
+                            AdaptiveEchoCanceller.Result qRes = cancelEcho6k(
+                                active, snap.query, end, aecLagNs);
+                            if (qRes.active) {
+                                queryInput = qRes.residual;
                             }
                         }
-                        Matcher.Hit seekHit = (active.speakerHoldStreak % 4) == 0
-                            ? matcher.locate(queryInput)
-                            : matcher.locateLandmarksOnly(queryInput);
-                        if (seekHit != null && seekHit.score >= (fast ? 0.28 : 0.30)) {
+                        double expectedQuerySample = last.millisecondsAt(queryAt) * Matcher.RATE / 1000.0;
+                        MultiHypothesisTracker.Hypothesis promoted = active.multiTracker.evaluateSeekHypothesis(
+                            matcher,
+                            ensureChromaIndex(active),
+                            queryInput,
+                            queryAt,
+                            expectedQuerySample,
+                            fast,
+                            (active.speakerHoldStreak % 3) == 2);
+                        if (promoted != null) {
+                            int promSample = (int) Math.round(promoted.anchorSample);
+                            Matcher.Hit seekHit = new Matcher.Hit(promSample, promoted.smoothedScore, promoted.method);
                             Observation seekObs = new Observation(
                                 seekHit.start, queryAt, end, seekHit.score, snap.timestamped, seekHit.method);
                             double seekShift = seekObs.shiftFrom(last);
@@ -5512,6 +5535,10 @@ public final class MainActivity extends Activity {
                     }
                 } else {
                     active.speakerHoldStreak = 0;
+                    if (candidate != null) {
+                        active.multiTracker.recordPrimary(
+                            candidate.sample, candidate.atNs, candidate.score, candidate.method);
+                    }
                 }
             } else {
                 active.speakerHoldStreak = 0;
@@ -5838,19 +5865,21 @@ public final class MainActivity extends Activity {
         String lockKey = effectiveLockKey(active);
         boolean louderCloseMic = !started && Double.isFinite(active.initialPreLockDbfs)
             && active.lastMicDbfs >= active.initialPreLockDbfs + 8.0 && active.initialMisses >= 2;
-        boolean allowPreStart = !started && (msUnmatchedMusic >= (fast ? 5_000L : 8_000L) || louderCloseMic);
+        boolean allowPreStart = !started && (msUnmatchedMusic >= (fast ? 2_500L : 8_000L) || louderCloseMic);
         if ((!started && !allowPreStart) || !audibleExternal || active.autoScanTriggered || lockKey.isEmpty()) {
             return prevCheckAtMs;
         }
         if (active.identityTracker.confirmedKey().isEmpty()) {
             active.identityTracker.confirm(lockKey, System.currentTimeMillis());
         }
+        boolean hasPendingCandidate = !active.identityTracker.candidateKey().isEmpty();
         if (!fast && !louderCloseMic && msUnmatchedMusic < 6_000L && msSinceReal < 6_000L) {
             return prevCheckAtMs;
         }
-        long effectiveSinceReal = fast || louderCloseMic
-            ? Math.max(msSinceReal, msUnmatchedMusic)
-            : Math.max(msSinceReal, msUnmatchedMusic);
+        if (fast && !louderCloseMic && !hasPendingCandidate && msUnmatchedMusic < 2_200L && msSinceReal < 2_800L) {
+            return prevCheckAtMs;
+        }
+        long effectiveSinceReal = Math.max(msSinceReal, msUnmatchedMusic);
         if (louderCloseMic && prevCheckAtMs == 0L) {
             effectiveSinceReal = Math.max(effectiveSinceReal, SongIdentityTracker.MIN_UNMATCHED_FOR_SWITCH_MS);
         }
@@ -5860,20 +5889,29 @@ public final class MainActivity extends Activity {
         }
         long delayMs = active.identityTracker.nextCheckDelayMs(
             effectiveSinceReal, audibleExternal, fast, active.shortTrack);
+        if (fast && hasPendingCandidate) {
+            delayMs = Math.min(delayMs, 1_100L);
+        }
         if (nowMs - prevCheckAtMs >= delayMs
             && active.identityCheckInFlight.compareAndSet(false, true)) {
-            triggerBackgroundIdentityCheck(active, window, fast);
+            triggerBackgroundIdentityCheck(active, window, fast, msUnmatchedMusic);
             return nowMs;
         }
         return prevCheckAtMs;
     }
 
-    private void triggerBackgroundIdentityCheck(Session active, Window window, boolean fast) {
+    private void triggerBackgroundIdentityCheck(
+        Session active, Window window, boolean fast, long msUnmatchedHint
+    ) {
         if (active == null || window == null || session != active || !active.captureActive || active.autoScanTriggered) {
             if (active != null) active.identityCheckInFlight.set(false);
             return;
         }
-        int checkSamples = fast ? FAST_IDENTITY_CHECK_SAMPLES : IDENTITY_CHECK_SAMPLES;
+        int checkSamples = fast
+            ? (msUnmatchedHint > 0L && msUnmatchedHint < 5_500L
+                ? FAST_RAPID_IDENTITY_CHECK_SAMPLES
+                : FAST_IDENTITY_CHECK_SAMPLES)
+            : IDENTITY_CHECK_SAMPLES;
         final Window.Clip16k snap16 = window.snapshot16k(checkSamples);
         if (snap16 == null) {
             active.identityCheckInFlight.set(false);
@@ -5896,10 +5934,49 @@ public final class MainActivity extends Activity {
                         snap16.endNs,
                         mic16.length,
                         aecLagNs,
-                        SpeakerSync.EchoCanceller.PRE_SAMPLES_16K,
-                        SpeakerSync.EchoCanceller.POST_SAMPLES_16K);
+                        AdaptiveEchoCanceller.PRE_SAMPLES_16K,
+                        AdaptiveEchoCanceller.POST_SAMPLES_16K);
                     if (played16 != null) {
-                        mic16 = SpeakerSync.EchoCanceller.cancel16k(mic16, played16);
+                        mic16 = AdaptiveEchoCanceller.cancel16kPcm(
+                            mic16,
+                            played16,
+                            AdaptiveEchoCanceller.PRE_SAMPLES_16K,
+                            AdaptiveEchoCanceller.POST_SAMPLES_16K);
+                    }
+                }
+                MultiHypothesisTracker.LocalExplainResult localExplain = null;
+                final Matcher localMatcher = cachedMatcher;
+                if (localMatcher != null && session == active) {
+                    Observation obsSnap = active.sync;
+                    int expected6k = obsSnap != null
+                        ? Math.max(0, (int) Math.round(obsSnap.millisecondsAt(clipStartNs) * Matcher.RATE / 1000.0))
+                        : -1;
+                    localExplain = MultiHypothesisTracker.evaluateLocalAudio(
+                        mic16, localMatcher, ensureChromaIndex(active), expected6k, obsSnap != null);
+                    if (localExplain.kind == MultiHypothesisTracker.LocalExplainKind.EXPLAINED_CURRENT_POSITION) {
+                        active.identityBackoffUntilMs = System.currentTimeMillis() + 3_500L;
+                        if (devMode) {
+                            devLogStructured("identity_local_veto", "INFO",
+                                String.format(Locale.US, "Local gate blocked Shazam (wave=%.2f chroma=%.2f)",
+                                    localExplain.waveformScore, localExplain.chromaCosine),
+                                active, System.nanoTime(), null, null, 0L, null);
+                        }
+                        return;
+                    }
+                    if (localExplain.kind == MultiHypothesisTracker.LocalExplainKind.EXPLAINED_CURRENT_SEEK
+                        && localExplain.waveformScore >= 0.30) {
+                        active.localSeekHintSample = localExplain.seekSample;
+                        active.localSeekHintAtNs = clipStartNs;
+                        active.identityBackoffUntilMs = System.currentTimeMillis() + 2_000L;
+                        if (devMode) {
+                            devLogStructured("identity_local_seek_veto", "INFO",
+                                String.format(Locale.US, "Local gate found same-song seek @ %.1fs (wave=%.2f chroma=%.2f)",
+                                    localExplain.seekSample / (double) Matcher.RATE,
+                                    localExplain.waveformScore,
+                                    localExplain.chromaCosine),
+                                active, System.nanoTime(), null, null, 0L, null);
+                        }
+                        return;
                     }
                 }
                 OnlineService.Recognition rec = OnlineService.recognizeDetails(
@@ -5920,6 +5997,15 @@ public final class MainActivity extends Activity {
                     devLogStructured("identity_self_echo", "INFO",
                         "Ignored self-playback echo key=" + rec.track.key + " off=" + rec.offsetSeconds,
                         active, System.nanoTime(), null, null, 0L, null);
+                    return;
+                }
+                if (started && isSameCoreSong(rec.track, active)) {
+                    active.identityBackoffUntilMs = System.currentTimeMillis() + 7_000L;
+                    if (devMode) {
+                        devLogStructured("identity_version_hold", "INFO",
+                            "Held current song instead of switching to variant: " + rec.track.displayName(),
+                            active, System.nanoTime(), null, null, 0L, null);
+                    }
                     return;
                 }
                 active.identityBackoffUntilMs = 0L;
@@ -5966,6 +6052,67 @@ public final class MainActivity extends Activity {
         }, "songsync-identity-check");
         checkThread.setDaemon(true);
         checkThread.start();
+    }
+
+    private AdaptiveEchoCanceller.Result cancelEcho6k(
+        Session active, float[] mic6k, long endNs, long aecLagNs
+    ) {
+        if (active == null || mic6k == null || mic6k.length == 0) {
+            return new AdaptiveEchoCanceller.Result(false, mic6k, 0.0);
+        }
+        float[] played = active.echoBuffer.extractAligned(
+            endNs,
+            mic6k.length,
+            aecLagNs,
+            AdaptiveEchoCanceller.PRE_SAMPLES_6K,
+            AdaptiveEchoCanceller.POST_SAMPLES_6K);
+        if (played == null) {
+            return new AdaptiveEchoCanceller.Result(false, mic6k, 0.0);
+        }
+        return AdaptiveEchoCanceller.cancel6k(
+            mic6k, played, AdaptiveEchoCanceller.PRE_SAMPLES_6K, AdaptiveEchoCanceller.POST_SAMPLES_6K);
+    }
+
+    private static MultiHypothesisTracker.ChromaIndex ensureChromaIndex(Session active) {
+        if (active == null || active.decoded == null || active.decoded.matching == null) return null;
+        MultiHypothesisTracker.ChromaIndex cached = active.chromaIndex;
+        if (cached != null) return cached;
+        synchronized (active) {
+            if (active.chromaIndex == null) {
+                active.chromaIndex = MultiHypothesisTracker.ChromaIndex.build(active.decoded.matching);
+            }
+            return active.chromaIndex;
+        }
+    }
+
+    private static boolean isSameCoreSong(OnlineService.Track candidate, Session active) {
+        if (candidate == null || active == null) return false;
+        String candTitle = normalizeCoreTitle(candidate.title);
+        if (candTitle.isEmpty()) return false;
+        if (active.discoveredTrack != null) {
+            String curTitle = normalizeCoreTitle(active.discoveredTrack.title);
+            if (!curTitle.isEmpty() && candTitle.equals(curTitle)) {
+                String candArtist = normalizeCoreArtist(candidate.artist);
+                String curArtist = normalizeCoreArtist(active.discoveredTrack.artist);
+                return candArtist.isEmpty() || curArtist.isEmpty()
+                    || candArtist.contains(curArtist) || curArtist.contains(candArtist);
+            }
+        }
+        String labelNorm = normalizeCoreTitle(active.trackLabel);
+        return !labelNorm.isEmpty() && labelNorm.contains(candTitle);
+    }
+
+    private static String normalizeCoreTitle(String raw) {
+        if (raw == null) return "";
+        String stripped = raw.replaceAll("\\s*[(\\[](?i:remaster|live|acoustic|clean|explicit|deluxe|radio|edit|version|mono|stereo|feat\\.?|ft\\.?)[^)\\]]*[)\\]]", " ");
+        stripped = stripped.replaceAll("(?i)\\s+-\\s+(?:remaster|live|acoustic|clean|explicit|deluxe|radio edit|single version).*$", " ");
+        return stripped.toLowerCase(Locale.US).replaceAll("[^a-z0-9]", "");
+    }
+
+    private static String normalizeCoreArtist(String raw) {
+        if (raw == null) return "";
+        String first = raw.split("(?i)\\s*(?:,|&|feat\\.|ft\\.| x )\\s*")[0];
+        return first.toLowerCase(Locale.US).replaceAll("[^a-z0-9]", "");
     }
 
     private static double rawLockScore(

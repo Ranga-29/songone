@@ -1,6 +1,6 @@
 # Song Sync for Android
 
-Preview 0.19.5 runs on Android 8.0 or later on ARM64 and x86-64 devices. See the [project README](../README.md) for a quick start and sync diagrams.
+Preview 0.19.7 runs on Android 8.0 or later on ARM64 and x86-64 devices. See the [project README](../README.md) for a quick start and sync diagrams.
 
 - **Home** has a search field at the top. Type a song title or artist and tap a result to download and sync it. You can also identify nearby music, choose an audio file, or open audio setup.
 - **Now Playing** opens from the mini-player. It uses full-screen cover art when available from the file or online match. Drag down from the artwork or top bar, or tap the top chevron, to return to your previous tab. You can identify and sync another song from this screen. Doing so ends the current sync session. The bottom row opens **Lyrics**, **Audio output**, and **Sync controls**.

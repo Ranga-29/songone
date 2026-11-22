@@ -1,5 +1,6 @@
 """Download one playable audio stream without transcoding."""
 
+import concurrent.futures
 import inspect
 import json
 import os
@@ -24,9 +25,9 @@ ALTERNATE_ALWAYS = re.compile(
     r"teaser|promo|trailer|ringtone)\b"
 )
 MAX_FETCH_BUDGET_S = 40.0
-FAST_FETCH_BUDGET_S = 24.0
+FAST_FETCH_BUDGET_S = 14.0
 SHORT_DURATION_S = 140
-SHORT_FETCH_BUDGET_S = 14.0
+SHORT_FETCH_BUDGET_S = 10.0
 EXPLICIT_VERSION_RE = re.compile(r"\b(?:explicit|dirty|uncensored|nsfw|parental advisory)\b")
 CLEAN_VERSION_RE = re.compile(
     r"\b(?:clean(?:\s+(?:version|edit|mix|audio))?|radio\s+(?:edit|version)|censored|edited\s+version)\b"
@@ -563,7 +564,7 @@ def ranked_videos(title, artist, entries, clean_only=False, require_clean_tag=Fa
 
 
 def _run_search(query_text, fast_mode=False, err_sink=None):
-    limit = 4 if fast_mode else 8
+    limit = 3 if fast_mode else 8
     try:
         with YoutubeDL(
             {
@@ -573,7 +574,7 @@ def _run_search(query_text, fast_mode=False, err_sink=None):
                 "quiet": True,
                 "no_warnings": True,
                 "logger": QuietLog(),
-                "socket_timeout": 4 if fast_mode else 5,
+                "socket_timeout": 3 if fast_mode else 5,
                 "retries": 0,
                 "extractor_retries": 0,
             }
@@ -636,35 +637,55 @@ def _iter_search(
             " ".join(part for part in (base_title, album, "official audio") if part),
             " ".join(part for part in (base_title, album or "audio") if part),
         ]
-    for index, query in enumerate(queries):
-        if is_active is not None and not is_active():
-            break
-        if index == 2 and (fast_mode or short_track or len(seen) >= 2):
-            break
-        run_kwargs = {}
-        run_params = inspect.signature(_run_search).parameters
-        if (fast_mode or short_track) and "fast_mode" in run_params:
-            run_kwargs["fast_mode"] = True
-        if err_sink is not None and "err_sink" in run_params:
-            run_kwargs["err_sink"] = err_sink
-        entries = _run_search(query, **run_kwargs)
-        ranked = (
-            ranked_videos(
-                title,
-                artist,
-                entries,
-                clean_only=clean_only,
-                require_clean_tag=require_clean_tag,
-            )
-            if clean_only
-            else ranked_videos(title, artist, entries)
+    parallel_pool = None
+    parallel_futures = {}
+    run_kwargs = {}
+    run_params = inspect.signature(_run_search).parameters
+    if (fast_mode or short_track) and "fast_mode" in run_params:
+        run_kwargs["fast_mode"] = True
+    if err_sink is not None and "err_sink" in run_params:
+        run_kwargs["err_sink"] = err_sink
+    if (fast_mode or short_track) and len(queries) >= 2:
+        parallel_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="songsync-ytsearch"
         )
-        for link in ranked:
-            if link not in seen:
-                seen.append(link)
-                yield link
-        if len(seen) >= 3:
-            break
+        for q_idx in (0, 1):
+            parallel_futures[q_idx] = parallel_pool.submit(
+                _run_search, queries[q_idx], **run_kwargs
+            )
+    try:
+        for index, query in enumerate(queries):
+            if is_active is not None and not is_active():
+                break
+            if index == 2 and (fast_mode or short_track or len(seen) >= 2):
+                break
+            entries = (
+                parallel_futures[index].result()
+                if index in parallel_futures
+                else _run_search(query, **run_kwargs)
+            )
+            ranked = (
+                ranked_videos(
+                    title,
+                    artist,
+                    entries,
+                    clean_only=clean_only,
+                    require_clean_tag=require_clean_tag,
+                )
+                if clean_only
+                else ranked_videos(title, artist, entries)
+            )
+            for link in ranked:
+                if link not in seen:
+                    seen.append(link)
+                    yield link
+            if len(seen) >= 3:
+                break
+    finally:
+        if parallel_pool is not None:
+            for fut in parallel_futures.values():
+                fut.cancel()
+            parallel_pool.shutdown(wait=False)
 
 
 def search(title, artist, is_active=None, clean_only=False, require_clean_tag=False):

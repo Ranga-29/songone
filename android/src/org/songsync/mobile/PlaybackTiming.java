@@ -6,10 +6,10 @@ import java.util.Arrays;
 final class PlaybackTiming {
     static final long FAST_CHECK_INTERVAL_NS = 450_000_000L;
     static final long RECOVERY_CHECK_INTERVAL_NS = 280_000_000L;
-    static final long FAST_MODE_CHECK_INTERVAL_NS = 260_000_000L;
-    static final long FAST_MODE_RECOVERY_INTERVAL_NS = 190_000_000L;
-    static final long SHORT_MODE_CHECK_INTERVAL_NS = 200_000_000L;
-    static final long SHORT_MODE_RECOVERY_INTERVAL_NS = 140_000_000L;
+    static final long FAST_MODE_CHECK_INTERVAL_NS = 220_000_000L;
+    static final long FAST_MODE_RECOVERY_INTERVAL_NS = 150_000_000L;
+    static final long SHORT_MODE_CHECK_INTERVAL_NS = 180_000_000L;
+    static final long SHORT_MODE_RECOVERY_INTERVAL_NS = 125_000_000L;
     static final int SHORT_TRACK_MS = 140_000; // 2:20 threshold for short-track 15-20s optimization
     static final long CHECK_INTERVAL_NS = 1_250_000_000L;
     static final long RETRY_INTERVAL_NS = 650_000_000L;
@@ -18,9 +18,9 @@ final class PlaybackTiming {
     static final long MAX_MATCH_AGE_NS = 3_500_000_000L;
     static final long SPEAKER_HOLD_GRACE_NS = 6_000_000_000L;
     static final long CORRECTION_COOLDOWN_NS = 1_500_000_000L;
-    static final long FAST_CORRECTION_COOLDOWN_NS = 350_000_000L;
+    static final long FAST_CORRECTION_COOLDOWN_NS = 260_000_000L;
     static final long LOOKUP_MAX_BUDGET_NS = 40_000_000_000L;
-    static final long FAST_LOOKUP_MAX_BUDGET_NS = 18_000_000_000L;
+    static final long FAST_LOOKUP_MAX_BUDGET_NS = 13_000_000_000L;
     static final long AUTO_SCAN_IDLE_BUDGET_NS = 15_000_000_000L;
     static final int LOOKUP_MAX_RETRIES = 9;
     static final double SYNC_TOLERANCE_MS = 80.0;
@@ -28,7 +28,7 @@ final class PlaybackTiming {
     static final double MAX_STABLE_SPREAD_MS = 65.0;
     static final int VERIFICATION_OBSERVATIONS = 2;
     static final int LARGE_ERROR_MS = 120;
-    static final int FAST_LARGE_ERROR_MS = 85;
+    static final int FAST_LARGE_ERROR_MS = 75;
     static final int DEAD_BAND_MS = 15;
 
     enum RecognitionOutcome {
@@ -676,16 +676,16 @@ final class PlaybackTiming {
     ) {
         long effectiveLostMs = Math.max(0L, msSinceRealMatch - Math.max(0L, msQuietSinceReal));
         if (shortTrack && fastMode) {
-            if (msUnmatchedMusic >= 6_500L && effectiveLostMs >= 8_000L) {
+            if (msUnmatchedMusic >= 4_500L && effectiveLostMs >= 6_000L) {
                 return true;
             }
-            return msUnmatchedMusic >= 3_500L && effectiveLostMs >= 11_000L;
+            return msUnmatchedMusic >= 3_000L && effectiveLostMs >= 8_500L;
         }
         if (fastMode) {
-            if (msUnmatchedMusic >= 8_500L && effectiveLostMs >= 10_000L) {
+            if (msUnmatchedMusic >= 6_000L && effectiveLostMs >= 7_500L) {
                 return true;
             }
-            return msUnmatchedMusic >= 4_500L && effectiveLostMs >= 14_000L;
+            return msUnmatchedMusic >= 3_500L && effectiveLostMs >= 10_000L;
         }
         if (msUnmatchedMusic >= 20_000L && effectiveLostMs >= 22_000L) {
             return true;
