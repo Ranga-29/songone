@@ -13,6 +13,7 @@ public final class LyricAlignerTest {
         testSelectsBestMatchingAlternateFromAudio();
         testPlainLyricsSkipInstrumentalGapAndPreserveTamilTokens();
         testRespectsStrongAcousticIntroHintOverSkitIntroNoise();
+        testOutroTrimmedTrackWithSmallHintDoesNotJumpBackAcrossIntro();
         System.out.println("LyricAlignerTest: ok");
     }
 
@@ -212,6 +213,35 @@ public final class LyricAlignerTest {
         assertTrue(Math.abs(aligned.alignedShiftMs - introMs) <= 2500,
             "strong acoustic intro hint (+50s) must anchor alignment instead of jumping to skit intro, got "
                 + aligned.alignedShiftMs);
+    }
+
+    private static void testOutroTrimmedTrackWithSmallHintDoesNotJumpBackAcrossIntro() {
+        // Simulates Oh Baby Girl: outro-trimmed audio (90s vs 122s LRC = -32s dur diff),
+        // 26s flute/intro melody (modeled by low intro activity), vocals start at 26s, small verified hint -1854ms.
+        int shiftMs = -1800;
+        int[][] spans = {
+            {4000, 14000},             // melodic flute intro activity
+            {26000 + shiftMs, 29000 + shiftMs},
+            {34000 + shiftMs, 37000 + shiftMs},
+            {42000 + shiftMs, 45000 + shiftMs},
+            {52000 + shiftMs, 55000 + shiftMs},
+            {62000 + shiftMs, 65000 + shiftMs},
+        };
+        float[] audio = synthSong(90000, spans, 0.015);
+        LyricAligner.VocalFeatures feat = LyricAligner.extractFeatures(audio);
+        LyricsService.Lyrics lrc = new LyricsService.Lyrics(
+            "Oh Baby Girl", "Hemachandra", 122, false,
+            LyricsService.parseLrc(
+                "[00:26.00]Hay pennae en pennae\n"
+                    + "[00:34.00]Second line\n"
+                    + "[00:42.00]Third line\n"
+                    + "[00:52.00]Fourth line\n"
+                    + "[01:02.00]Fifth line\n"),
+            "", "lrclib");
+
+        LyricsService.Lyrics aligned = LyricAligner.align(lrc, feat, Integer.valueOf(-1854));
+        assertTrue(Math.abs(aligned.alignedShiftMs - shiftMs) <= 1500,
+            "outro-trimmed track with small verified hint must stay near -1800ms, got " + aligned.alignedShiftMs);
     }
 
     private static void assertTrue(boolean cond, String message) {

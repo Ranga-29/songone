@@ -472,25 +472,28 @@ final class LyricAligner {
         int audioDurMs = features.durationMs;
         int lrcDurMs = lyrics.durationSec > 0 ? lyrics.durationSec * 1000 : 0;
 
-        boolean hasStrongAcousticHint = shazamHintAudioShiftMs != null
+        boolean hasVerifiedHint = shazamHintAudioShiftMs != null;
+        boolean hasStrongAcousticHint = hasVerifiedHint
             && Math.abs(shazamHintAudioShiftMs.intValue()) >= 3000;
         int minShift;
         int maxShift;
-        if (hasStrongAcousticHint) {
+        if (hasVerifiedHint) {
             int hint = shazamHintAudioShiftMs.intValue();
-            minShift = hint - 6500;
-            maxShift = hint + 6500;
+            int radius = hasStrongAcousticHint ? 6500 : 5500;
+            minShift = hint - radius;
+            maxShift = hint + radius;
         } else {
-            minShift = -30_000;
+            minShift = -15_000;
             maxShift = 30_000;
             if (audioDurMs > 0 && lrcDurMs > 0) {
                 int durDiff = audioDurMs - lrcDurMs;
-                minShift = Math.min(minShift, durDiff - 15_000);
-                maxShift = Math.max(maxShift, durDiff + 15_000);
-            }
-            if (shazamHintAudioShiftMs != null) {
-                minShift = Math.min(minShift, shazamHintAudioShiftMs.intValue() - 12_000);
-                maxShift = Math.max(maxShift, shazamHintAudioShiftMs.intValue() + 12_000);
+                if (durDiff > 4000) {
+                    // Longer audio (e.g. MV with intro): expand positive search around durDiff.
+                    maxShift = Math.max(maxShift, durDiff + 15_000);
+                } else if (durDiff < -4000) {
+                    // Shorter audio is usually outro-trimmed; allow modest negative shift only.
+                    minShift = Math.min(minShift, -12_000);
+                }
             }
         }
         minShift = Math.max(-95_000, minShift);
