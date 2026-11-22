@@ -1,106 +1,111 @@
-# Melodia (`song-sync`)
+# Melodia
 
-Melodia (`song-sync`) identifies music playing near your device, matches or fetches the same recording, and plays it through your headphones or speakers in real-time synchronization.
+**Hear the music playing nearby in your own headphones, in sync with the source.** Melodia uses your microphone to find where a recording is playing and starts your copy at that position. The Android app is called **Song Sync**.
 
-- **Desktop (Windows, Linux, macOS):** Offline acoustic fingerprinting, calibration, and synced playback via a Tkinter GUI and CLI, plus an optional online-lookup prototype.
-- **Android (`android/`, v0.19.5):** Standalone Android 8.0+ app with Shazam recognition, built-in `yt-dlp` streaming downloader, offline library & manual queue, real-time synced lyrics with translations and transliteration, audio profiles & channel routing, per-device calibration, and sync diagnostics.
+**Android preview 0.19.5** · Android 8.0+ (64-bit) · ARM64 and x86-64
 
-![Animated demo of recognition and the playback position catching up to the source](docs/demo.gif)
+[Build and install Android](#build-and-install-android) · [Android guide](android/README.md) · [Desktop](#desktop) · [MIT license](LICENSE)
 
-The demo uses a simulated microphone and output with generated tones dedicated to the public domain under [CC0](https://creativecommons.org/publicdomain/zero/1.0/).
+![Setup diagram showing music from a nearby speaker reaching the Song Sync microphone, with aligned playback from the phone to headphones.](docs/android-setup.png)
 
-## Desktop: Install
+## Get started on Android
 
-Download a build for Windows x64, Linux x64, or macOS (Apple silicon) from [GitHub Releases](https://github.com/Ranga-29/Melodia/releases), extract the archive, and keep the bundled files together. Open `song-sync.exe` on Windows, run `./song-sync` from the extracted directory on Linux, or open `song-sync.app` on macOS. The macOS bundle is not notarized.
+1. [Install the preview APK](#build-and-install-android), open **Song Sync**, and connect your headphones.
+2. Play a song on another device where your phone's microphone can hear it.
+3. Use the option that fits what you have. Allow microphone access when prompted and keep the source playing while Song Sync finds its position.
 
-Install [FFmpeg](https://ffmpeg.org/download.html) separately and make sure `ffmpeg -version` works in a terminal. FFmpeg handles MP3, FLAC, AAC, and other compressed formats. Standard PCM WAV files also work through SciPy. On Linux, install PortAudio with your package manager, for example `sudo apt install libportaudio2` on Debian or Ubuntu. Make sure the OS grants microphone access to the app.
+| Start with | What to tap | Internet |
+| --- | --- | --- |
+| A song playing nearby | **Home → Identify & sync** to identify it with Shazam and fetch a playable recording. | Required |
+| A title or artist | Search on **Home** and tap the matching result to fetch and sync it. | Required |
+| An audio file on your phone | **Library → Choose audio file**, select the same recording, then tap **Listen**. Local files can be 6 seconds to 12 minutes long. | Audio sync works offline |
 
-To run from source, install Python 3.11 or newer and Tkinter (`python3-tk` on Debian or Ubuntu). Create a virtual environment and run:
+Tap the mini-player to open **Now Playing**. From there you can open **Lyrics**, change **Audio output**, or adjust **Sync controls**.
 
-```sh
-python -m venv .venv
-# Windows PowerShell: .\.venv\Scripts\Activate.ps1
-# Linux/macOS: source .venv/bin/activate
-python -m pip install .
-songsync gui
+## What you can do on Android
+
+| Feature | Where to find it |
+| --- | --- |
+| **Normal & Fast concert modes** | Toggle **Fast mode (concerts & rapid songs)** on **Home** or **Fast concert mode** in **Settings**. Fast mode targets ~20–30s total startup (~15–20s for tracks under 2:20), runs continuous background song-change detection with confident track handoff, applies concert PA sub-bass filtering (210 Hz high-pass) and ±3–5% live tempo tolerance, and speeds up audio and lyric realignment. |
+| **Clean mode** | Toggle **Clean mode (only clean versions)** in **Settings → Audio output** to search, download, cache, and censor lyrics cleanly when available. |
+| **Follow the lyrics** | **Now Playing → Lyrics** acoustically aligns synced lines and word/syllable timings to the playing audio, with **Original only**, **Pronunciation** (offline Tamil support), **English translation**, alternate lyric switcher (**Ver**), and a scrollable **Diag** view across current and previously played songs. |
+| **Keep tracks for offline use** | **Library** saves up to 25 downloaded tracks for offline playback. Add saved tracks to the manual queue and use **Previous** and **Next** in **Now Playing**. |
+| **Adjust the headphone mix** | **Now Playing → Audio output** or **Settings** lets you choose Normal, Bass Focus, Treble Focus, or Vocals Only, with stereo, single-channel, and mono routing. Settings also includes **Best audio quality**. |
+| **Fine-tune playback timing** | **Now Playing → Sync controls** provides 25 ms adjustments and a zero-offset reset. Use **Settings → Calibrate speaker** in a quiet room if you are using the phone's built-in speaker. |
+| **Review or report a sync issue** | Open **History** from Home. Use **Mark sync issue** in **Sync controls**, then **Settings → Export sync log** to save sync and multi-song lyric diagnostics (`song-sync-log.jsonl`). **Developer mode** shows live telemetry. |
+
+## How Android sync works
+
+Online recognition answers *which recording is playing*. A separate acoustic match compares the microphone input with the selected recording to find *where it is playing*. The app uses that position and accounts for output latency when starting playback.
+
+```mermaid
+flowchart TD
+    mic[Phone microphone] --> identify[Identify with Shazam]
+    identify --> fetch[Fetch candidate audio in the app]
+    search[Search by title or artist] --> fetch
+    fetch --> match[Match nearby audio to the recording]
+    local[Choose a local audio file] --> match
+    mic --> match
+    match --> output[Play at the matching position]
+    output --> verify[Check for drift or a source seek]
+    verify --> match
 ```
 
-## Desktop: Use
+![Illustrative timing diagram. A clip heard by the phone is matched to the recording, and playback begins at the corresponding current source position with output latency accounted for.](docs/android-timing.png)
 
-1. Open **Rebuild library…** and select your music folder. The app scans subdirectories and reuses fingerprints for unchanged tracks.
-2. Open **Calibrate…**, hold the active speaker or headphone close to the microphone, and let the app record the three clicks. Recalibrate after switching to Bluetooth or changing audio devices. Without calibration, playback uses the audio driver's timing estimate.
-3. Start a track from the library on a second device. Put on headphones, then click **Listen**. The app needs about eight seconds of audible music to acquire a match. The position bar follows your computer's output. Click **Stop** to end the session.
-4. If the headphones lag behind the source, click **Earlier**. If they lead it, click **Later**. Each click adjusts playback by 10 ms for the current app session. Give the playback a moment to settle between changes.
-5. Once the timing sounds right, click **Pause sync** to suspend checks while the current track keeps playing. **Resume sync** starts checking again, including after the track ends.
+With online sync, the downloader starts with a fast stream (prioritizing compact AAC for Fast mode and `< 2:20` tracks), upgrades in the background to high quality in Normal mode, and watches continuously in Fast mode to switch cleanly when a live/concert set moves to a new song. The sync engine tracks clock drift, quickly realigns after seeks or live tempo shifts (±3–5% in concert mode), and acoustically aligns timed lyrics from LRCLIB or Shazam.
 
-The CLI uses the same library and playback code:
+### If playback is out of sync
 
-```sh
-songsync build-db /path/to/music
-songsync calibrate
-songsync listen
-songsync listen --identify-only
-```
+- Start with the same version of the recording on both devices. A live performance, cover, remix, or music video with extended dialogue can prevent a match.
+- Keep the source audible through a clear section of music and use headphones to reduce feedback into the microphone.
+- If phone playback lags behind the source, tap **Play earlier (+25 ms)**. If it leads the source, tap **Play later (−25 ms)**. Tap the **Timing offset** button to reset it to zero. Recheck timing if you change audio devices. Bluetooth latency can vary.
+- If an online result is unavailable, try another result from Home or choose an authorized copy in **Library**.
 
-`Ctrl+C` stops the CLI. `--identify-only` listens for one clip, prints its rough offset and match confidence, and exits.
+Online recognition sends an audio fingerprint to Shazam. Exported Android sync logs contain timing and event data without microphone audio. Use online downloads only for recordings you have permission to download.
 
-## Desktop: How it works
+## Build and install Android
 
-- A 2048-sample STFT with a 512-sample hop at 11,025 Hz locates local spectral peaks. Up to ten peak pairs per anchor are packed into integer hashes and stored in an indexed SQLite database.
-- Recognition votes for a song and an offset from the difference between stored and recorded anchor times. The default match requires 15 aligned hashes and at least twice the runner-up's score.
-- Normalized FFT cross-correlation refines the offset within a ±0.5 s window. The output callback advances from that offset by the time elapsed since the first recorded sample plus estimated output latency. Playback uses the output device's native rate and up to two channels, with raised-cosine fade envelopes and real-time EQ modes (`songsync/effects.py`).
-- The microphone stays open during Listen. Signal-quality gating (`songsync/sync_state.py`), verification observations, and rolling checks monitor drift and apply smooth corrections without interrupting playback. A confident match to a different recording switches tracks.
+The preview APK is built locally on Windows. The GitHub release workflow packages the desktop builds. See the [release workflow](.github/workflows/release.yml).
 
-`config.json` and `fingerprints.db` live in `%APPDATA%\song-sync` on Windows, `~/Library/Application Support/song-sync` on macOS, or `${XDG_CONFIG_HOME:-~/.config}/song-sync` on Linux. The CLI accepts `--config /path/to/config.json` before the subcommand. You can edit `config.json` to adjust settings such as `db_path`, `query_seconds`, `min_hashes`, `min_ratio`, `alignment_window`, `min_correlation`, `drift_interval`, `correction_threshold`, `sync_tolerance_ms`, `drift_trigger_ms`, `verification_observations`, `max_verified_age_s`, `correction_cooldown_s`, `fast_check_interval_s`, `stable_check_interval_s`, `silence_check_interval_s`, `min_id_confidence`, `output_latency`, `calibration_stream_latency`, and `calibration_device`. Changes to the nested `fingerprint` settings require a library rebuild. Microphone clips are held in memory.
+1. Install PowerShell 7, Python 3.11 or later, JDK 17 or later, and the Android SDK with **Platform 35** and **Build-Tools 35.0.1**. Set `JAVA_HOME` and `ANDROID_HOME` to the JDK and SDK directories.
+2. Clone the repository and run the build from its root.
 
-## Desktop: Online prototype
+   ```powershell
+   git clone https://github.com/Ranga-29/Melodia.git
+   cd Melodia
+   pwsh -NoProfile -File android/build.ps1
+   ```
 
-On Windows, run `packaging/Enable online lookup.ps1` from PowerShell to set up the optional ShazamIO helper. It requires Python 3.11 or newer. From source, run `python -m pip install ".[online]"`, launch `python -m songsync.gui.prototype`, and point **Sources…** to the Python from that environment.
+3. Copy `dist/android/song-sync-preview.apk` to a supported device and open it to install. If your device asks for permission, allow APK installation for the app used to open the file. With Android Platform-Tools and USB debugging enabled, you can also install from the repository root with `adb install -r dist/android/song-sync-preview.apk`.
 
-Under **Sources…**, enable **Look up unknown songs online**, then click **Listen**. After the local index misses, the helper sends a microphone fingerprint to Shazam. Choose an audio file from the result panel, or enter a video link for an authorized download and click **Fetch MP3**. The latter uses your separately running [yt-audio-api service](https://github.com/alperensumeroglu/yt-audio-api) on the configured local port. Keep the source song playing while song-sync checks the file against the microphone and finds the position. If several checks miss, the choices reappear so you can try another link or file for the same recording.
+The build script signs the APK with a local preview key. See the [Android guide](android/README.md#build-on-windows) for build and signing details.
 
-After a song ends, song-sync listens for a fresh clip of the next song. With online lookup enabled, it can fetch and sync the next track automatically when it finds a workable link. If it needs a different recording, it shows the file and link controls again.
+## Desktop
 
-If Shazam supplies no direct YouTube link, the Windows `packaging/Start local converter.ps1` launcher adds automatic search by title and artist using the converter's existing `yt-dlp` installation. Start that converter before listening. If it finds no suitable video, **Open YouTube** takes you to the search results.
+The Windows, Linux, and macOS app includes a Tkinter GUI and a CLI for indexing local recordings, calibrating an output device, and syncing playback offline. An optional online lookup prototype is available separately.
 
-For a listening test, open **Diagnostics…** and enable **Save test logs for the next Listen session**. Each session has an `events.jsonl` timeline and up to 60 short WAV clips saved in the local diagnostics folder. The timeline records recognized tracks, playback transitions, match confidence, and estimated timing error. Clips capture unmatched audio or timing discrepancies. Press **Mark sync issue** if you hear a problem while the app reports that it is in sync. **Open logs** opens the session folders. The clips can include nearby sound and are saved only on this device.
+[GitHub Releases](https://github.com/Ranga-29/Melodia/releases) · [Desktop install and usage guide](docs/desktop.md)
 
-## Android (`Song Sync 0.19.5`)
+<details>
+<summary>Watch the desktop sync demo</summary>
 
-The Android app lives under [`android/`](android/) and targets 64-bit Android 8.0 (API 26) or later. See [android/README.md](android/README.md) for the full mobile guide.
+![Desktop demo of recognizing a recording and catching up to the source with simulated audio.](docs/demo.gif)
 
-### Features
+The demo uses a simulated microphone and output, with generated tones dedicated to the public domain under [CC0](https://creativecommons.org/publicdomain/zero/1.0/).
 
-- **Home & Search:** Search by song title or artist at the top of **Home** to download and sync directly, tap **Identify & sync** to fingerprint nearby audio, or use quick actions for **Choose audio file**, **History**, and **Audio setup**.
-- **Now Playing:** Expandable mini-player with full-screen cover art, drag-down dismiss, **Listen**, **Identify & sync**, **Previous**/**Next** manual queue controls, **Lyrics**, **Audio output**, and **Sync controls** (`+25 ms` earlier / `−25 ms` later, `0 ms` reset, **Pause sync**, and **Mark sync issue**).
-- **Online Recognition & Embedded Downloader:** Sends an anti-aliased fingerprint to Shazam, filters out live/concert/remix/cover versions in favor of studio recordings (`OnlineService.java`), and downloads streams directly inside the APK using Chaquopy, QuickJS-ng, `yt-dlp`, and `yt-dlp-ejs` — no extra app, PC, account, or API key required. It starts playback on a fast stream and can upgrade in the background to high quality, with automatic retry recovery (`DownloadRetry.java`), silence holding, seek re-locking, and automatic next-song scanning.
-- **Synced Lyrics & Reading Guides:** Fetches time-synced (`.lrc`, including inline word timestamps) and plain lyrics from LRCLIB (with Shazam fallback), renders live progressive fill animation (`LyricSweepView`), auto-aligns intro and duration offsets, includes an alternate lyric switcher (`Ver 1/N`) and live lyrics diagnostics (`Diag`), and supports **Original only**, **Pronunciation** (offline Tamil transliteration plus Android 10+ transliteration), and **English translation** guides.
-- **Offline Library & Queue:** Sync local recordings (6 seconds to 8 minutes), browse and filter up to 25 saved tracks in **Saved offline library (max 25)**, and manage a **Manual playback queue**.
-- **Audio Output, DSP & Calibration:** Choose **Sound profile** (**Normal**, **Bass Focus**, **Treble Focus**, **Vocals Only**), **Output channels** (**Stereo (L/R)**, **Left channel only**, **Right channel only**, **Mono (Left -> Both)**, **Mono (Right -> Both)**), and **Best audio quality** in **Settings**, plus **Calibrate speaker** and per-device latency calibration profiles.
-- **History & Diagnostics:** View searchable, filterable recognition and sync history (**History**), toggle **Developer mode** for live sync logs, and export `song-sync-log.jsonl`.
+</details>
 
-### Build the Android APK (Windows)
+## Development
 
-Install Python 3.11 or later, set `JAVA_HOME` to JDK 17+, and set `ANDROID_HOME` to an Android SDK with Platform 35 and Build-Tools `35.0.1`. From the repository root, run:
+| Area | Source |
+| --- | --- |
+| Android screens, playback, and sync | [Android app source](android/src/org/songsync/mobile/) |
+| Android APK packaging and dependencies | [Build script](android/build.ps1) · [Downloader packaging](android/package_downloader.py) |
+| Android JVM tests | [Android test sources](android/test/org/songsync/mobile/) |
+| Desktop GUI, CLI, and fingerprinting | [Python package](songsync/) · [Python tests](tests/) |
 
-```powershell
-pwsh -NoProfile -File android/build.ps1
-```
-
-The script packages dependencies and writes a locally signed preview APK to `dist/android/song-sync-preview.apk`.
-
-## Limitations
-
-- Matching is limited to the same recordings in your indexed library (or matching studio stream online). Live versions and covers won't match a studio recording, and duplicate tracks or repeated passages can be ambiguous.
-- Use headphones during listening. Speaker playback feeds back into the microphone, and room echo and other noise can prevent precise alignment.
-- If the app reports **No confident match**, start with a section that has at least eight seconds of audible music. Music videos can contain silence or dialogue. For desktop libraries of up to three tracks and 15 minutes of audio, song-sync can compare the microphone clip directly against the files when fingerprinting fails.
-- Check the level meter under **Microphone** while listening on desktop. If it barely moves when the source is playing, click **Stop**, choose another microphone, and try again. The selected microphone is also used for calibration.
-- Bluetooth latency can vary even after calibration. Select your computer's microphone if a headset's microphone changes the output profile. Reacquisition after a seek or song change depends on how soon the rolling clip contains enough of the new audio.
-- On desktop, tracks are decoded into memory. Very long recordings or large libraries can take significant time or memory to index.
-
-Works only on music you own or have permission to access. The repository contains no copyrighted audio.
-
-## Develop and release
+Run the desktop lint and test commands with Python 3.11 or later.
 
 ```sh
 python -m pip install -r requirements.txt
@@ -109,12 +114,6 @@ python -m ruff format --check .
 python -m pytest
 ```
 
-The Python tests synthesize tones in temporary files. Android unit tests live under `android/test/org/songsync/mobile/`. For an acoustic check, play an indexed recording on a second device, run song-sync through headphones, and compare transients from both sources. Listen again after drift checks and track changes, and repeat after calibrating Bluetooth output if applicable.
+## License
 
-To build a local desktop archive, install `.[release]` and run `python packaging/build_release.py`. The GitHub Actions workflows (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) test across Linux, Windows, and macOS and attach release archives when a version tag such as `v1.0` is pushed.
-
-## License and notices
-
-This project is [MIT licensed](LICENSE). SciPy handles WAV decoding to keep librosa's transitive dependencies out of the runtime. PyInstaller is a build tool with an exception for distributed bundles. FFmpeg is a separate system install on desktop. Android third-party notices (Chaquopy, CPython, OpenSSL, `yt-dlp` / `yt-dlp-ejs`, `shazamio-core`, and `ShazamIO`) live under [`android/notices/`](android/notices/).
-
-[PyInstaller license](https://www.pyinstaller.org/en/stable/license.html) · [FFmpeg license](https://ffmpeg.org/legal.html)
+The project is [MIT licensed](LICENSE). Third-party licenses for APK dependencies are in [Android notices](android/notices/).

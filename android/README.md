@@ -1,6 +1,6 @@
-# Song Sync 0.19 for Android
+# Song Sync for Android
 
-This preview runs on 64-bit Android 8.0 or later.
+Preview 0.19.5 runs on Android 8.0 or later on ARM64 and x86-64 devices. See the [project README](../README.md) for a quick start and sync diagrams.
 
 - **Home** has a search field at the top. Type a song title or artist and tap a result to download and sync it. You can also identify nearby music, choose an audio file, or open audio setup.
 - **Now Playing** opens from the mini-player. It uses full-screen cover art when available from the file or online match. Drag down from the artwork or top bar, or tap the top chevron, to return to your previous tab. You can identify and sync another song from this screen. Doing so ends the current sync session. The bottom row opens **Lyrics**, **Audio output**, and **Sync controls**.
@@ -11,11 +11,17 @@ Swipe left or right across the content to move between **Home**, **Library**, an
 
 Android Back first closes **Lyrics** or **Sync controls** when either is open. Press it again to minimize Now Playing.
 
-## Lyrics
+## Lyrics & Alignment
 
-Tap **Lyrics** in Now Playing. The active line fills as the song plays. Embedded word timestamps set the pace where supplied. For lyrics with line timestamps, the fill estimates the pace inside each line. Untimed lyrics remain readable as plain text.
+Tap **Lyrics** in Now Playing. Song Sync performs acoustic and speech-rate forced alignment against the downloaded or local audio track to refine line and word/syllable timings automatically. Untimed lyrics auto-align when vocal activity permits or remain readable as plain text. Tap **Ver** to cycle alternate lyric timings, or **Diag** to inspect alignment telemetry for both the current track and all previously played songs (saved persistently across sessions and included in **Export sync log**).
 
 For supported scripts, tap the guide above the lyrics and choose **Pronunciation**, **English translation** when available, or **Original only**. Song Sync remembers your preference. Tamil pronunciation works offline. Additional script readings use Android’s transliterator on Android 10 and later.
+
+## Normal, Fast Concert & Clean Modes
+
+- **Normal mode (default):** Balanced Shazam lookup, background high-quality audio upgrade after initial lock, fast drift recovery, and automatic next-song scan when sync stays lost.
+- **Fast concert mode (`Home` or `Settings`):** Built for live concerts, DJ sets, and rapid song transitions. Targets **~20–30s** total end-to-end startup (**~15–20s** for shorter tracks under **2:20**), runs continuous background Shazam recognition every ~5s (accelerating on candidate matches or short tracks and handing confirmed songs directly into download), applies a 2nd-order 210 Hz high-pass concert bass filter before fingerprinting, supports ±3–5% live tempo tolerance in matching, and accelerates both audio cursor and lyric realignment.
+- **Clean mode (`Settings → Audio output`):** Filters search, downloads, local cache reuse, and displayed lyrics to prefer clean (non-explicit) versions and censor profanity when clean edits are available.
 
 ## Identify and sync online
 
@@ -24,14 +30,14 @@ For supported scripts, tap the guide above the lyrics and choose **Pronunciation
 3. The built-in downloader fetches a fast playable stream first so sync starts right away (filtering out live/concert versions and retrying cleaned titles for older tracks), then upgrades in the background to high-quality audio seamlessly synced to playback.
 4. Keep the app open while listening: song-sync pauses automatically if the music stops, re-locks if you seek to another part of the song, reuses already-downloaded audio if the same track is identified again, and scans for the next song automatically when the track ends or sync stays lost for 20–28 seconds. Tap **Lyrics** in Now Playing for synced lyrics from LRCLIB or Shazam.
 
-The app needs an internet connection for lookup and downloads. The downloader runs inside the APK with no extra app, PC, account, or API key. Use it with recordings you are allowed to download. Sync depends on a matching recording with a playable stream. If a download is unavailable, you can open the suggested video, choose a local file, or use the search field at the top of Home. Files are temporary. Automatic next-song playback is future mobile work.
+The app needs an internet connection for lookup and downloads. The downloader runs inside the APK with no extra app, PC, account, or API key. Use it with recordings you are allowed to download. Sync depends on a matching recording with a playable stream. If a download is unavailable, you can open the suggested video, choose a local file, or use the search field at the top of Home. The offline library can keep up to 25 downloaded tracks for manual playback.
 
 ## Sync a recording offline
 
 1. Install `song-sync-preview.apk` on your Android device.
-2. Open **Library**, tap **Choose audio file**, and select a local recording between 6 seconds and 8 minutes.
+2. Open **Library**, tap **Choose audio file**, and select a local recording between 6 seconds and 12 minutes.
 3. Play the same recording on another device. Tap **Listen** and allow microphone access.
-4. Use headphones for best results, or open **Settings** and tap **Calibrate speaker** once in a quiet room when syncing through the phone's built-in speakers. Keep Song Sync open. In **Sync controls**, **25 ms earlier** and **25 ms later** change the manual offset. Tap **Reset** to return to 0 ms.
+4. Use headphones for best results, or open **Settings** and tap **Calibrate speaker** once in a quiet room when syncing through the phone's built-in speakers. Keep Song Sync open. In **Sync controls**, **Play earlier (+25 ms)** and **Play later (−25 ms)** change the manual offset. Tap **Timing offset** to return to 0 ms.
 
 Microphone and playback timing still need testing on physical Android devices, especially with Bluetooth headphones.
 
@@ -45,7 +51,7 @@ In **Now Playing**, open **Sync controls** or **More options** and tap **Mark sy
 
 ## Build on Windows
 
-Install Python 3.11 or later. Set `JAVA_HOME` to a JDK (17 or later) and `ANDROID_HOME` to an Android SDK with Platform 35 and Build-Tools 35.0.1. From the repository root run:
+Install PowerShell 7 and Python 3.11 or later. Set `JAVA_HOME` to a JDK (17 or later) and `ANDROID_HOME` to an Android SDK with Platform 35 and Build-Tools 35.0.1. From the repository root run:
 
 ```powershell
 pwsh -NoProfile -File android/build.ps1
