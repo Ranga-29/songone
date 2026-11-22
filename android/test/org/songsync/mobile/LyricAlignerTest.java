@@ -14,6 +14,7 @@ public final class LyricAlignerTest {
         testPlainLyricsSkipInstrumentalGapAndPreserveTamilTokens();
         testRespectsStrongAcousticIntroHintOverSkitIntroNoise();
         testOutroTrimmedTrackWithSmallHintDoesNotJumpBackAcrossIntro();
+        testFastModeAlignsShiftedVocalsAccurately();
         System.out.println("LyricAlignerTest: ok");
     }
 
@@ -242,6 +243,29 @@ public final class LyricAlignerTest {
         LyricsService.Lyrics aligned = LyricAligner.align(lrc, feat, Integer.valueOf(-1854));
         assertTrue(Math.abs(aligned.alignedShiftMs - shiftMs) <= 1500,
             "outro-trimmed track with small verified hint must stay near -1800ms, got " + aligned.alignedShiftMs);
+    }
+
+    private static void testFastModeAlignsShiftedVocalsAccurately() {
+        int shiftMs = 3200;
+        int[][] spans = {
+            {4000 + shiftMs, 6400 + shiftMs},
+            {10000 + shiftMs, 12800 + shiftMs},
+            {17000 + shiftMs, 19500 + shiftMs},
+            {24000 + shiftMs, 26600 + shiftMs},
+        };
+        float[] audio = synthSong(34000, spans, 0.015);
+        LyricAligner.VocalFeatures feat = LyricAligner.extractFeatures(audio);
+        LyricsService.Lyrics lrc = new LyricsService.Lyrics(
+            "Concert Fast", "Artist", 30, false,
+            LyricsService.parseLrc(
+                "[00:04.00]First concert line\n"
+                    + "[00:10.00]Second concert line\n"
+                    + "[00:17.00]Third concert line\n"
+                    + "[00:24.00]Fourth concert line\n"),
+            "", "lrclib");
+        LyricsService.Lyrics aligned = LyricAligner.alignFast(lrc, feat, null);
+        assertTrue(aligned.acousticallyAligned && Math.abs(aligned.alignedShiftMs - shiftMs) <= 400,
+            "fast mode alignment should lock within +/-400ms of true +3200ms shift, got " + aligned.alignedShiftMs);
     }
 
     private static void assertTrue(boolean cond, String message) {

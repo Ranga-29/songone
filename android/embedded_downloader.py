@@ -23,6 +23,7 @@ ALTERNATE_ALWAYS = re.compile(
     r"teaser|promo|trailer|ringtone)\b"
 )
 MAX_FETCH_BUDGET_S = 40.0
+FAST_FETCH_BUDGET_S = 18.0
 EXPLICIT_VERSION_RE = re.compile(r"\b(?:explicit|dirty|uncensored|nsfw|parental advisory)\b")
 CLEAN_VERSION_RE = re.compile(
     r"\b(?:clean(?:\s+(?:version|edit|mix|audio))?|radio\s+(?:edit|version)|censored|edited\s+version)\b"
@@ -113,6 +114,12 @@ PLAYABLE = (
     "bestaudio[ext=m4a][filesize<=?48M]/bestaudio[ext=webm][filesize<=?48M]/"
     "bestaudio[filesize<=?48M]/worst[ext=mp4][height<=480]/best[filesize<=?48M]"
 )
+FAST_PLAYABLE = (
+    "bestaudio[ext=m4a][abr<=64][protocol^=http][protocol!*=m3u8][protocol!*=dash][filesize<=?24M]/"
+    "bestaudio[ext=m4a][abr<=96][protocol^=http][protocol!*=m3u8][protocol!*=dash][filesize<=?24M]/"
+    "bestaudio[ext=webm][abr<=72][protocol^=http][protocol!*=m3u8][protocol!*=dash][filesize<=?24M]/"
+    f"{PLAYABLE}"
+)
 HQ_PLAYABLE = (
     "bestaudio[ext=m4a][abr>=110][protocol!*=m3u8][protocol!*=dash][filesize<=?48M]/"
     "bestaudio[ext=webm][abr>=110][protocol!*=m3u8][protocol!*=dash][filesize<=?48M]/"
@@ -192,25 +199,33 @@ def options(
     high_quality=False,
     fallback=False,
     err_sink=None,
+    fast_mode=False,
 ):
     if fallback:
         yt_args = {
             "skip": ["translated_subs"],
             "player_client": ["tv_samsung", "android_vr", "web"],
         }
+    elif fast_mode:
+        yt_args = {"skip": ["translated_subs"], "player_client": ["android_vr", "visionos"]}
     else:
         yt_args = {"skip": ["translated_subs"], "player_client": ["visionos", "android_vr"]}
+    base_fmt = FAST_PLAYABLE if (fast_mode and not high_quality) else PLAYABLE
     fmt = (
         HQ_PLAYABLE
         if high_quality
-        else (f"{PLAYABLE}/bestaudio/best[filesize<=?48M]" if fallback else PLAYABLE)
+        else (f"{base_fmt}/bestaudio/best[filesize<=?48M]" if fallback else base_fmt)
     )
     opts = {
         "format": fmt,
         "format_sort": (
             ["proto:https", "acodec:aac", "ext:m4a", "abr"]
             if high_quality
-            else ["proto:https", "abr~64", "acodec:aac", "ext:m4a"]
+            else (
+                ["proto:https", "ext:m4a", "acodec:aac", "abr~56"]
+                if fast_mode
+                else ["proto:https", "abr~64", "acodec:aac", "ext:m4a"]
+            )
         ),
         "outtmpl": str(folder / "track.%(ext)s"),
         "js_runtimes": {"quickjs": {"path": str(quickjs)}},
@@ -219,10 +234,10 @@ def options(
         or match_filter_func(f"duration <= {MAX_DURATION_S} & !is_live"),
         "concurrent_fragment_downloads": 1,
         "max_filesize": MAX_BYTES,
-        "socket_timeout": 12 if high_quality else (8 if fallback else 6),
-        "retries": 3 if high_quality else (2 if fallback else 1),
-        "extractor_retries": 3 if high_quality else (2 if fallback else 1),
-        "fragment_retries": 3 if high_quality else (2 if fallback else 1),
+        "socket_timeout": 12 if high_quality else ((6 if fast_mode else 8) if fallback else (4 if fast_mode else 6)),
+        "retries": 3 if high_quality else (1 if fast_mode else (2 if fallback else 1)),
+        "extractor_retries": 3 if high_quality else (1 if fast_mode else (2 if fallback else 1)),
+        "fragment_retries": 3 if high_quality else (1 if fast_mode else (2 if fallback else 1)),
         "continuedl": True,
         "retry_sleep_functions": {
             "http": _retry_sleep,
@@ -238,7 +253,7 @@ def options(
     }
     if not high_quality and not fallback:
         # Keep primary single-stream (avoids per-MB Range reconnect stalls on mobile/VPN) and bail fast if throttled.
-        opts["throttledratelimit"] = 49152
+        opts["throttledratelimit"] = 65536 if fast_mode else 49152
     elif fallback:
         opts["http_chunk_size"] = 1048576
         opts["source_address"] = "0.0.0.0"
@@ -523,28 +538,31 @@ def ranked_videos(title, artist, entries, clean_only=False, require_clean_tag=Fa
     return [f"https://www.youtube.com/watch?v={ident}" for _, ident in ranked]
 
 
-def _run_search(query_text):
+def _run_search(query_text, fast_mode=False):
+    limit = 4 if fast_mode else 8
     try:
         with YoutubeDL(
             {
                 "extract_flat": "in_playlist",
-                "playlistend": 8,
+                "playlistend": limit,
                 "cachedir": False,
                 "quiet": True,
                 "no_warnings": True,
                 "logger": QuietLog(),
-                "socket_timeout": 5,
+                "socket_timeout": 3 if fast_mode else 5,
                 "retries": 0,
                 "extractor_retries": 0,
             }
         ) as downloader:
-            info = downloader.extract_info(f"ytsearch8:{query_text[:250]}", download=False)
+            info = downloader.extract_info(f"ytsearch{limit}:{query_text[:250]}", download=False)
             return (info or {}).get("entries") or []
     except Exception:
         return []
 
 
-def _iter_search(title, artist, is_active=None, clean_only=False, require_clean_tag=False):
+def _iter_search(
+    title, artist, is_active=None, clean_only=False, require_clean_tag=False, fast_mode=False
+):
     title_without_album, album = song_source(title)
     base_title = strip_edition_suffixes(title_without_album) or title_without_album
     if not normalized(base_title):
@@ -588,9 +606,9 @@ def _iter_search(title, artist, is_active=None, clean_only=False, require_clean_
     for index, query in enumerate(queries):
         if is_active is not None and not is_active():
             break
-        if index == 2 and len(seen) >= 2:
+        if index == 2 and (fast_mode or len(seen) >= 2):
             break
-        entries = _run_search(query)
+        entries = _run_search(query, fast_mode=True) if fast_mode else _run_search(query)
         ranked = (
             ranked_videos(
                 title,
@@ -702,6 +720,7 @@ def fetch(
     high_quality=False,
     clean_only=False,
     track_is_explicit=False,
+    fast_mode=False,
 ):
     if not active.isActive():
         return None
@@ -728,7 +747,8 @@ def fetch(
     attempted = set()
     skip_direct = bool(clean_only and track_is_explicit)
     remaining = [1 if skip_direct else 2]
-    deadline = time.monotonic() + (45.0 if high_quality else MAX_FETCH_BUDGET_S)
+    budget_s = 45.0 if high_quality else (FAST_FETCH_BUDGET_S if fast_mode else MAX_FETCH_BUDGET_S)
+    deadline = time.monotonic() + budget_s
 
     last_meta = {}
 
@@ -852,7 +872,11 @@ def fetch(
                         elif done - stall_state["bytes"] >= 32768:
                             stall_state["bytes"] = done
                             stall_state["at"] = now
-                        elif now - stall_state["at"] >= (10.0 if force_retry else 8.0):
+                        elif now - stall_state["at"] >= (
+                            (6.0 if force_retry else 4.5)
+                            if fast_mode
+                            else (10.0 if force_retry else 8.0)
+                        ):
                             raise DownloadError(
                                 f"Stream stalled at {min(100, int(done * 100 / total)) if total > 0 else 0}%"
                             )
@@ -866,6 +890,7 @@ def fetch(
                         high_quality=high_quality,
                         fallback=force_retry,
                         err_sink=record_error,
+                        fast_mode=fast_mode,
                     )
                 ) as downloader:
                     downloader.download([link])
@@ -945,11 +970,13 @@ def fetch(
                         is_active=still_running,
                         clean_only=clean_only,
                         require_clean_tag=bool(clean_only and track_is_explicit),
+                        fast_mode=fast_mode,
                     )
                 )
                 tried = []
+                max_tries = 3 if fast_mode else 5
                 for link in candidates:
-                    if not still_running() or len(tried) >= 5:
+                    if not still_running() or len(tried) >= max_tries:
                         break
                     tried.append(link)
                     if download(link):

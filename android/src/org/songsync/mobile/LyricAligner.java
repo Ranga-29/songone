@@ -269,10 +269,11 @@ final class LyricAligner {
         double sumMid = 0.0;
 
         int frameIdx = 0;
+        int step = Math.max(1, decoded.sampleRate / 12000);
         for (int chIdx = 0; chIdx < decoded.pcmChunks.length; chIdx++) {
             short[] chunk = decoded.pcmChunks[chIdx];
             int n = chunk.length / 2;
-            for (int i = 0; i < n; i++) {
+            for (int i = 0; i < n; i += step) {
                 double l = chunk[i * 2] / 32768.0;
                 double r = chunk[i * 2 + 1] / 32768.0;
                 double m = 0.5 * (l + r);
@@ -288,7 +289,7 @@ final class LyricAligner {
                 sideE[hop] += sp;
                 sumMid += mp;
                 sumSide += sp;
-                frameIdx++;
+                frameIdx += step;
             }
         }
         // Only apply center-channel vocal boost when recording actually has meaningful stereo separation.
@@ -309,7 +310,15 @@ final class LyricAligner {
         VocalFeatures features,
         Integer shazamHintAudioShiftMs
     ) {
-        return alignInternal(lyrics, features, shazamHintAudioShiftMs, true);
+        return alignInternal(lyrics, features, shazamHintAudioShiftMs, true, false);
+    }
+
+    static LyricsService.Lyrics alignFast(
+        LyricsService.Lyrics lyrics,
+        VocalFeatures features,
+        Integer shazamHintAudioShiftMs
+    ) {
+        return alignInternal(lyrics, features, shazamHintAudioShiftMs, true, true);
     }
 
     static LyricsService.Lyrics alignSingle(
@@ -317,14 +326,23 @@ final class LyricAligner {
         VocalFeatures features,
         Integer shazamHintAudioShiftMs
     ) {
-        return alignInternal(lyrics, features, shazamHintAudioShiftMs, false);
+        return alignInternal(lyrics, features, shazamHintAudioShiftMs, false, false);
+    }
+
+    static LyricsService.Lyrics alignSingleFast(
+        LyricsService.Lyrics lyrics,
+        VocalFeatures features,
+        Integer shazamHintAudioShiftMs
+    ) {
+        return alignInternal(lyrics, features, shazamHintAudioShiftMs, false, true);
     }
 
     private static LyricsService.Lyrics alignInternal(
         LyricsService.Lyrics lyrics,
         VocalFeatures features,
         Integer shazamHintAudioShiftMs,
-        boolean evaluateAlternates
+        boolean evaluateAlternates,
+        boolean fastMode
     ) {
         if (lyrics == null || lyrics.instrumental || features == null || features.numFrames < 10) {
             return lyrics;
@@ -334,15 +352,16 @@ final class LyricAligner {
         }
 
         LyricsService.Lyrics chosen = lyrics;
-        GlobalFit chosenFit = findGlobalFit(chosen, features, shazamHintAudioShiftMs);
+        GlobalFit chosenFit = findGlobalFit(chosen, features, shazamHintAudioShiftMs, fastMode);
 
         if (evaluateAlternates && lyrics.alternates.size() > 1) {
             LyricsService.Lyrics bestAlt = chosen;
             GlobalFit bestAltFit = chosenFit;
-            for (int i = 1; i < lyrics.alternates.size(); i++) {
+            int maxAlts = fastMode ? Math.min(3, lyrics.alternates.size()) : lyrics.alternates.size();
+            for (int i = 1; i < maxAlts; i++) {
                 LyricsService.Lyrics alt = lyrics.alternates.get(i);
                 if (alt == null || !alt.hasSynced()) continue;
-                GlobalFit altFit = findGlobalFit(alt, features, shazamHintAudioShiftMs);
+                GlobalFit altFit = findGlobalFit(alt, features, shazamHintAudioShiftMs, fastMode);
                 if (altFit.score > bestAltFit.score + 0.045) {
                     bestAlt = alt;
                     bestAltFit = altFit;
@@ -462,7 +481,8 @@ final class LyricAligner {
     private static GlobalFit findGlobalFit(
         LyricsService.Lyrics lyrics,
         VocalFeatures features,
-        Integer shazamHintAudioShiftMs
+        Integer shazamHintAudioShiftMs,
+        boolean fastMode
     ) {
         List<LineSpec> specs = buildLineSpecs(lyrics.synced);
         if (specs.size() < 3) {
@@ -479,40 +499,43 @@ final class LyricAligner {
         int maxShift;
         if (hasVerifiedHint) {
             int hint = shazamHintAudioShiftMs.intValue();
-            int radius = hasStrongAcousticHint ? 6500 : 5500;
+            int radius = fastMode
+                ? (hasStrongAcousticHint ? 4500 : 3800)
+                : (hasStrongAcousticHint ? 6500 : 5500);
             minShift = hint - radius;
             maxShift = hint + radius;
         } else {
-            minShift = -15_000;
-            maxShift = 30_000;
+            minShift = fastMode ? -10_000 : -15_000;
+            maxShift = fastMode ? 22_000 : 30_000;
             if (audioDurMs > 0 && lrcDurMs > 0) {
                 int durDiff = audioDurMs - lrcDurMs;
                 if (durDiff > 4000) {
                     // Longer audio (e.g. MV with intro): expand positive search around durDiff.
-                    maxShift = Math.max(maxShift, durDiff + 15_000);
+                    maxShift = Math.max(maxShift, durDiff + (fastMode ? 10_000 : 15_000));
                 } else if (durDiff < -4000) {
                     // Shorter audio is usually outro-trimmed; allow modest negative shift only.
-                    minShift = Math.min(minShift, -12_000);
+                    minShift = Math.min(minShift, fastMode ? -9_000 : -12_000);
                 }
             }
         }
         minShift = Math.max(-95_000, minShift);
         maxShift = Math.min(95_000, maxShift);
 
-        double[] tempoCandidates = buildTempoCandidates(audioDurMs, lrcDurMs);
+        double[] tempoCandidates = buildTempoCandidates(audioDurMs, lrcDurMs, fastMode);
         double zeroScore = scoreGlobal(specs, features, 0, 1.0);
 
-        final int topK = 4;
+        final int topK = fastMode ? 3 : 4;
         int[] topOffsets = new int[topK];
         double[] topTempos = new double[topK];
         double[] topScores = new double[topK];
         Arrays.fill(topScores, Double.NEGATIVE_INFINITY);
 
+        int coarseStep = fastMode ? 240 : 160;
         for (double alpha : tempoCandidates) {
             double tempoPriorPenalty = Math.abs(alpha - 1.0) > 1e-4
                 ? (0.018 + 1.4 * Math.abs(alpha - 1.0))
                 : 0.0;
-            for (int off = minShift; off <= maxShift; off += 100) {
+            for (int off = minShift; off <= maxShift; off += coarseStep) {
                 double s = scoreGlobal(specs, features, off, alpha)
                     + hintPrior(off, shazamHintAudioShiftMs, audioDurMs, lrcDurMs)
                     - tempoPriorPenalty;
@@ -546,7 +569,18 @@ final class LyricAligner {
             double tempoPriorPenalty = Math.abs(alpha - 1.0) > 1e-4
                 ? (0.018 + 1.4 * Math.abs(alpha - 1.0))
                 : 0.0;
-            for (int off = center - 220; off <= center + 220; off += 20) {
+            int midBestOff = center;
+            double midBestScore = Double.NEGATIVE_INFINITY;
+            for (int off = center - 240; off <= center + 240; off += 40) {
+                double s = scoreGlobal(specs, features, off, alpha)
+                    + hintPrior(off, shazamHintAudioShiftMs, audioDurMs, lrcDurMs)
+                    - tempoPriorPenalty;
+                if (s > midBestScore) {
+                    midBestScore = s;
+                    midBestOff = off;
+                }
+            }
+            for (int off = midBestOff - 60; off <= midBestOff + 60; off += 20) {
                 double s = scoreGlobal(specs, features, off, alpha)
                     + hintPrior(off, shazamHintAudioShiftMs, audioDurMs, lrcDurMs)
                     - tempoPriorPenalty;
@@ -611,8 +645,10 @@ final class LyricAligner {
         }
     }
 
-    private static double[] buildTempoCandidates(int audioDurMs, int lrcDurMs) {
-        double[] base = new double[] {1.0, 0.985, 0.990, 0.995, 1.005, 1.010, 1.015};
+    private static double[] buildTempoCandidates(int audioDurMs, int lrcDurMs, boolean fastMode) {
+        double[] base = fastMode
+            ? new double[] {1.0, 0.990, 1.010}
+            : new double[] {1.0, 0.985, 0.990, 0.995, 1.005, 1.010, 1.015};
         if (audioDurMs > 0 && lrcDurMs > 0) {
             double ratio = (double) audioDurMs / lrcDurMs;
             if (ratio >= 0.92 && ratio <= 1.08 && Math.abs(ratio - 1.0) >= 0.004) {

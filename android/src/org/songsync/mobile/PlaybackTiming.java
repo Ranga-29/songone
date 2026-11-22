@@ -5,6 +5,9 @@ import java.util.Arrays;
 /** Clock math and sample-accurate playback cursor shared by playback, diagnostics, and JVM tests. */
 final class PlaybackTiming {
     static final long FAST_CHECK_INTERVAL_NS = 450_000_000L;
+    static final long RECOVERY_CHECK_INTERVAL_NS = 280_000_000L;
+    static final long FAST_MODE_CHECK_INTERVAL_NS = 260_000_000L;
+    static final long FAST_MODE_RECOVERY_INTERVAL_NS = 190_000_000L;
     static final long CHECK_INTERVAL_NS = 1_250_000_000L;
     static final long RETRY_INTERVAL_NS = 650_000_000L;
     static final long SILENCE_CHECK_INTERVAL_NS = 2_500_000_000L;
@@ -12,7 +15,9 @@ final class PlaybackTiming {
     static final long MAX_MATCH_AGE_NS = 3_500_000_000L;
     static final long SPEAKER_HOLD_GRACE_NS = 6_000_000_000L;
     static final long CORRECTION_COOLDOWN_NS = 1_500_000_000L;
+    static final long FAST_CORRECTION_COOLDOWN_NS = 350_000_000L;
     static final long LOOKUP_MAX_BUDGET_NS = 40_000_000_000L;
+    static final long FAST_LOOKUP_MAX_BUDGET_NS = 18_000_000_000L;
     static final long AUTO_SCAN_IDLE_BUDGET_NS = 15_000_000_000L;
     static final int LOOKUP_MAX_RETRIES = 9;
     static final double SYNC_TOLERANCE_MS = 80.0;
@@ -20,6 +25,7 @@ final class PlaybackTiming {
     static final double MAX_STABLE_SPREAD_MS = 65.0;
     static final int VERIFICATION_OBSERVATIONS = 2;
     static final int LARGE_ERROR_MS = 120;
+    static final int FAST_LARGE_ERROR_MS = 85;
     static final int DEAD_BAND_MS = 15;
 
     enum RecognitionOutcome {
@@ -174,11 +180,16 @@ final class PlaybackTiming {
         }
 
         boolean canApplyCorrection(long nowNs, double alignmentErrorMs) {
+            return canApplyCorrection(nowNs, alignmentErrorMs, false);
+        }
+
+        boolean canApplyCorrection(long nowNs, double alignmentErrorMs, boolean fastMode) {
             int dir = alignmentErrorMs > 0 ? 1 : (alignmentErrorMs < 0 ? -1 : 0);
             if (dir == 0) return false;
+            long cooldown = fastMode ? FAST_CORRECTION_COOLDOWN_NS : CORRECTION_COOLDOWN_NS;
             if (lastCorrectionDir != 0 && dir != lastCorrectionDir
-                && lastCorrectionAtNs > 0L && (nowNs - lastCorrectionAtNs) < CORRECTION_COOLDOWN_NS
-                && Math.abs(alignmentErrorMs) < 250.0) {
+                && lastCorrectionAtNs > 0L && (nowNs - lastCorrectionAtNs) < cooldown
+                && Math.abs(alignmentErrorMs) < (fastMode ? 120.0 : 250.0)) {
                 return false;
             }
             return true;
@@ -313,12 +324,18 @@ final class PlaybackTiming {
         }
 
         long nextCheckIntervalNs(boolean hasStarted) {
-            if (state == SyncState.HOLDING || quietStreak >= 3) return SILENCE_CHECK_INTERVAL_NS;
+            return nextCheckIntervalNs(hasStarted, false);
+        }
+
+        long nextCheckIntervalNs(boolean hasStarted, boolean fastMode) {
+            if (state == SyncState.HOLDING || quietStreak >= 3) {
+                return fastMode ? CHECK_INTERVAL_NS : SILENCE_CHECK_INTERVAL_NS;
+            }
             if (!hasStarted || state == SyncState.VERIFYING || state == SyncState.DRIFT_DETECTED
                 || state == SyncState.RESYNCING || state == SyncState.NO_MATCH) {
-                return FAST_CHECK_INTERVAL_NS;
+                return fastMode ? FAST_MODE_RECOVERY_INTERVAL_NS : FAST_CHECK_INTERVAL_NS;
             }
-            return CHECK_INTERVAL_NS;
+            return fastMode ? FAST_MODE_CHECK_INTERVAL_NS : CHECK_INTERVAL_NS;
         }
 
         double offsetSpreadMs() {
@@ -393,10 +410,27 @@ final class PlaybackTiming {
             boolean forceRecheck,
             boolean forceJump
         ) {
+            return nextBlock(expectedSourceMsAtPresentation, outputFrames, outputRate, advanceMs,
+                paused, forceRecheck, forceJump, false);
+        }
+
+        Block nextBlock(
+            double expectedSourceMsAtPresentation,
+            int outputFrames,
+            int outputRate,
+            int advanceMs,
+            boolean paused,
+            boolean forceRecheck,
+            boolean forceJump,
+            boolean fastMode
+        ) {
             int jumpFromFrame = -1;
             double nominalSourceFrames = (double) outputFrames * sourceRate / outputRate;
             double targetFrame = Math.max(0.0,
                 (expectedSourceMsAtPresentation + advanceMs) * sourceRate / 1000.0);
+            int snapErrorFrames = fastMode
+                ? Math.round(FAST_LARGE_ERROR_MS * sourceRate / 1000.0f)
+                : largeErrorFrames;
             if (paused && initialized) {
                 if (!wasPaused) remaining = 0;
                 remaining += (advanceMs - appliedAdvanceMs) * sourceRate / 1000.0;
@@ -408,7 +442,7 @@ final class PlaybackTiming {
                 if (!initialized || forceRecheck || forceJump || resumed || advanceMs != appliedAdvanceMs
                     || (remaining == 0 && Math.abs(targetFrame - index) > 2 * thresholdFrames)) {
                     double error = targetFrame - index;
-                    if (!initialized || forceJump || Math.abs(error) >= largeErrorFrames) {
+                    if (!initialized || forceJump || Math.abs(error) >= snapErrorFrames) {
                         jumpFromFrame = initialized ? (int) Math.round(index) : -1;
                         index = targetFrame;
                         remaining = 0;
@@ -421,7 +455,8 @@ final class PlaybackTiming {
                     appliedAdvanceMs = advanceMs;
                 }
             }
-            double maxCorrection = 0.015 * nominalSourceFrames;
+            double slewRate = fastMode ? 0.045 : 0.015;
+            double maxCorrection = slewRate * nominalSourceFrames;
             double correction = Math.max(-maxCorrection, Math.min(maxCorrection, remaining));
             remaining -= correction;
             double start = index;
@@ -547,6 +582,25 @@ final class PlaybackTiming {
     }
 
     static boolean pendingMature(double shiftFromLastMs, long pendingAgeNs, boolean speakerOutput) {
+        return pendingMature(shiftFromLastMs, pendingAgeNs, speakerOutput, false);
+    }
+
+    static boolean pendingMature(
+        double shiftFromLastMs, long pendingAgeNs, boolean speakerOutput, boolean fastMode
+    ) {
+        if (fastMode) {
+            if (speakerOutput) {
+                return Math.abs(shiftFromLastMs) > 3000.0
+                    ? pendingAgeNs >= 300_000_000L
+                    : pendingAgeNs >= 550_000_000L;
+            }
+            if (Math.abs(shiftFromLastMs) > 3000.0) {
+                return pendingAgeNs >= 220_000_000L;
+            }
+            return Math.abs(shiftFromLastMs) <= 150.0
+                ? pendingAgeNs > 0
+                : pendingAgeNs >= 350_000_000L;
+        }
         if (speakerOutput) {
             return Math.abs(shiftFromLastMs) > 3000.0
                 ? pendingAgeNs >= 650_000_000L
@@ -601,7 +655,19 @@ final class PlaybackTiming {
     static boolean shouldAutoScanNextSong(
         long msSinceRealMatch, long msUnmatchedMusic, long msQuietSinceReal
     ) {
+        return shouldAutoScanNextSong(msSinceRealMatch, msUnmatchedMusic, msQuietSinceReal, false);
+    }
+
+    static boolean shouldAutoScanNextSong(
+        long msSinceRealMatch, long msUnmatchedMusic, long msQuietSinceReal, boolean fastMode
+    ) {
         long effectiveLostMs = Math.max(0L, msSinceRealMatch - Math.max(0L, msQuietSinceReal));
+        if (fastMode) {
+            if (msUnmatchedMusic >= 8_500L && effectiveLostMs >= 10_000L) {
+                return true;
+            }
+            return msUnmatchedMusic >= 4_500L && effectiveLostMs >= 14_000L;
+        }
         if (msUnmatchedMusic >= 20_000L && effectiveLostMs >= 22_000L) {
             return true;
         }

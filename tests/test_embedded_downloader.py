@@ -775,7 +775,7 @@ def test_clean_mode_fetch_skips_direct_explicit_url_and_picks_clean_edit(tmp_pat
     monkeypatch.setattr(
         ed,
         "_iter_search",
-        lambda title, artist, is_active=None, clean_only=False, require_clean_tag=False: iter(
+        lambda title, artist, is_active=None, clean_only=False, require_clean_tag=False, fast_mode=False: iter(
             [clean_url]
         ),
     )
@@ -793,3 +793,15 @@ def test_clean_mode_fetch_skips_direct_explicit_url_and_picks_clean_edit(tmp_pat
     assert json.loads(raw) == {"video": clean_url}
     assert direct_url not in downloaded_urls
     assert target.read_bytes() == b"clean-audio"
+
+
+def test_fast_mode_options_and_fetch_budget(tmp_path, monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    fast_opts = ed.options(
+        tmp_path, tmp_path / "qjs", lambda _p: None, fast_mode=True
+    )
+    assert fast_opts["format"] == ed.FAST_PLAYABLE
+    assert fast_opts["socket_timeout"] == 4
+    assert fast_opts["retries"] == 1
+    assert fast_opts["throttledratelimit"] == 65536
+    assert ed.FAST_FETCH_BUDGET_S < ed.MAX_FETCH_BUDGET_S

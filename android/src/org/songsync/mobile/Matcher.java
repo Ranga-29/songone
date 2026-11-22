@@ -1082,6 +1082,43 @@ final class Matcher {
         return null;
     }
 
+    /**
+     * Live concert / DJ tempo tolerance fallback: when a live performance plays slightly faster
+     * or slower (+/-2..4%) than the studio master, probe short warped slices near expected/whole-track
+     * and map the match end-sample back to unwarped query length.
+     */
+    Hit locateWithConcertTempoTolerance(float[] query, int expectedSample) {
+        ensureIndex();
+        if (query == null || query.length < 3 * RATE || reference.length < 4 * RATE) return null;
+        int sliceLen = Math.min(query.length, 4 * RATE);
+        float[] slice = sliceLen == query.length
+            ? query
+            : Arrays.copyOfRange(query, query.length - sliceLen, query.length);
+        Hit best = null;
+        for (double liveTempo : new double[]{0.97, 1.03, 0.95, 1.05}) {
+            float[] warped = resampleLinear(slice, 1.0 / liveTempo);
+            if (warped.length < 2 * RATE || reference.length < warped.length) continue;
+            Hit h = null;
+            if (expectedSample >= 0) {
+                int center = Math.max(0, Math.min(reference.length - warped.length,
+                    expectedSample + (query.length - sliceLen)));
+                h = trackRange(warped, center - 6 * RATE, center + 6 * RATE, "concert_tempo");
+            }
+            if (h == null) {
+                Hit[] cands = locateCandidates(warped, 1, false);
+                if (cands.length > 0 && cands[0].score >= 0.34) {
+                    h = new Hit(cands[0].start, cands[0].score, "concert_tempo");
+                }
+            }
+            if (h != null && (best == null || h.score > best.score)) {
+                int endInRef = Math.min(reference.length, h.start + warped.length);
+                int equivalentStart = Math.max(0, endInRef - query.length);
+                best = new Hit(equivalentStart, h.score, "concert_tempo");
+            }
+        }
+        return best;
+    }
+
     private static float[] resampleLinear(float[] src, double speedRatio) {
         int outLen = (int) Math.round(src.length / speedRatio);
         if (outLen < RATE) return new float[0];

@@ -18,6 +18,13 @@ final class SongIdentityTracker {
     static final long CANDIDATE_RECHECK_INTERVAL_MS = 4_500L;
     static final int ANTI_STARVATION_COUNT = 4;
 
+    // Fast/concert continuous song-change detection constants.
+    static final long FAST_CONTINUOUS_POLL_MS = 5_000L;
+    static final long FAST_CANDIDATE_POLL_MS = 2_000L;
+    static final long FAST_MIN_UNMATCHED_FOR_SINGLE_CONFIDENT_MS = 4_500L;
+    static final long FAST_MIN_UNMATCHED_FOR_CORROBORATED_MS = 1_500L;
+    static final int FAST_ANTI_STARVATION_COUNT = 3;
+
     private String confirmedKey = "";
     private long confirmedAtMs;
     private long lastLocalMatchMs;
@@ -63,12 +70,24 @@ final class SongIdentityTracker {
     synchronized Decision onOnlineResult(
         long seq, String key, boolean confident, double offsetSec, long clipStartMs, long nowMs
     ) {
+        return onOnlineResult(seq, key, confident, offsetSec, clipStartMs, nowMs, false);
+    }
+
+    synchronized Decision onOnlineResult(
+        long seq, String key, boolean confident, double offsetSec, long clipStartMs, long nowMs, boolean fastMode
+    ) {
         if (!acceptSequence(seq)) return Decision.IGNORE;
-        return onOnlineResult(key, confident, offsetSec, clipStartMs, nowMs);
+        return onOnlineResult(key, confident, offsetSec, clipStartMs, nowMs, fastMode);
     }
 
     synchronized Decision onOnlineResult(
         String key, boolean confident, double offsetSec, long clipStartMs, long nowMs
+    ) {
+        return onOnlineResult(key, confident, offsetSec, clipStartMs, nowMs, false);
+    }
+
+    synchronized Decision onOnlineResult(
+        String key, boolean confident, double offsetSec, long clipStartMs, long nowMs, boolean fastMode
     ) {
         if (key == null || key.isEmpty()) return Decision.IGNORE;
         if (!confirmedKey.isEmpty() && confirmedKey.equals(key)) {
@@ -93,6 +112,14 @@ final class SongIdentityTracker {
             return Decision.CANDIDATE;
         }
 
+        long msSinceLocal = nowMs - lastLocalMatchMs;
+        // In Fast/concert mode, a confident different Shazam match when local correlation
+        // has continuously missed the current song for >= 4.5s is strong dual-signal evidence.
+        if (fastMode && confident && msSinceLocal >= FAST_MIN_UNMATCHED_FOR_SINGLE_CONFIDENT_MS) {
+            confirm(key, nowMs);
+            return Decision.SWITCH;
+        }
+
         boolean sameCand = key.equals(candidateKey)
             && (nowMs - candidateFirstAtMs) <= CANDIDATE_WINDOW_MS
             && RecognitionState.RecognitionEvidence.agrees(
@@ -107,7 +134,15 @@ final class SongIdentityTracker {
         candidateOffsetSec = offsetSec;
         candidateClipStartMs = clipStartMs;
         candidateHadConfident = candidateHadConfident || confident;
-        long msSinceLocal = nowMs - lastLocalMatchMs;
+        if (fastMode) {
+            if ((candidateCount >= 2 && candidateHadConfident)
+                || (candidateCount >= 2 && msSinceLocal >= FAST_MIN_UNMATCHED_FOR_CORROBORATED_MS)
+                || candidateCount >= FAST_ANTI_STARVATION_COUNT) {
+                confirm(key, nowMs);
+                return Decision.SWITCH;
+            }
+            return Decision.CANDIDATE;
+        }
         if ((candidateCount >= 2 && candidateHadConfident && msSinceLocal >= MIN_UNMATCHED_FOR_SWITCH_MS)
             || candidateCount >= ANTI_STARVATION_COUNT) {
             confirm(key, nowMs);
@@ -121,6 +156,21 @@ final class SongIdentityTracker {
             return Long.MAX_VALUE;
         }
         return candidateKey.isEmpty() ? RECHECK_INTERVAL_MS : CANDIDATE_RECHECK_INTERVAL_MS;
+    }
+
+    synchronized long nextCheckDelayMs(
+        long msSinceLocalMatch, boolean audibleExternal, boolean fastMode
+    ) {
+        if (!fastMode) {
+            return nextCheckDelayMs(msSinceLocalMatch, audibleExternal);
+        }
+        if (!audibleExternal) {
+            return Long.MAX_VALUE;
+        }
+        if (!candidateKey.isEmpty() || msSinceLocalMatch >= 2_000L) {
+            return FAST_CANDIDATE_POLL_MS;
+        }
+        return FAST_CONTINUOUS_POLL_MS;
     }
 
     private void startCandidate(

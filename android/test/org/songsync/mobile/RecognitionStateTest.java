@@ -46,6 +46,42 @@ public class RecognitionStateTest {
         int noisePeak = peakAbs(cappedNoise);
         check(noisePeak <= 1250,
             "Low SNR signal below 2x noise floor must cap gain at 12x, peak=" + noisePeak);
+        testConcertBassFilterPreservesVocals();
+    }
+
+    private static void testConcertBassFilterPreservesVocals() {
+        int n = 2 * 16000;
+        short[] subHeavy = new short[n];
+        for (int i = 0; i < n; i++) {
+            double t = i / 16000.0;
+            // Heavy 65 Hz PA subwoofer boom + moderate 900 Hz vocal/synth signal.
+            double sample = 22000.0 * Math.sin(2.0 * Math.PI * 65.0 * t)
+                + 1400.0 * Math.sin(2.0 * Math.PI * 900.0 * t);
+            subHeavy[i] = (short) Math.round(sample);
+        }
+        short[] cleaned = RecognitionState.prepareConcertLookupClip(subHeavy, 0.002);
+        double rawBass = goertzelMag(subHeavy, 16000, 65.0);
+        double rawVocal = goertzelMag(subHeavy, 16000, 900.0);
+        double cleanBass = goertzelMag(cleaned, 16000, 65.0);
+        double cleanVocal = goertzelMag(cleaned, 16000, 900.0);
+        double ratioBefore = rawVocal / Math.max(1e-6, rawBass);
+        double ratioAfter = cleanVocal / Math.max(1e-6, cleanBass);
+        check(ratioAfter >= ratioBefore * 8.0,
+            "Concert filter should strongly improve vocal-to-sub-bass ratio, before="
+                + ratioBefore + " after=" + ratioAfter);
+        check(cleanVocal > rawVocal * 4.0,
+            "Concert filter should normalize and boost preserved 900Hz vocal signal, before="
+                + rawVocal + " after=" + cleanVocal);
+    }
+
+    private static double goertzelMag(short[] samples, int rate, double freq) {
+        double omega = 2.0 * Math.PI * freq / rate;
+        double re = 0.0, im = 0.0;
+        for (int i = 0; i < samples.length; i++) {
+            re += samples[i] * Math.cos(omega * i);
+            im += samples[i] * Math.sin(omega * i);
+        }
+        return Math.hypot(re, im) / samples.length;
     }
 
     private static int peakAbs(short[] samples) {

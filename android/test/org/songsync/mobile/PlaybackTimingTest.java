@@ -286,6 +286,20 @@ public final class PlaybackTimingTest {
             "Loud audible music briefly unmatched must wait for 5 trailing checks");
         check(PlaybackTiming.shouldAutoPauseImmediate(2600L, 5, false, true),
             "Sustained confirmed non-match even with ambient noise must auto-pause");
+
+        // Fast mode convergence: 4.5% smooth slew, 85ms snap, fast pendingMature & auto-scan.
+        PlaybackTiming.SampleCursor fastCursor = new PlaybackTiming.SampleCursor(1000);
+        fastCursor.nextBlock(3000.0, 100, 1000, 0, false, true, false, true);
+        PlaybackTiming.Block fastSlew = fastCursor.nextBlock(3160.0, 100, 1000, 0, false, true, false, true);
+        near(1.045, fastSlew.step);
+        PlaybackTiming.Block fastSnap = fastCursor.nextBlock(3360.0, 100, 1000, 0, false, true, false, true);
+        check(fastSnap.jumpFromFrame >= 0, "Fast mode should crossfade snap errors >= 85ms");
+        check(PlaybackTiming.pendingMature(600.0, 360_000_000L, false, true),
+            "Fast mode confirms shifts in 350ms");
+        check(PlaybackTiming.pendingMature(4000.0, 230_000_000L, false, true),
+            "Fast mode confirms large seeks in 220ms");
+        check(PlaybackTiming.shouldAutoScanNextSong(10_500L, 9_000L, 0L, true),
+            "Fast mode triggers next-song scan quickly when music stops matching");
     }
 
     private static void check(boolean condition, String message) {

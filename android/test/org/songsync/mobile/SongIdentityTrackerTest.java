@@ -66,6 +66,33 @@ public class SongIdentityTrackerTest {
         starv.onOnlineResult(5L, "candX", false, 5.0, finalClipMs + 10_000L, finalClipMs + 10_500L);
         check(starv.nextCheckDelayMs(10_000L, true) == SongIdentityTracker.CANDIDATE_RECHECK_INTERVAL_MS,
             "Pending candidate shortens cadence to 4.5s");
+
+        // Fast/concert mode: continuous background polling even while local match is fresh,
+        // rapid escalation on candidate, and confident switching without spurious blips.
+        SongIdentityTracker fast = new SongIdentityTracker();
+        long ft = 500_000L;
+        fast.confirm("song1", ft);
+        check(fast.nextCheckDelayMs(0L, true, true) == SongIdentityTracker.FAST_CONTINUOUS_POLL_MS,
+            "Fast mode must poll continuously even while synced");
+        check(fast.nextCheckDelayMs(0L, false, true) == Long.MAX_VALUE,
+            "Fast mode pauses polling during complete silence");
+        // Single non-confident blip while locally synced must NOT switch.
+        SongIdentityTracker.Decision fd1 = fast.onOnlineResult(
+            1L, "song2", false, 10.0, ft + 5_000L, ft + 5_200L, true);
+        check(fd1 == SongIdentityTracker.Decision.CANDIDATE,
+            "Non-confident single poll while synced must remain candidate only");
+        check(fast.nextCheckDelayMs(0L, true, true) == SongIdentityTracker.FAST_CANDIDATE_POLL_MS,
+            "Candidate detection in Fast mode escalates check cadence to 2s");
+        // Second agreeing confident observation rapidly switches.
+        SongIdentityTracker.Decision fd2 = fast.onOnlineResult(
+            2L, "song2", true, 12.1, ft + 7_000L, ft + 7_300L, true);
+        check(fd2 == SongIdentityTracker.Decision.SWITCH && "song2".equals(fast.confirmedKey()),
+            "Agreeing fast-mode candidate must confirm song change quickly");
+        // Confident Shazam change + sustained >= 4.5s local loss triggers direct confident switch.
+        SongIdentityTracker.Decision fd3 = fast.onOnlineResult(
+            3L, "song3", true, 22.0, ft + 15_000L, ft + 15_200L, true);
+        check(fd3 == SongIdentityTracker.Decision.SWITCH && "song3".equals(fast.confirmedKey()),
+            "Confident new track paired with >=4.5s local mismatch should switch immediately");
     }
 
     private static void check(boolean condition, String message) {

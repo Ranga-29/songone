@@ -37,7 +37,29 @@ public final class MatcherTest {
         testPhonkRepetitiveLoopRecovery();
         testSignalQualityAndQuietLowVolumeV14();
         testVersionVerificationAndRepeatedChorusV15();
+        testConcertTempoToleranceFallback();
         System.out.println("Android matching passed for noisy excerpts, drift, repeats, edited clips, filtering, low-volume SNR, v15 versions, and ambiguous audio.");
+    }
+
+    private static void testConcertTempoToleranceFallback() {
+        int rate = Matcher.RATE;
+        float[] studio = musicalTrack(99, 28, rate);
+        Matcher matcher = new Matcher(studio);
+        // Simulate a 4s live concert excerpt played ~3% faster at +12s in the track.
+        int startSample = 12 * rate;
+        int liveLen = 4 * rate;
+        float[] fastConcert = new float[liveLen];
+        for (int i = 0; i < liveLen; i++) {
+            double srcPos = startSample + i * 1.03;
+            int idx = Math.min(studio.length - 2, (int) Math.floor(srcPos));
+            double frac = srcPos - idx;
+            fastConcert[i] = (float) (studio[idx] + (studio[idx + 1] - studio[idx]) * frac);
+        }
+        Matcher.Hit hit = matcher.locateWithConcertTempoTolerance(fastConcert, startSample);
+        if (hit == null || Math.abs(hit.start - startSample) > rate / 2) {
+            throw new AssertionError("Concert tempo fallback failed on +3% live clip, got "
+                + (hit == null ? null : hit.start));
+        }
     }
 
     private static void testVersionVerificationAndRepeatedChorusV15() {

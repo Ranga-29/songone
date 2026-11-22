@@ -99,8 +99,16 @@ public final class EmbeddedDownloader {
         Consumer<String> stages, Supplier<String> videoLookup, CandidateVerifier verifier,
         boolean cleanOnly, boolean trackIsExplicit
     ) throws IOException {
+        return fetch(context, track, target, active, stages, videoLookup, verifier, cleanOnly, trackIsExplicit, false);
+    }
+
+    static String fetch(
+        Context context, OnlineService.Track track, File target, BooleanSupplier active,
+        Consumer<String> stages, Supplier<String> videoLookup, CandidateVerifier verifier,
+        boolean cleanOnly, boolean trackIsExplicit, boolean fastMode
+    ) throws IOException {
         return runPythonFetch(context, false, track.video, track.title, track.artist,
-            target, active, stages, videoLookup, verifier, cleanOnly, trackIsExplicit);
+            target, active, stages, videoLookup, verifier, cleanOnly, trackIsExplicit, fastMode);
     }
 
     static boolean fetchHQ(
@@ -117,7 +125,7 @@ public final class EmbeddedDownloader {
         if (videoUrl == null || videoUrl.isEmpty() || !active.getAsBoolean()) return false;
         try {
             String video = runPythonFetch(context, true, videoUrl, title, artist,
-                target, active, ignored -> { }, null, null, cleanOnly, trackIsExplicit);
+                target, active, ignored -> { }, null, null, cleanOnly, trackIsExplicit, false);
             return video != null && target.isFile() && target.length() > 0;
         } catch (IOException ignored) {
             return false;
@@ -127,7 +135,7 @@ public final class EmbeddedDownloader {
     private static String runPythonFetch(
         Context context, boolean highQuality, String videoUrl, String title, String artist,
         File target, BooleanSupplier active, Consumer<String> stages, Supplier<String> videoLookup,
-        CandidateVerifier verifier, boolean cleanOnly, boolean trackIsExplicit
+        CandidateVerifier verifier, boolean cleanOnly, boolean trackIsExplicit, boolean fastMode
     ) throws IOException {
         if (!active.getAsBoolean()) return null;
         Context app = context.getApplicationContext();
@@ -148,7 +156,8 @@ public final class EmbeddedDownloader {
                     Boolean.valueOf(cleanOnly), Boolean.valueOf(trackIsExplicit))
                 : mod.callAttr("fetch", videoUrl, title, artist,
                     target.getAbsolutePath(), engine.getAbsolutePath(), state,
-                    Boolean.FALSE, Boolean.valueOf(cleanOnly), Boolean.valueOf(trackIsExplicit));
+                    Boolean.FALSE, Boolean.valueOf(cleanOnly), Boolean.valueOf(trackIsExplicit),
+                    Boolean.valueOf(fastMode));
             if (!active.getAsBoolean()) return null;
             if (result == null) throw new IOException("The downloader stopped before returning audio.");
             JSONObject outcome = new JSONObject(result.toString());

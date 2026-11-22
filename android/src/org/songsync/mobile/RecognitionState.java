@@ -75,32 +75,68 @@ final class RecognitionState {
      * and using smooth tanh soft-limiting above high peaks.
      */
     static short[] prepareLookupClip(short[] raw, double noiseFloorRms) {
+        return prepareLookupClip(raw, noiseFloorRms, false);
+    }
+
+    /**
+     * Prepare 16 kHz mic audio for Shazam fingerprinting. In concert/fast mode, a 1st-order
+     * ~200 Hz high-pass strips PA subwoofer rumble that otherwise crushes peak normalization below
+     * Shazam's 250-5500 Hz fingerprint band.
+     */
+    static short[] prepareConcertLookupClip(short[] raw, double noiseFloorRms) {
+        return prepareLookupClip(raw, noiseFloorRms, true);
+    }
+
+    private static short[] prepareLookupClip(short[] raw, double noiseFloorRms, boolean highPassBass) {
         if (raw == null || raw.length == 0) return raw;
+        short[] src = raw;
+        if (highPassBass && raw.length >= 64) {
+            short[] filtered = new short[raw.length];
+            // 2nd-order Butterworth high-pass @ 210 Hz (fs = 16 kHz) to attenuate PA subwoofer boom
+            // while keeping Shazam's 250-5500 Hz fingerprint band intact.
+            final double b0 = 0.94335;
+            final double b1 = -1.88671;
+            final double b2 = 0.94335;
+            final double a1 = -1.88349;
+            final double a2 = 0.88992;
+            double x1 = raw[0], x2 = raw[0];
+            double y1 = 0.0, y2 = 0.0;
+            for (int i = 0; i < raw.length; i++) {
+                double x0 = raw[i];
+                double y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+                x2 = x1;
+                x1 = x0;
+                y2 = y1;
+                y1 = y0;
+                filtered[i] = (short) Math.max(-32767, Math.min(32767, Math.round(y0)));
+            }
+            src = filtered;
+        }
         double sum = 0.0;
-        for (short s : raw) sum += s;
-        double mean = sum / raw.length;
+        for (short s : src) sum += s;
+        double mean = sum / src.length;
         double sumSq = 0.0;
         double peak = 0.0;
-        for (short s : raw) {
+        for (short s : src) {
             double centered = s - mean;
             sumSq += centered * centered;
             double abs = Math.abs(centered);
             if (abs > peak) peak = abs;
         }
-        double rmsNorm = Math.sqrt(sumSq / raw.length) / 32768.0;
-        double rms = Math.sqrt(sumSq / raw.length);
+        double rmsNorm = Math.sqrt(sumSq / src.length) / 32768.0;
+        double rms = Math.sqrt(sumSq / src.length);
         boolean allowHighGain = Double.isFinite(noiseFloorRms) && noiseFloorRms > 0.0
             && rmsNorm >= 2.0 * noiseFloorRms;
         double maxGain = allowHighGain ? 24.0 : 12.0;
         double gain = (rms > 6.0 && peak > 0.0 && peak < 12000.0)
             ? Math.min(maxGain, 18000.0 / peak)
             : 1.0;
-        if (Math.abs(mean) < 1.0 && gain <= 1.01) return raw;
-        short[] out = new short[raw.length];
+        if (!highPassBass && Math.abs(mean) < 1.0 && gain <= 1.01) return src;
+        short[] out = new short[src.length];
         double knee = 26000.0;
         double headroom = 32767.0 - knee;
-        for (int i = 0; i < raw.length; i++) {
-            double v = (raw[i] - mean) * gain;
+        for (int i = 0; i < src.length; i++) {
+            double v = (src[i] - mean) * gain;
             double av = Math.abs(v);
             if (av > knee && headroom > 1.0) {
                 double excess = (av - knee) / headroom;
