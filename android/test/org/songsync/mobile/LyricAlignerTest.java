@@ -12,6 +12,7 @@ public final class LyricAlignerTest {
         testSpeedBasedWordAlignmentTracksAsymmetricVocalBursts();
         testSelectsBestMatchingAlternateFromAudio();
         testPlainLyricsSkipInstrumentalGapAndPreserveTamilTokens();
+        testRespectsStrongAcousticIntroHintOverSkitIntroNoise();
         System.out.println("LyricAlignerTest: ok");
     }
 
@@ -183,6 +184,34 @@ public final class LyricAlignerTest {
         assertTrue(aligned.synced.get(2).timeMs >= 11500,
             "third line should land after the instrumental gap (~13s), got " + aligned.synced.get(2).timeMs);
         assertEqual(2, aligned.synced.get(0).words.size(), "Tamil words tokenized cleanly");
+    }
+
+    private static void testRespectsStrongAcousticIntroHintOverSkitIntroNoise() {
+        // Music video has spoken/skit activity during 0..48s before song starts at +50s.
+        int introMs = 50000;
+        int[][] spans = {
+            {5000, 12000},   // MV spoken skit noise
+            {20000, 34000},  // MV spoken skit noise
+            {15000 + introMs, 18000 + introMs},
+            {22000 + introMs, 25000 + introMs},
+            {30000 + introMs, 33000 + introMs},
+            {38000 + introMs, 41000 + introMs},
+        };
+        float[] audio = synthSong(100000, spans, 0.015);
+        LyricAligner.VocalFeatures feat = LyricAligner.extractFeatures(audio);
+        LyricsService.Lyrics lrc = new LyricsService.Lyrics(
+            "MV Track", "Artist", 95, false,
+            LyricsService.parseLrc(
+                "[00:15.00]First sung line\n"
+                    + "[00:22.00]Second sung line\n"
+                    + "[00:30.00]Third sung line\n"
+                    + "[00:38.00]Fourth sung line\n"),
+            "", "lrclib");
+
+        LyricsService.Lyrics aligned = LyricAligner.align(lrc, feat, Integer.valueOf(50190));
+        assertTrue(Math.abs(aligned.alignedShiftMs - introMs) <= 2500,
+            "strong acoustic intro hint (+50s) must anchor alignment instead of jumping to skit intro, got "
+                + aligned.alignedShiftMs);
     }
 
     private static void assertTrue(boolean cond, String message) {

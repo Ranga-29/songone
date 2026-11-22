@@ -472,16 +472,26 @@ final class LyricAligner {
         int audioDurMs = features.durationMs;
         int lrcDurMs = lyrics.durationSec > 0 ? lyrics.durationSec * 1000 : 0;
 
-        int minShift = -30_000;
-        int maxShift = 30_000;
-        if (audioDurMs > 0 && lrcDurMs > 0) {
-            int durDiff = audioDurMs - lrcDurMs;
-            minShift = Math.min(minShift, durDiff - 15_000);
-            maxShift = Math.max(maxShift, durDiff + 15_000);
-        }
-        if (shazamHintAudioShiftMs != null) {
-            minShift = Math.min(minShift, shazamHintAudioShiftMs.intValue() - 14_000);
-            maxShift = Math.max(maxShift, shazamHintAudioShiftMs.intValue() + 14_000);
+        boolean hasStrongAcousticHint = shazamHintAudioShiftMs != null
+            && Math.abs(shazamHintAudioShiftMs.intValue()) >= 3000;
+        int minShift;
+        int maxShift;
+        if (hasStrongAcousticHint) {
+            int hint = shazamHintAudioShiftMs.intValue();
+            minShift = hint - 6500;
+            maxShift = hint + 6500;
+        } else {
+            minShift = -30_000;
+            maxShift = 30_000;
+            if (audioDurMs > 0 && lrcDurMs > 0) {
+                int durDiff = audioDurMs - lrcDurMs;
+                minShift = Math.min(minShift, durDiff - 15_000);
+                maxShift = Math.max(maxShift, durDiff + 15_000);
+            }
+            if (shazamHintAudioShiftMs != null) {
+                minShift = Math.min(minShift, shazamHintAudioShiftMs.intValue() - 12_000);
+                maxShift = Math.max(maxShift, shazamHintAudioShiftMs.intValue() + 12_000);
+            }
         }
         minShift = Math.max(-95_000, minShift);
         maxShift = Math.min(95_000, maxShift);
@@ -500,22 +510,30 @@ final class LyricAligner {
                 ? (0.018 + 1.4 * Math.abs(alpha - 1.0))
                 : 0.0;
             for (int off = minShift; off <= maxShift; off += 100) {
-                double s = scoreGlobal(specs, features, off, alpha) - tempoPriorPenalty;
+                double s = scoreGlobal(specs, features, off, alpha)
+                    + hintPrior(off, shazamHintAudioShiftMs, audioDurMs, lrcDurMs)
+                    - tempoPriorPenalty;
                 insertTopPeak(topOffsets, topTempos, topScores, off, alpha, s);
             }
         }
 
-        // Always also refine near 0 ms so small <250 ms LRC offsets are tested at 20 ms resolution.
-        int bestOffset = 0;
+        int bestOffset = hasStrongAcousticHint ? shazamHintAudioShiftMs.intValue() : 0;
         double bestTempo = 1.0;
-        double bestScore = zeroScore;
+        double bestScore = hasStrongAcousticHint
+            ? (scoreGlobal(specs, features, bestOffset, 1.0)
+                + hintPrior(bestOffset, shazamHintAudioShiftMs, audioDurMs, lrcDurMs))
+            : zeroScore;
 
-        for (int fineOff = -240; fineOff <= 240; fineOff += 20) {
-            double s = scoreGlobal(specs, features, fineOff, 1.0);
-            if (s > bestScore) {
-                bestScore = s;
-                bestOffset = fineOff;
-                bestTempo = 1.0;
+        if (!hasStrongAcousticHint) {
+            // Refine near 0 ms so small <250 ms LRC offsets are tested at 20 ms resolution.
+            for (int fineOff = -240; fineOff <= 240; fineOff += 20) {
+                double s = scoreGlobal(specs, features, fineOff, 1.0)
+                    + hintPrior(fineOff, shazamHintAudioShiftMs, audioDurMs, lrcDurMs);
+                if (s > bestScore) {
+                    bestScore = s;
+                    bestOffset = fineOff;
+                    bestTempo = 1.0;
+                }
             }
         }
         for (int p = 0; p < topK; p++) {
@@ -526,7 +544,9 @@ final class LyricAligner {
                 ? (0.018 + 1.4 * Math.abs(alpha - 1.0))
                 : 0.0;
             for (int off = center - 220; off <= center + 220; off += 20) {
-                double s = scoreGlobal(specs, features, off, alpha) - tempoPriorPenalty;
+                double s = scoreGlobal(specs, features, off, alpha)
+                    + hintPrior(off, shazamHintAudioShiftMs, audioDurMs, lrcDurMs)
+                    - tempoPriorPenalty;
                 if (s > bestScore) {
                     bestScore = s;
                     bestOffset = off;
@@ -537,13 +557,15 @@ final class LyricAligner {
 
         double gainOverZero = bestScore - zeroScore;
         boolean hintMatches = shazamHintAudioShiftMs != null
-            && Math.abs(bestOffset - shazamHintAudioShiftMs.intValue()) <= 2800;
+            && Math.abs(bestOffset - shazamHintAudioShiftMs.intValue()) <= 6500;
         boolean durDiffHelps = audioDurMs > 0 && lrcDurMs > 0
             && Math.abs(audioDurMs - lrcDurMs) > 4000
             && Math.abs((audioDurMs - bestOffset) - lrcDurMs) + 2500 < Math.abs(audioDurMs - lrcDurMs);
 
         boolean accept;
-        if (Math.abs(bestOffset) <= 80 && Math.abs(bestTempo - 1.0) < 1e-4) {
+        if (hasStrongAcousticHint) {
+            accept = true;
+        } else if (Math.abs(bestOffset) <= 80 && Math.abs(bestTempo - 1.0) < 1e-4) {
             accept = gainOverZero > 0.010;
         } else if (Math.abs(bestOffset) <= 600 && Math.abs(bestTempo - 1.0) < 1e-4) {
             accept = gainOverZero > 0.018;
@@ -599,6 +621,23 @@ final class LyricAligner {
         return base;
     }
 
+    private static double hintPrior(
+        int offsetMs, Integer shazamHintAudioShiftMs, int audioDurMs, int lrcDurMs
+    ) {
+        double bonus = 0.0;
+        if (shazamHintAudioShiftMs != null) {
+            double diff = (offsetMs - shazamHintAudioShiftMs.intValue()) / 2400.0;
+            double peak = Math.abs(shazamHintAudioShiftMs.intValue()) >= 3000 ? 0.22 : 0.08;
+            bonus += peak * Math.exp(-0.5 * diff * diff);
+        } else if (audioDurMs > 0 && lrcDurMs > 0) {
+            int durDiff = audioDurMs - lrcDurMs;
+            if (durDiff > 10_000 && offsetMs < -3000) {
+                bonus -= 0.08;
+            }
+        }
+        return bonus;
+    }
+
     private static double scoreGlobal(
         List<LineSpec> specs, VocalFeatures features, int offsetMs, double alpha
     ) {
@@ -609,8 +648,8 @@ final class LyricAligner {
             LineSpec sp = specs.get(i);
             double sMs = offsetMs + alpha * sp.lrcTimeMs;
             double eMs = sMs + alpha * sp.estSpeechMs;
-            if (sMs < -1500 || sMs > durMs + 1500) {
-                sum -= 0.35;
+            if (sMs < -500 || sMs > durMs + 1500) {
+                sum -= 0.85;
                 wSum += 1.0;
                 continue;
             }

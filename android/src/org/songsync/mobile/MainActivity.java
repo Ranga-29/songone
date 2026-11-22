@@ -1594,6 +1594,7 @@ public final class MainActivity extends Activity {
         String requestKey, String title, String artist, String album, int durationSec, String fallbackPlain
     ) {
         if (title == null || title.trim().isEmpty()) return;
+        if (requestKey != null && requestKey.equals(lyricsRequestKey)) return;
         lyricsRequestKey = requestKey;
         lyricsRequestDurationSec = durationSec;
         if (requestKey == null || !requestKey.contains(":studio")) {

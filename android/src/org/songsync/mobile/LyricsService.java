@@ -631,6 +631,10 @@ final class LyricsService {
                     int lastLineMs = parsedSynced.get(parsedSynced.size() - 1).timeMs;
                     if (lastLineMs > c.durationSec * 1000 + 15_000) {
                         score -= 20;
+                    } else if (c.durationSec >= 90 && parsedSynced.size() >= 4
+                        && lastLineMs < c.durationSec * 720L) {
+                        // Penalize truncated LRCs that stop well before the song ends (e.g., 145s out of 233s).
+                        score -= 26;
                     }
                 }
             }
@@ -804,18 +808,21 @@ final class LyricsService {
                     boolean exactDurationGood = durationSec <= 0
                         || (exact != null && exact.durationSec > 0 && Math.abs(exact.durationSec - durationSec) <= 4);
                     if (exact != null && exactDurationGood && (!exact.syncedLyrics.isEmpty() || exact.instrumental)) {
-                        List<Candidate> combined = new ArrayList<>();
-                        combined.add(exact);
-                        if (!exact.instrumental) {
-                            try {
-                                List<Candidate> byFields = requestSearch(
-                                    "track_name=" + enc(title) + "&artist_name=" + enc(artist));
-                                combined.addAll(rankCandidates(
-                                    byFields, title, artist, album, durationSec, fallbackPlain));
-                            } catch (IOException | JSONException ignored) {
-                            }
+                        if (exact.instrumental) {
+                            return new FetchResult(toLyrics(exact, "lrclib"), false);
                         }
-                        return new FetchResult(buildLyricsWithAlternates(exact, combined), false);
+                        List<Candidate> pool = new ArrayList<>();
+                        pool.add(exact);
+                        try {
+                            List<Candidate> byFields = requestSearch(
+                                "track_name=" + enc(title) + "&artist_name=" + enc(artist));
+                            pool.addAll(byFields);
+                        } catch (IOException | JSONException ignored) {
+                        }
+                        List<Candidate> rankedPool = rankCandidates(
+                            pool, title, artist, album, durationSec, fallbackPlain);
+                        Candidate primary = rankedPool.isEmpty() ? exact : rankedPool.get(0);
+                        return new FetchResult(buildLyricsWithAlternates(primary, rankedPool), false);
                     }
                     if (exact != null && exact.hasAnyLyrics()) {
                         plainFallback = exact;

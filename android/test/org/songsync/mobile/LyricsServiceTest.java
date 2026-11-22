@@ -310,6 +310,22 @@ public final class LyricsServiceTest {
                 Arrays.asList(corruptMeta, cleanStudio),
                 "Everybody's Gonna Love Somebody", "Alfie Templeman", 236, "") == cleanStudio,
                 "Clean studio LRC must beat corrupted short-duration metadata LRC");
+
+        // Truncated LRC (claims 233s duration but stops at 144s) must lose to complete 228s LRC.
+        LyricsService.Candidate truncated = new LyricsService.Candidate(
+                "Beauty And A Beat", "Justin Bieber", 233, false,
+                "Show you off",
+                "[00:15.00]Line 1\n[00:45.00]Line 2\n[01:15.00]Line 3\n[02:24.00]Halfway stop"
+        );
+        LyricsService.Candidate complete = new LyricsService.Candidate(
+                "Beauty And A Beat", "Justin Bieber", 228, false,
+                "Show you off",
+                "[00:15.00]Line 1\n[01:00.00]Line 2\n[02:00.00]Line 3\n[03:40.00]Full ending"
+        );
+        assertTrue(LyricsService.pickBestCandidate(
+                Arrays.asList(truncated, complete),
+                "Beauty And A Beat", "Justin Bieber", 240, "") == complete,
+                "Complete full-song LRC must beat truncated half-song LRC");
     }
 
     private static void assertTrue(boolean cond, String message) {
