@@ -3696,7 +3696,14 @@ public final class MainActivity extends Activity {
                     verifiedDecodedByLink.clear();
                     verifiedMatcherByLink.clear();
                     verifiedIntroShiftByLink.clear();
-                }, () -> startOnlineLookup());
+                }, () -> {
+                    LyricsService.Lyrics lyr = rawFetchedLyrics;
+                    int retryDurMs = (lyr != null && lyr.durationSec > 0) ? lyr.durationSec * 1000 : 0;
+                    syncRecognizedDownload(
+                        dlTrack,
+                        retryDurMs,
+                        active.shortTrack || PlaybackTiming.isShortTrack(retryDurMs));
+                });
             } catch (IOException | RuntimeException error) {
                 devLog("lookup_error", error.getMessage(), active, System.nanoTime(), null, null, 0L);
                 update(active, () -> finishSession(friendlyErrorMessage(
@@ -3777,6 +3784,23 @@ public final class MainActivity extends Activity {
         return active.discoveredTrack == null || active.discoveredTrack.sameSong(candidate);
     }
 
+    private static String effectiveLockKey(Session active) {
+        if (active == null) return "";
+        if (active.lockedRecordingKey != null && !active.lockedRecordingKey.isEmpty()) {
+            return active.lockedRecordingKey;
+        }
+        if (active.discoveredTrack != null && active.discoveredTrack.key != null
+            && !active.discoveredTrack.key.isEmpty()) {
+            return active.discoveredTrack.key;
+        }
+        if (active.trackLabel != null && !active.trackLabel.isEmpty()
+            && !NO_RECORDING.equals(active.trackLabel)
+            && !"Waiting for next song…".equals(active.trackLabel)) {
+            return "local:" + active.trackLabel;
+        }
+        return "";
+    }
+
     private boolean isSelfPlaybackEcho(OnlineService.Recognition rec, long clipStartNs) {
         PcmPlayer player = pcmPlayer;
         Session cur = session;
@@ -3787,9 +3811,17 @@ public final class MainActivity extends Activity {
         String localKey = cur.lockedRecordingKey != null && !cur.lockedRecordingKey.isEmpty()
             ? cur.lockedRecordingKey
             : (cur.discoveredTrack != null ? cur.discoveredTrack.key : "");
-        return SelfPlaybackGuard.isLikelySelfEcho(
+        if (SelfPlaybackGuard.isLikelySelfEcho(
             rec.track.key, localKey, rec.offsetSeconds * 1000.0,
-            localPosAtClipStart, speaker, playing);
+            localPosAtClipStart, speaker, playing)) {
+            return true;
+        }
+        if (cur.discoveredTrack != null && cur.discoveredTrack.sameSong(rec.track)) {
+            return SelfPlaybackGuard.isLikelySelfEcho(
+                "same", "same", rec.offsetSeconds * 1000.0,
+                localPosAtClipStart, speaker, playing);
+        }
+        return false;
     }
 
     private void showTrack(OnlineService.Track track) {
@@ -3891,6 +3923,21 @@ public final class MainActivity extends Activity {
     }
 
     private void syncSearchedTrack(OnlineService.Track picked, int durationMs) {
+        syncTrackDownload(picked, durationMs, PlaybackTiming.isShortTrack(durationMs));
+    }
+
+    private void syncRecognizedDownload(
+        OnlineService.Track recognized, int hintedDurationMs, boolean shortTrackHint
+    ) {
+        syncTrackDownload(
+            recognized,
+            hintedDurationMs,
+            shortTrackHint || PlaybackTiming.isShortTrack(hintedDurationMs));
+    }
+
+    private void syncTrackDownload(
+        OnlineService.Track picked, int durationMs, boolean shortTrackHint
+    ) {
         if (picked == null || calibrating) return;
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             pendingSearchTrack = picked;
@@ -3920,14 +3967,26 @@ public final class MainActivity extends Activity {
             showRecording(Uri.fromFile(cachedFile), picked.displayName());
             listen.setEnabled(true);
             startSession();
+            Session startedSess = session;
+            if (startedSess != null) {
+                startedSess.discoveredTrack = picked;
+                startedSess.lockedRecordingKey = picked.key == null ? "" : picked.key;
+                String key = effectiveLockKey(startedSess);
+                if (!key.isEmpty()) startedSess.identityTracker.confirm(key, System.currentTimeMillis());
+            }
             return;
         }
         EmbeddedDownloader.warmUp(getApplicationContext());
         Session active = startOnlineTask("Downloading “" + picked.title + "”…");
         active.fastMode = fastModeEnabled;
-        active.shortTrack = PlaybackTiming.isShortTrack(durationMs);
+        active.shortTrack = shortTrackHint;
         active.discoveredTrack = picked;
         active.trackLabel = picked.displayName();
+        active.lockedRecordingKey = picked.key == null ? "" : picked.key;
+        String initKey = effectiveLockKey(active);
+        if (!initKey.isEmpty()) {
+            active.identityTracker.confirm(initKey, System.currentTimeMillis());
+        }
         new Thread(() -> downloadRecording(active, picked.displayName(), ".audio", file -> {
             boolean cleanOnly = cleanModeEnabled;
             boolean trackIsExplicit = cleanOnly && (picked.explicit
@@ -3945,7 +4004,7 @@ public final class MainActivity extends Activity {
             }
             active.hqTrackTitle = picked.title;
             active.hqTrackArtist = picked.artist;
-        }, () -> syncSearchedTrack(picked, durationMs)), "song-sync search download").start();
+        }, () -> syncTrackDownload(picked, durationMs, shortTrackHint)), "song-sync search download").start();
     }
 
     private interface Transfer {
@@ -4110,6 +4169,15 @@ public final class MainActivity extends Activity {
         Session active = new Session(selected, downloaded != null);
         active.fastMode = fastModeEnabled;
         active.trackLabel = trackLabel;
+        OnlineService.Track knownTrack = foundTrack != null ? foundTrack : cachedDownloadedTrack;
+        if (knownTrack != null && (trackLabel == null || trackLabel.equals(knownTrack.displayName()))) {
+            active.discoveredTrack = knownTrack;
+            if (knownTrack.key != null) active.lockedRecordingKey = knownTrack.key;
+        }
+        String initConfirmKey = effectiveLockKey(active);
+        if (!initConfirmKey.isEmpty()) {
+            active.identityTracker.confirm(initConfirmKey, System.currentTimeMillis());
+        }
         session = active;
         configureSessionUi(active);
         new Thread(() -> capture(active, null), "song-sync microphone").start();
@@ -4153,8 +4221,9 @@ public final class MainActivity extends Activity {
                     active.lockedRecordingKey = active.discoveredTrack.key;
                 }
             }
-            if (!active.lockedRecordingKey.isEmpty()) {
-                active.identityTracker.confirm(active.lockedRecordingKey, System.currentTimeMillis());
+            String confirmKey = effectiveLockKey(active);
+            if (!confirmKey.isEmpty()) {
+                active.identityTracker.confirm(confirmKey, System.currentTimeMillis());
             }
         }
         synchronized (handed.handoffLock) {
@@ -5339,7 +5408,7 @@ public final class MainActivity extends Activity {
                                 speakerHoldScore = Math.max(residualPeak, 0.25);
                             }
                         }
-                        if (speakerHold && aecActive && aecErleDb >= 2.0 && residualPeak >= 0.16) {
+                        if (speakerHold && aecActive && aecErleDb >= 6.0 && residualPeak >= 0.30) {
                             active.lastRealMatchNs = end;
                         }
                     }
@@ -5350,7 +5419,7 @@ public final class MainActivity extends Activity {
                         aecActive, aecErleDb, residualPeak, rawPeak, active.consecutiveMisses)) {
                         speakerHold = true;
                         speakerHoldScore = Math.max(residualPeak, rawPeak);
-                        if (residualPeak >= 0.16) {
+                        if (aecErleDb >= 6.0 && residualPeak >= 0.30) {
                             active.lastRealMatchNs = end;
                         }
                     }
@@ -5412,9 +5481,9 @@ public final class MainActivity extends Activity {
                 active.awaitingResync = false;
                 active.matching = true;
                 active.sourcePaused = false;
-                if (!quiet && aecActive && residualRms >= 0.0020) {
+                if (!quiet && (!aecActive || aecErleDb < 4.0 || residualRms >= 0.0005)) {
                     if (active.unmatchedMusicStartNs == 0L) active.unmatchedMusicStartNs = end;
-                } else {
+                } else if (aecActive && aecErleDb >= 4.0 && residualRms < 0.00045) {
                     active.unmatchedMusicStartNs = 0L;
                 }
                 active.consecutiveMisses = 0;
@@ -5427,7 +5496,7 @@ public final class MainActivity extends Activity {
                 long holdUnmatched = active.unmatchedMusicStartNs > 0L
                     ? Math.max(0L, (end - active.unmatchedMusicStartNs) / 1_000_000L) : 0L;
                 lastIdentityCheckAtMs = maybeTriggerBackgroundIdentityCheck(
-                    active, window, fast, !quiet && (fast || holdUnmatched >= 12_000L),
+                    active, window, fast, !quiet && (fast || holdUnmatched >= 4_500L || holdSinceReal >= 6_000L),
                     holdSinceReal, holdUnmatched, lastIdentityCheckAtMs);
                 update(active, () -> {
                     if (active.sync == held && !active.paused) {
@@ -5445,11 +5514,9 @@ public final class MainActivity extends Activity {
                     long msSinceReal = Math.max(0L, (end - active.lastRealMatchNs) / 1_000_000L);
                     long quietExtraNs = active.quietStartNs > 0L ? Math.max(0L, end - active.quietStartNs) : 0L;
                     long msQuietSinceReal = Math.max(0L, (active.quietAccumNs + quietExtraNs) / 1_000_000L);
-                    boolean audibleUnmatchedMusic = !quiet && (!aecActive || residualRms >= 0.0012);
-                    if (audibleUnmatchedMusic) {
-                        if (active.unmatchedMusicStartNs == 0L) active.unmatchedMusicStartNs = end;
-                    } else {
-                        active.unmatchedMusicStartNs = 0L;
+                    boolean audibleUnmatchedMusic = !quiet && (!aecActive || residualRms >= 0.00045);
+                    if (audibleUnmatchedMusic && active.unmatchedMusicStartNs == 0L) {
+                        active.unmatchedMusicStartNs = end;
                     }
                     long msUnmatchedMusic = active.unmatchedMusicStartNs > 0L
                         ? Math.max(0L, (end - active.unmatchedMusicStartNs) / 1_000_000L) : 0L;
@@ -5472,6 +5539,15 @@ public final class MainActivity extends Activity {
                             }
                         });
                         break;
+                    }
+                } else if (!quiet && active.startedAtNs > 0L) {
+                    if (active.unmatchedMusicStartNs == 0L) active.unmatchedMusicStartNs = end;
+                    long preLockUnmatchedMs = Math.max(0L, (end - active.unmatchedMusicStartNs) / 1_000_000L);
+                    long preLockSinceStartMs = Math.max(0L, (end - active.startedAtNs) / 1_000_000L);
+                    if (preLockUnmatchedMs >= (fast ? 5_000L : 8_000L)) {
+                        lastIdentityCheckAtMs = maybeTriggerBackgroundIdentityCheck(
+                            active, window, fast, true,
+                            preLockSinceStartMs, preLockUnmatchedMs, lastIdentityCheckAtMs);
                     }
                 }
                 if (!quiet && weakMusic && last == null) {
@@ -5659,14 +5735,21 @@ public final class MainActivity extends Activity {
         long msUnmatchedMusic,
         long prevCheckAtMs
     ) {
-        if (!started || !audibleExternal || active.autoScanTriggered || active.lockedRecordingKey.isEmpty()) {
+        String lockKey = effectiveLockKey(active);
+        boolean allowPreStart = !started && msUnmatchedMusic >= (fast ? 5_000L : 8_000L);
+        if ((!started && !allowPreStart) || !audibleExternal || active.autoScanTriggered || lockKey.isEmpty()) {
             return prevCheckAtMs;
         }
-        if (!fast && msUnmatchedMusic < 6_000L) {
+        if (active.identityTracker.confirmedKey().isEmpty()) {
+            active.identityTracker.confirm(lockKey, System.currentTimeMillis());
+        }
+        if (!fast && msUnmatchedMusic < 6_000L && msSinceReal < 6_000L) {
             return prevCheckAtMs;
         }
+        long effectiveSinceReal = fast ? msSinceReal : Math.max(msSinceReal, msUnmatchedMusic);
         long nowMs = System.currentTimeMillis();
-        long delayMs = active.identityTracker.nextCheckDelayMs(msSinceReal, audibleExternal, fast, active.shortTrack);
+        long delayMs = active.identityTracker.nextCheckDelayMs(
+            effectiveSinceReal, audibleExternal, fast, active.shortTrack);
         if (nowMs - prevCheckAtMs >= delayMs
             && active.identityCheckInFlight.compareAndSet(false, true)) {
             triggerBackgroundIdentityCheck(active, window, fast);
@@ -5686,17 +5769,42 @@ public final class MainActivity extends Activity {
             active.identityCheckInFlight.set(false);
             return;
         }
+        final PcmPlayer playerSnap = pcmPlayer;
+        final boolean useSpeakerAec = started && playerSnap != null
+            && SpeakerSync.isBuiltInSpeakerLabel(playerSnap.routedOutputDevice)
+            && (playerSnap.hasCalibratedOffset || "confirmed".equals(active.speakerProbeState));
+        final long aecLagNs = useSpeakerAec ? playerSnap.activeSpeakerOffsetMs * 1_000_000L : 0L;
         final long clipStartNs = snap16.endNs - (long) (snap16.samples.length * 1_000_000_000.0 / OnlineFingerprint.RATE);
         final long seq = active.identityCheckSeq.incrementAndGet();
         final double noiseFloor = active.noiseFloorRms;
         Thread checkThread = new Thread(() -> {
             try {
                 if (session != active || !active.captureActive || active.autoScanTriggered) return;
+                short[] mic16 = snap16.samples;
+                if (useSpeakerAec) {
+                    float[] played16 = active.echoBuffer.extractAligned16k(
+                        snap16.endNs,
+                        mic16.length,
+                        aecLagNs,
+                        SpeakerSync.EchoCanceller.PRE_SAMPLES_16K,
+                        SpeakerSync.EchoCanceller.POST_SAMPLES_16K);
+                    if (played16 != null) {
+                        mic16 = SpeakerSync.EchoCanceller.cancel16k(mic16, played16);
+                    }
+                }
                 OnlineService.Recognition rec = OnlineService.recognizeDetails(
-                    prepareLookupClip(snap16.samples, noiseFloor, fast),
+                    prepareLookupClip(mic16, noiseFloor, fast),
                     () -> session == active && active.captureActive && !active.autoScanTriggered);
                 if (!active.identityTracker.acceptSequence(seq)) return;
-                if (rec == null || rec.track == null || session != active || active.autoScanTriggered) return;
+                if (session != active || active.autoScanTriggered) return;
+                if (rec == null || rec.track == null) {
+                    if (devMode) {
+                        devLogStructured("identity_check_miss", "INFO",
+                            "No external song match (fast=" + fast + " aec16=" + useSpeakerAec + ")",
+                            active, System.nanoTime(), null, null, 0L, null);
+                    }
+                    return;
+                }
                 if (isSelfPlaybackEcho(rec, clipStartNs)) {
                     devLogStructured("identity_self_echo", "INFO",
                         "Ignored self-playback echo key=" + rec.track.key + " off=" + rec.offsetSeconds,
@@ -5711,7 +5819,13 @@ public final class MainActivity extends Activity {
                     clipStartNs / 1_000_000L,
                     System.currentTimeMillis(),
                     fast);
-                if (decision == SongIdentityTracker.Decision.SWITCH && !active.autoScanTriggered) {
+                if (decision == SongIdentityTracker.Decision.CANDIDATE && devMode) {
+                    devLogStructured("identity_candidate", "INFO",
+                        "Candidate song=" + rec.track.displayName() + " key=" + rec.track.key
+                            + " count=" + active.identityTracker.candidateCount()
+                            + " confident=" + rec.confident,
+                        active, System.nanoTime(), null, null, 0L, null);
+                } else if (decision == SongIdentityTracker.Decision.SWITCH && !active.autoScanTriggered) {
                     active.autoScanTriggered = true;
                     active.captureActive = false;
                     devLogStructured("identity_switch", "INFO",
@@ -5724,8 +5838,11 @@ public final class MainActivity extends Activity {
                         }
                     });
                 }
-            } catch (IOException | RuntimeException ignored) {
-                // Transient network or audio recognition failure never drops the locked song.
+            } catch (IOException | RuntimeException error) {
+                if (devMode) {
+                    devLogStructured("identity_check_error", "WARNING",
+                        error.getMessage(), active, System.nanoTime(), null, null, 0L, null);
+                }
             } finally {
                 active.identityCheckInFlight.set(false);
             }
@@ -6036,8 +6153,9 @@ public final class MainActivity extends Activity {
                 && active.discoveredTrack.key != null && !active.discoveredTrack.key.isEmpty()) {
                 active.lockedRecordingKey = active.discoveredTrack.key;
             }
-            if (!active.lockedRecordingKey.isEmpty()) {
-                active.identityTracker.confirm(active.lockedRecordingKey, System.currentTimeMillis());
+            String confirmKey = effectiveLockKey(active);
+            if (!confirmKey.isEmpty()) {
+                active.identityTracker.confirm(confirmKey, System.currentTimeMillis());
             }
             if (active.firstLockAtNs == 0L) active.firstLockAtNs = System.nanoTime();
             active.syncTracker.onPlaybackStarted(
@@ -6547,6 +6665,10 @@ public final class MainActivity extends Activity {
             }
         }
 
+        private double echoPhase16k;
+        private double echoSum16k;
+        private int echoCount16k;
+
         private void publishEchoAndViz(
             AudioInput.Downsampler echoDownsampler,
             AudioInput.Sink echoSink,
@@ -6562,9 +6684,19 @@ public final class MainActivity extends Activity {
                     echoDownsampler.feed(mono, echoSink);
                 } catch (IOException ignored) {
                 }
+                echoSum16k += mono;
+                echoCount16k++;
+                echoPhase16k += SpeakerSync.EchoBuffer.RATE_16K;
+                if (echoPhase16k >= outputSampleRate) {
+                    echoPhase16k -= outputSampleRate;
+                    active.echoBuffer.write16k((float) (echoSum16k / echoCount16k));
+                    echoSum16k = 0.0;
+                    echoCount16k = 0;
+                }
             }
-            active.echoBuffer.markBlock(
-                presentationNs + (long) blockFrames * 1_000_000_000L / outputSampleRate);
+            long blockEndNs = presentationNs + (long) blockFrames * 1_000_000_000L / outputSampleRate;
+            active.echoBuffer.markBlock(blockEndNs);
+            active.echoBuffer.markBlock16k(blockEndNs);
             int outVizLen = outputVizSamples.length;
             if (blockFrames > 0) {
                 synchronized (outputVizSamples) {

@@ -100,6 +100,15 @@ public class SongIdentityTrackerTest {
         fast.onOnlineResult(4L, "song4", false, 8.0, ft + 18_500L, ft + 18_700L, true);
         check(fast.nextCheckDelayMs(0L, true, true, true) == SongIdentityTracker.SHORT_CANDIDATE_POLL_MS,
             "Short track candidate polls escalate to 1.5s");
+
+        // Moderate 2.5s crossfade frame offset jitter between consecutive detections still switches cleanly.
+        SongIdentityTracker drift = new SongIdentityTracker();
+        drift.confirm("songOld", ft);
+        drift.onOnlineResult(1L, "songNew", false, 10.0, ft + 7_000L, ft + 7_200L, false);
+        SongIdentityTracker.Decision driftSwitch = drift.onOnlineResult(
+            2L, "songNew", true, 16.5, ft + 11_500L, ft + 11_700L, false);
+        check(driftSwitch == SongIdentityTracker.Decision.SWITCH && "songNew".equals(drift.confirmedKey()),
+            "Corroborating candidate within 5s offset jitter must still switch without resetting");
     }
 
     private static void check(boolean condition, String message) {

@@ -232,10 +232,15 @@ final class SpeakerSync {
     }
 
     static final class EchoBuffer {
+        static final int RATE_16K = 16000;
         private final float[] circular = new float[12 * Matcher.RATE];
         private int next;
         private int filled;
         private long endPresentationNs;
+        private final float[] circular16k = new float[12 * RATE_16K];
+        private int next16k;
+        private int filled16k;
+        private long end16kPresentationNs;
 
         synchronized void write(float sample) {
             circular[next] = sample;
@@ -243,29 +248,58 @@ final class SpeakerSync {
             if (filled < circular.length) filled++;
         }
 
+        synchronized void write16k(float sample) {
+            circular16k[next16k] = sample;
+            next16k = (next16k + 1) % circular16k.length;
+            if (filled16k < circular16k.length) filled16k++;
+        }
+
         synchronized void markBlock(long blockEndPresentationNs) {
             this.endPresentationNs = blockEndPresentationNs;
+        }
+
+        synchronized void markBlock16k(long blockEndPresentationNs) {
+            this.end16kPresentationNs = blockEndPresentationNs;
         }
 
         synchronized void reset() {
             next = 0;
             filled = 0;
             endPresentationNs = 0;
+            next16k = 0;
+            filled16k = 0;
+            end16kPresentationNs = 0;
         }
 
         synchronized float[] extractAligned(
             long micEndNs, int micLength, long lagNs, int preSamples, int postSamples
         ) {
-            if (endPresentationNs == 0 || micLength <= 0) return null;
+            return extractFromRing(
+                circular, filled, next, endPresentationNs, Matcher.RATE,
+                micEndNs, micLength, lagNs, preSamples, postSamples);
+        }
+
+        synchronized float[] extractAligned16k(
+            long micEndNs, int micLength, long lagNs, int preSamples, int postSamples
+        ) {
+            return extractFromRing(
+                circular16k, filled16k, next16k, end16kPresentationNs, RATE_16K,
+                micEndNs, micLength, lagNs, preSamples, postSamples);
+        }
+
+        private static float[] extractFromRing(
+            float[] ring, int filledCount, int writePos, long ringEndNs, int sampleRate,
+            long micEndNs, int micLength, long lagNs, int preSamples, int postSamples
+        ) {
+            if (ringEndNs == 0 || micLength <= 0) return null;
             int totalLen = micLength + preSamples + postSamples;
-            if (totalLen > circular.length) return null;
+            if (totalLen > ring.length) return null;
 
             long tLastNs = micEndNs - lagNs
-                + Math.round(preSamples * 1_000_000_000.0 / Matcher.RATE);
-            double endDeltaSamples = (endPresentationNs - tLastNs)
-                * (double) Matcher.RATE / 1_000_000_000.0;
+                + Math.round(preSamples * 1_000_000_000.0 / sampleRate);
+            double endDeltaSamples = (ringEndNs - tLastNs) * (double) sampleRate / 1_000_000_000.0;
             int samplesBehindEnd = (int) Math.round(endDeltaSamples);
-            if (samplesBehindEnd < -preSamples || samplesBehindEnd + totalLen > filled) {
+            if (samplesBehindEnd < -preSamples || samplesBehindEnd + totalLen > filledCount) {
                 return null;
             }
 
@@ -275,9 +309,9 @@ final class SpeakerSync {
                 if (age < 0) {
                     out[k] = 0f;
                 } else {
-                    int pos = (next - 1 - age) % circular.length;
-                    if (pos < 0) pos += circular.length;
-                    out[k] = circular[pos];
+                    int pos = (writePos - 1 - age) % ring.length;
+                    if (pos < 0) pos += ring.length;
+                    out[k] = ring[pos];
                 }
             }
             return out;
@@ -288,6 +322,8 @@ final class SpeakerSync {
         static final int PRE_SAMPLES = 60;
         static final int POST_SAMPLES = 360;
         static final int FILTER_TAPS = PRE_SAMPLES + POST_SAMPLES + 1;
+        static final int PRE_SAMPLES_16K = 48;
+        static final int POST_SAMPLES_16K = 200;
 
         static final class Result {
             final float[] residual;
@@ -302,12 +338,34 @@ final class SpeakerSync {
         }
 
         static Result cancel(float[] mic, float[] alignedPlayed) {
+            return cancelInternal(mic, alignedPlayed, PRE_SAMPLES, POST_SAMPLES);
+        }
+
+        static short[] cancel16k(short[] mic16, float[] alignedPlayed16) {
+            if (mic16 == null || mic16.length == 0 || alignedPlayed16 == null) return mic16;
+            float[] micFloat = new float[mic16.length];
+            for (int i = 0; i < mic16.length; i++) {
+                micFloat[i] = mic16[i] / 32768f;
+            }
+            Result res = cancelInternal(micFloat, alignedPlayed16, PRE_SAMPLES_16K, POST_SAMPLES_16K);
+            if (!res.active || res.erleDb < 1.2) return mic16;
+            short[] out = new short[mic16.length];
+            for (int i = 0; i < mic16.length; i++) {
+                long rounded = Math.round(res.residual[i] * 32768f);
+                out[i] = (short) Math.max(-32768, Math.min(32767, rounded));
+            }
+            return out;
+        }
+
+        private static Result cancelInternal(
+            float[] mic, float[] alignedPlayed, int preSamples, int postSamples
+        ) {
+            int l = preSamples + postSamples + 1;
             if (mic == null || mic.length == 0 || alignedPlayed == null
-                || alignedPlayed.length != mic.length + PRE_SAMPLES + POST_SAMPLES) {
+                || alignedPlayed.length != mic.length + preSamples + postSamples) {
                 return new Result(mic == null ? new float[0] : mic.clone(), 0.0, false);
             }
             int m = mic.length;
-            int l = FILTER_TAPS;
             int n = alignedPlayed.length;
 
             float[] mCentered = mic.clone();

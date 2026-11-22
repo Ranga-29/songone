@@ -124,9 +124,9 @@ final class SongIdentityTracker {
 
         boolean sameCand = key.equals(candidateKey)
             && (nowMs - candidateFirstAtMs) <= CANDIDATE_WINDOW_MS
-            && RecognitionState.RecognitionEvidence.agrees(
-                candidateKey, candidateOffsetSec, candidateClipStartMs * 1_000_000L,
-                key, offsetSec, clipStartMs * 1_000_000L);
+            && candidateAgrees(
+                candidateKey, candidateOffsetSec, candidateClipStartMs,
+                key, offsetSec, clipStartMs);
         if (!sameCand) {
             startCandidate(key, confident, offsetSec, clipStartMs, nowMs);
             return Decision.CANDIDATE;
@@ -179,6 +179,22 @@ final class SongIdentityTracker {
             return shortTrack ? SHORT_CANDIDATE_POLL_MS : FAST_CANDIDATE_POLL_MS;
         }
         return shortTrack ? SHORT_CONTINUOUS_POLL_MS : FAST_CONTINUOUS_POLL_MS;
+    }
+
+    private static boolean candidateAgrees(
+        String key1, double offset1Sec, long clipStart1Ms,
+        String key2, double offset2Sec, long clipStart2Ms
+    ) {
+        if (key1 == null || key1.isEmpty() || !key1.equals(key2)) return false;
+        if (Double.isFinite(offset1Sec) && Double.isFinite(offset2Sec)
+            && offset1Sec >= 0.0 && offset2Sec >= 0.0
+            && clipStart1Ms > 0L && clipStart2Ms > 0L) {
+            double observedDiff = offset2Sec - offset1Sec;
+            double elapsedDiff = (clipStart2Ms - clipStart1Ms) / 1000.0;
+            // Allow up to 5s drift across song crossfade windows while still rejecting discontinuous jumps.
+            return Math.abs(observedDiff - elapsedDiff) <= 5.0;
+        }
+        return true;
     }
 
     private void startCandidate(

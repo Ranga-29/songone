@@ -10,6 +10,7 @@ public final class SpeakerSyncTest {
         testPassiveEchoProbe();
         testEchoShiftGuard();
         testEchoHoldGuardAndHqAlignment();
+        testEchoCanceller16k();
         System.out.println("Speaker sync tests passed.");
     }
 
@@ -264,6 +265,49 @@ public final class SpeakerSyncTest {
             "Expected HQ alignment offset ~" + shiftSamples + " samples, got " + detected);
         check(SpeakerSync.findAlignmentOffsetSamples(fast, fast) == 0,
             "Identical aligned streams should report 0 sample offset");
+    }
+
+    private static void testEchoCanceller16k() {
+        int rate16k = SpeakerSync.EchoBuffer.RATE_16K;
+        float[] spk = musicalTrack(101, 7, rate16k);
+        float[] ext = musicalTrack(202, 7, rate16k);
+        SpeakerSync.EchoBuffer echoBuf = new SpeakerSync.EchoBuffer();
+        long startNs = 5_000_000_000L;
+        for (float s : spk) {
+            echoBuf.write16k(s);
+        }
+        long endPresNs = startNs + (long) spk.length * 1_000_000_000L / rate16k;
+        echoBuf.markBlock16k(endPresNs);
+
+        int micLen = 4 * rate16k;
+        long lagNs = 35_000_000L;
+        long micEndNs = endPresNs + lagNs - 40_000_000L;
+        int lagSamples = (int) Math.round(lagNs * rate16k / 1_000_000_000.0);
+        int micEndSpkSample = spk.length - (int) Math.round(40_000_000.0 * rate16k / 1_000_000_000.0);
+        int micStartSpkSample = micEndSpkSample - micLen;
+
+        short[] mic16 = new short[micLen];
+        double rawErrEnergy = 0.0;
+        for (int i = 0; i < micLen; i++) {
+            float echo = 0.85f * spk[micStartSpkSample + i - 16];
+            float target = 0.25f * ext[i];
+            float mix = echo + target;
+            mic16[i] = (short) Math.max(-32768, Math.min(32767, Math.round(mix * 32768f)));
+            double rawDiff = (mic16[i] / 32768.0) - target;
+            rawErrEnergy += rawDiff * rawDiff;
+        }
+        float[] aligned = echoBuf.extractAligned16k(
+            micEndNs, micLen, lagNs - (lagSamples > 0 ? 0L : 0L),
+            SpeakerSync.EchoCanceller.PRE_SAMPLES_16K, SpeakerSync.EchoCanceller.POST_SAMPLES_16K);
+        check(aligned != null, "16 kHz echo slice should extract cleanly");
+        short[] cleaned = SpeakerSync.EchoCanceller.cancel16k(mic16, aligned);
+        double cleanErrEnergy = 0.0;
+        for (int i = 0; i < micLen; i++) {
+            double cleanDiff = (cleaned[i] / 32768.0) - 0.25 * ext[i];
+            cleanErrEnergy += cleanDiff * cleanDiff;
+        }
+        check(cleanErrEnergy < rawErrEnergy * 0.25,
+            "16 kHz echo cancellation should substantially suppress loud self-echo");
     }
 
     private static float[] musicalTrack(long seed, int seconds, int rate) {
