@@ -217,9 +217,11 @@ public final class MainActivity extends Activity {
     private ScrollView lyricsPlainScroll;
     private boolean lyricsVisible;
     private volatile LyricsService.Lyrics activeLyrics;
+    private volatile LyricsService.Lyrics rawFetchedLyrics;
     private volatile LyricsService.Translation activeLyricsTranslation;
     private volatile String lyricsStatusText = "";
     private volatile String lyricsRequestKey = "";
+    private volatile int lyricsRequestDurationSec = -1;
     private int lastLoggedLyricIdx = Integer.MIN_VALUE;
     private int lastLoggedLyricEffPosMs = Integer.MIN_VALUE;
     private long lastLoggedLyricAtNs = 0L;
@@ -337,6 +339,8 @@ public final class MainActivity extends Activity {
         volatile long shazamClipStartNs;
         volatile int preVerifiedIntroShiftMs;
         volatile boolean hasPreVerifiedIntroShift;
+        volatile LyricAligner.VocalFeatures vocalFeatures;
+        final Object vocalFeaturesLock = new Object();
         volatile PreCapture preCapture;
         volatile long quietStartNs;
         volatile long quietAccumNs;
@@ -1591,10 +1595,12 @@ public final class MainActivity extends Activity {
     ) {
         if (title == null || title.trim().isEmpty()) return;
         lyricsRequestKey = requestKey;
+        lyricsRequestDurationSec = durationSec;
         if (requestKey == null || !requestKey.contains(":studio")) {
             lyricsStudioRefetchKey = "";
         }
         activeLyrics = null;
+        rawFetchedLyrics = null;
         activeLyricsTranslation = null;
         activeLyricsAltIndex = 0;
         lyricsAutoShiftMs = 0;
@@ -1612,21 +1618,44 @@ public final class MainActivity extends Activity {
             LyricsService.FetchResult result = LyricsService.fetchDetailed(
                 title, artist, album, durationSec, fallbackPlain, () -> requestKey.equals(lyricsRequestKey));
             LyricsService.Lyrics fetched = result.lyrics;
-            logLyricsLoaded(requestKey, title, artist, durationSec, fetched);
+            if (!requestKey.equals(lyricsRequestKey)) return;
+
+            Session active = session;
+            if (fetched != null && durationSec <= 0 && active != null && active.decoded != null
+                && !fetched.instrumental && (requestKey == null || !requestKey.contains(":studio"))) {
+                int effDurMs = active.decoded.durationMs();
+                if (active.hasPreVerifiedIntroShift && Math.abs(active.preVerifiedIntroShiftMs) >= 1500) {
+                    effDurMs = Math.max(0, effDurMs + active.preVerifiedIntroShiftMs);
+                }
+                int realDurSec = Math.max(0, (int) Math.round(effDurMs / 1000.0));
+                if (realDurSec > 0 && (fetched.durationSec <= 0 || Math.abs(fetched.durationSec - realDurSec) > 4)) {
+                    String studioKey = requestKey + ":studio" + realDurSec;
+                    ui.post(() -> {
+                        if (requestKey.equals(lyricsRequestKey)) {
+                            fetchLyricsAsync(studioKey, title, artist, album, realDurSec, fallbackPlain);
+                        }
+                    });
+                    return;
+                }
+            }
+
+            rawFetchedLyrics = fetched;
+            LyricsService.Lyrics aligned = alignLyricsIfAudioReady(active, fetched);
+            logLyricsLoaded(requestKey, title, artist, durationSec, aligned);
             ui.post(() -> {
                 if (!requestKey.equals(lyricsRequestKey)) return;
-                activeLyrics = fetched;
-                lyricsStatusText = fetched != null ? "ready" : (result.scriptMismatch ? "mismatch" : "none");
+                activeLyrics = aligned;
+                lyricsStatusText = aligned != null ? "ready" : (result.scriptMismatch ? "mismatch" : "none");
                 renderLyricsNow();
             });
-            if (fetched != null && LyricsService.shouldOfferEnglishSubtitles(fetched)
+            if (aligned != null && LyricsService.shouldOfferEnglishSubtitles(aligned)
                 && requestKey.equals(lyricsRequestKey)) {
                 try {
                     LyricsService.Translation translated = LyricsService.translateToEnglish(
-                        fetched, () -> requestKey.equals(lyricsRequestKey) && (activeLyrics == null || activeLyrics == fetched));
+                        aligned, () -> requestKey.equals(lyricsRequestKey) && (activeLyrics == null || activeLyrics == aligned));
                     if (translated != null) {
                         ui.post(() -> {
-                            if (!requestKey.equals(lyricsRequestKey) || activeLyrics != fetched) return;
+                            if (!requestKey.equals(lyricsRequestKey) || activeLyrics != aligned) return;
                             activeLyricsTranslation = translated;
                             renderLyricsNow();
                         });
@@ -1642,8 +1671,10 @@ public final class MainActivity extends Activity {
     private void fetchLyricsForLocalUri(Uri file, String displayName) {
         String key = "local:" + file;
         lyricsRequestKey = key;
+        lyricsRequestDurationSec = -1;
         lyricsStudioRefetchKey = "";
         activeLyrics = null;
+        rawFetchedLyrics = null;
         activeLyricsTranslation = null;
         activeLyricsAltIndex = 0;
         lyricsAutoShiftMs = 0;
@@ -1695,6 +1726,7 @@ public final class MainActivity extends Activity {
                 if (metaArtist.isEmpty()) metaArtist = parsed[1];
             }
             if (!key.equals(lyricsRequestKey)) return;
+            lyricsRequestDurationSec = durationSec;
             Bitmap recordingCover = cover;
             String recordingTitle = metaTitle;
             String recordingArtist = metaArtist;
@@ -1718,21 +1750,27 @@ public final class MainActivity extends Activity {
             LyricsService.FetchResult result = LyricsService.fetchDetailed(
                 metaTitle, metaArtist, plainAlbum, durationSec, "", () -> key.equals(lyricsRequestKey));
             LyricsService.Lyrics fetched = result.lyrics;
-            logLyricsLoaded(key, metaTitle, metaArtist, durationSec, fetched);
+            if (!key.equals(lyricsRequestKey)) return;
+            rawFetchedLyrics = fetched;
+            Session active = session;
+            LyricsService.Lyrics aligned = (active != null && file.equals(active.file))
+                ? alignLyricsIfAudioReady(active, fetched)
+                : fetched;
+            logLyricsLoaded(key, metaTitle, metaArtist, durationSec, aligned);
             ui.post(() -> {
                 if (!key.equals(lyricsRequestKey)) return;
-                activeLyrics = fetched;
-                lyricsStatusText = fetched != null ? "ready" : (result.scriptMismatch ? "mismatch" : "none");
+                activeLyrics = aligned;
+                lyricsStatusText = aligned != null ? "ready" : (result.scriptMismatch ? "mismatch" : "none");
                 renderLyricsNow();
             });
-            if (fetched != null && LyricsService.shouldOfferEnglishSubtitles(fetched)
+            if (aligned != null && LyricsService.shouldOfferEnglishSubtitles(aligned)
                 && key.equals(lyricsRequestKey)) {
                 try {
                     LyricsService.Translation translated = LyricsService.translateToEnglish(
-                        fetched, () -> key.equals(lyricsRequestKey) && (activeLyrics == null || activeLyrics == fetched));
+                        aligned, () -> key.equals(lyricsRequestKey) && (activeLyrics == null || activeLyrics == aligned));
                     if (translated != null) {
                         ui.post(() -> {
-                            if (!key.equals(lyricsRequestKey) || activeLyrics != fetched) return;
+                            if (!key.equals(lyricsRequestKey) || activeLyrics != aligned) return;
                             activeLyricsTranslation = translated;
                             renderLyricsNow();
                         });
@@ -1741,6 +1779,78 @@ public final class MainActivity extends Activity {
                 }
             }
         }, "song-sync local lyrics");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private LyricAligner.VocalFeatures ensureVocalFeatures(Session active) {
+        if (active == null) return null;
+        LyricAligner.VocalFeatures existing = active.vocalFeatures;
+        if (existing != null) return existing;
+        AudioInput.Decoded dec = active.decoded != null ? active.decoded : active.preDecoded;
+        if (dec == null) return null;
+        synchronized (active.vocalFeaturesLock) {
+            if (active.vocalFeatures == null) {
+                active.vocalFeatures = LyricAligner.extractFeatures(dec);
+            }
+            return active.vocalFeatures;
+        }
+    }
+
+    private static Integer computeShazamAudioHintMs(Session active) {
+        if (active != null && active.hasPreVerifiedIntroShift) {
+            return Integer.valueOf(-active.preVerifiedIntroShiftMs);
+        }
+        return null;
+    }
+
+    private LyricsService.Lyrics alignLyricsIfAudioReady(Session active, LyricsService.Lyrics raw) {
+        if (raw == null || raw.instrumental || active == null) return raw;
+        LyricAligner.VocalFeatures feat = ensureVocalFeatures(active);
+        if (feat == null || feat.numFrames < 10) return raw;
+        return LyricAligner.align(raw, feat, computeShazamAudioHintMs(active));
+    }
+
+    private void alignCurrentLyricsAsync(Session active, String expectedRequestKey) {
+        if (active == null || expectedRequestKey == null || expectedRequestKey.isEmpty()) return;
+        Thread t = new Thread(() -> {
+            LyricAligner.VocalFeatures feat = ensureVocalFeatures(active);
+            if (feat == null || feat.numFrames < 10) return;
+            LyricsService.Lyrics raw = rawFetchedLyrics;
+            if (raw == null || raw.instrumental || !expectedRequestKey.equals(lyricsRequestKey)) return;
+            LyricsService.Lyrics aligned = LyricAligner.align(raw, feat, computeShazamAudioHintMs(active));
+            if (aligned == null || !expectedRequestKey.equals(lyricsRequestKey) || rawFetchedLyrics != raw) return;
+            LyricsService.Lyrics prevActive = activeLyrics;
+            boolean switchedAlt = prevActive != null && (prevActive.synced.size() != aligned.synced.size()
+                || (!aligned.synced.isEmpty() && !prevActive.synced.get(0).text.equals(aligned.synced.get(0).text)));
+            ui.post(() -> {
+                if (!expectedRequestKey.equals(lyricsRequestKey) || rawFetchedLyrics != raw) return;
+                activeLyrics = aligned;
+                if (switchedAlt) activeLyricsTranslation = null;
+                displayedLyrics = null;
+                displayedLyricIndex = Integer.MIN_VALUE;
+                lyricsAutoShiftMs = 0;
+                lyricsAutoShiftSessionId = -1L;
+                lyricsAutoShiftTarget = null;
+                renderLyricsNow();
+            });
+            if (switchedAlt && LyricsService.shouldOfferEnglishSubtitles(aligned)
+                && expectedRequestKey.equals(lyricsRequestKey)) {
+                try {
+                    LyricsService.Translation translated = LyricsService.translateToEnglish(
+                        aligned, () -> expectedRequestKey.equals(lyricsRequestKey)
+                            && (activeLyrics == null || activeLyrics == aligned));
+                    if (translated != null) {
+                        ui.post(() -> {
+                            if (!expectedRequestKey.equals(lyricsRequestKey) || activeLyrics != aligned) return;
+                            activeLyricsTranslation = translated;
+                            renderLyricsNow();
+                        });
+                    }
+                } catch (IOException | RuntimeException ignored) {
+                }
+            }
+        }, "song-sync lyric align");
         t.setDaemon(true);
         t.start();
     }
@@ -1770,7 +1880,7 @@ public final class MainActivity extends Activity {
         boolean liveSyncActive = false;
         boolean posIsAudioTimeline = started && activePlayer != null;
         if (posIsAudioTimeline) {
-            posMs = activePlayer.positionMs();
+            posMs = activePlayer.lyricsPositionMs();
             audioDurMs = activePlayer.durationMs();
             liveSyncActive = active != null && active.matching && !active.uncertain && !active.sourcePaused;
         } else if (active != null && Double.isFinite(active.shazamOffsetSec)
@@ -1787,7 +1897,9 @@ public final class MainActivity extends Activity {
         lyricClockSession = active;
         lastLyricPosition = posMs;
 
-        if (posIsAudioTimeline && active != null && active.matching
+        if (lyrics != null && lyrics.acousticallyAligned) {
+            lyricsAutoShiftMs = 0;
+        } else if (posIsAudioTimeline && active != null && active.matching
             && active.sync != null && lyrics != null && lyrics.hasSynced()
             && (active.sessionId != lyricsAutoShiftSessionId || lyrics != lyricsAutoShiftTarget)) {
             int computedShift = computeVerifiedIntroShiftMs(active, activePlayer, lyrics, audioDurMs);
@@ -1808,9 +1920,12 @@ public final class MainActivity extends Activity {
                 }
             }
         }
-        int appliedAutoShiftMs = posIsAudioTimeline ? lyricsAutoShiftMs : 0;
+        int appliedAutoShiftMs = (lyrics != null && lyrics.acousticallyAligned)
+            ? 0 : (posIsAudioTimeline ? lyricsAutoShiftMs : 0);
         int effectivePosMs = posMs < 0 ? -1 : Math.max(0, posMs + appliedAutoShiftMs);
-        int adjustedAudioDurMs = audioDurMs > 0 ? Math.max(0, audioDurMs + appliedAutoShiftMs) : 0;
+        int adjustedAudioDurMs = audioDurMs > 0
+            ? Math.max(0, audioDurMs + (lyrics != null && lyrics.acousticallyAligned ? -lyrics.alignedShiftMs : appliedAutoShiftMs))
+            : 0;
 
         updateLyricGuides(lyrics, translation);
         updateLyricsAltAndDiagVisibility(lyrics, active, activePlayer, posIsAudioTimeline, posMs,
@@ -2015,6 +2130,12 @@ public final class MainActivity extends Activity {
                 evt.put("has_synced", fetched.hasSynced());
                 evt.put("synced_count", fetched.synced.size());
                 evt.put("has_word_timings", fetched.hasWordTimings());
+                evt.put("acoustically_aligned", fetched.acousticallyAligned);
+                if (fetched.acousticallyAligned) {
+                    evt.put("aligned_shift_ms", fetched.alignedShiftMs);
+                    evt.put("aligned_tempo_scale", Math.round(fetched.alignedTempoScale * 10000.0) / 10000.0);
+                    evt.put("aligned_confidence", Math.round(fetched.alignedConfidence * 1000.0) / 1000.0);
+                }
                 evt.put("alt_count", fetched.alternates.size());
                 evt.put("alt_index", activeLyricsAltIndex);
                 evt.put("lyrics_auto_shift_ms", lyricsAutoShiftMs);
@@ -2049,9 +2170,11 @@ public final class MainActivity extends Activity {
         LyricsService.Lyrics cur = activeLyrics;
         if (cur == null || cur.alternates.size() <= 1) return;
         int nextIdx = (activeLyricsAltIndex + 1) % cur.alternates.size();
-        LyricsService.Lyrics picked = cur.alternates.get(nextIdx).withAlternates(cur.alternates);
+        LyricsService.Lyrics rawPicked = cur.alternates.get(nextIdx).withAlternates(cur.alternates);
+        final String reqKey = lyricsRequestKey;
+        final Session active = session;
         activeLyricsAltIndex = nextIdx;
-        activeLyrics = picked;
+        activeLyrics = rawPicked;
         activeLyricsTranslation = null;
         displayedLyrics = null;
         displayedTranslation = null;
@@ -2065,12 +2188,11 @@ public final class MainActivity extends Activity {
         try {
             evt.put("event", "lyrics_alt_selected");
             evt.put("at_unix_ms", System.currentTimeMillis());
-            Session active = session;
             if (active != null) evt.put("session_id", active.sessionId);
             evt.put("alt_index", nextIdx);
             evt.put("alt_count", cur.alternates.size());
-            evt.put("lrc_duration_sec", picked.durationSec);
-            evt.put("lrc_title", picked.title);
+            evt.put("lrc_duration_sec", rawPicked.durationSec);
+            evt.put("lrc_title", rawPicked.title);
             logWriter.execute(() -> {
                 try {
                     syncLog.mark(evt);
@@ -2080,6 +2202,37 @@ public final class MainActivity extends Activity {
         } catch (JSONException ignored) {
         }
         renderLyricsNow();
+        if (active != null && !rawPicked.instrumental) {
+            Thread t = new Thread(() -> {
+                LyricAligner.VocalFeatures feat = ensureVocalFeatures(active);
+                if (feat == null || feat.numFrames < 10) return;
+                LyricsService.Lyrics aligned = LyricAligner.alignSingle(
+                    rawPicked, feat, computeShazamAudioHintMs(active));
+                if (aligned == null || !reqKey.equals(lyricsRequestKey) || activeLyricsAltIndex != nextIdx) return;
+                ui.post(() -> {
+                    if (!reqKey.equals(lyricsRequestKey) || activeLyricsAltIndex != nextIdx) return;
+                    activeLyrics = aligned;
+                    displayedLyrics = null;
+                    renderLyricsNow();
+                });
+                if (LyricsService.shouldOfferEnglishSubtitles(aligned) && reqKey.equals(lyricsRequestKey)) {
+                    try {
+                        LyricsService.Translation translated = LyricsService.translateToEnglish(
+                            aligned, () -> reqKey.equals(lyricsRequestKey) && activeLyrics == aligned);
+                        if (translated != null) {
+                            ui.post(() -> {
+                                if (!reqKey.equals(lyricsRequestKey) || activeLyrics != aligned) return;
+                                activeLyricsTranslation = translated;
+                                renderLyricsNow();
+                            });
+                        }
+                    } catch (IOException | RuntimeException ignored) {
+                    }
+                }
+            }, "song-sync alt align");
+            t.setDaemon(true);
+            t.start();
+        }
     }
 
     private void updateLyricsAltAndDiagVisibility(
@@ -2143,9 +2296,13 @@ public final class MainActivity extends Activity {
         String shz = (active != null && Double.isFinite(active.shazamOffsetSec))
             ? String.format(Locale.ROOT, "%.2fs", active.shazamOffsetSec) : "-";
         int preShift = active != null && active.hasPreVerifiedIntroShift ? active.preVerifiedIntroShiftMs : 0;
+        String alignStr = (lyrics != null && lyrics.acousticallyAligned)
+            ? String.format(Locale.ROOT, "%+dms@%.3fx(c=%.2f)",
+                lyrics.alignedShiftMs, lyrics.alignedTempoScale, lyrics.alignedConfidence)
+            : "pending";
         sb.append(String.format(Locale.ROOT,
-            "shazamOff=%s preShift=%+dms hqOff=%+.1fms | bwd=%d%s",
-            shz, preShift, hqOff, lyricBackwardJumps,
+            "align=%s | shz=%s pre=%+dms hq=%+.1fms | bwd=%d%s",
+            alignStr, shz, preShift, hqOff, lyricBackwardJumps,
             lastLyricBackwardDesc.isEmpty() ? "" : (" [" + lastLyricBackwardDesc + "]")));
         setTextIfChanged(lyricsDiagView, sb.toString());
     }
@@ -2225,6 +2382,12 @@ public final class MainActivity extends Activity {
             evt.put("pos_ms", posMs);
             evt.put("effective_pos_ms", effectivePosMs);
             evt.put("lyrics_auto_shift_ms", lyricsAutoShiftMs);
+            evt.put("acoustically_aligned", lyrics.acousticallyAligned);
+            if (lyrics.acousticallyAligned) {
+                evt.put("aligned_shift_ms", lyrics.alignedShiftMs);
+                evt.put("aligned_tempo_scale", Math.round(lyrics.alignedTempoScale * 10000.0) / 10000.0);
+                evt.put("aligned_confidence", Math.round(lyrics.alignedConfidence * 1000.0) / 1000.0);
+            }
             evt.put("audio_duration_ms", audioDurMs);
             evt.put("lrc_duration_sec", lyrics.durationSec);
             if (audioDurMs > 0 && lyrics.durationSec > 0) {
@@ -2796,7 +2959,9 @@ public final class MainActivity extends Activity {
         onlineResult.setVisibility(View.GONE);
         openVideo.setVisibility(View.GONE);
         lyricsRequestKey = "";
+        lyricsRequestDurationSec = -1;
         activeLyrics = null;
+        rawFetchedLyrics = null;
         lyricsStatusText = "";
         if (lyricsVisible) renderLyricsNow();
         startOnlineLookup(true, statusMessage);
@@ -4323,6 +4488,16 @@ public final class MainActivity extends Activity {
                         fetchLyricsAsync(
                             "track:" + track.key + ":" + track.title + ":studio" + durSec,
                             track.title, track.artist, track.album, durSec, track.fallbackLyrics);
+                    } else {
+                        String curKey = lyricsRequestKey;
+                        if (curKey != null && !curKey.isEmpty() && rawFetchedLyrics != null
+                            && (existingLyrics == null || !existingLyrics.acousticallyAligned)) {
+                            alignCurrentLyricsAsync(active, curKey);
+                        } else if (active.vocalFeatures == null) {
+                            Thread featWarm = new Thread(() -> ensureVocalFeatures(active), "song-sync vocal feat");
+                            featWarm.setDaemon(true);
+                            featWarm.start();
+                        }
                     }
                 } catch (Throwable error) {
                     prepareError.set(error);
@@ -5775,6 +5950,15 @@ public final class MainActivity extends Activity {
             return (int) Math.round(position().milliseconds);
         }
 
+        int lyricsPositionMs() {
+            PlaybackPosition pos = position();
+            double ms = pos.milliseconds;
+            if (!active.manualMode && active.matching) {
+                ms = Math.max(0.0, Math.min(durationMs(), ms - advanceMs));
+            }
+            return (int) Math.round(ms);
+        }
+
         void close() {
             fade.startFadeOut();
             try {
@@ -6747,6 +6931,13 @@ public final class MainActivity extends Activity {
                 AudioInput.Decoded decoded = AudioInput.decodeAudio(
                     this, Uri.fromFile(file), () -> session == active);
                 if (session != active) return;
+                active.decoded = decoded;
+                ensureVocalFeatures(active);
+                String manualKey = lyricsRequestKey;
+                if (manualKey != null && !manualKey.isEmpty() && rawFetchedLyrics != null
+                    && (activeLyrics == null || !activeLyrics.acousticallyAligned)) {
+                    alignCurrentLyricsAsync(active, manualKey);
+                }
                 ui.post(() -> {
                     if (session != active) return;
                     active.decoded = decoded;

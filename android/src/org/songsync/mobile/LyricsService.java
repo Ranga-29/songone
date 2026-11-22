@@ -206,6 +206,10 @@ final class LyricsService {
         final String plain;
         final String source;
         final List<Lyrics> alternates;
+        final boolean acousticallyAligned;
+        final int alignedShiftMs;
+        final double alignedTempoScale;
+        final double alignedConfidence;
 
         Lyrics(
             String title,
@@ -216,7 +220,8 @@ final class LyricsService {
             String plain,
             String source
         ) {
-            this(title, artist, durationSec, instrumental, synced, plain, source, Collections.<Lyrics>emptyList());
+            this(title, artist, durationSec, instrumental, synced, plain, source,
+                Collections.<Lyrics>emptyList(), false, 0, 1.0, 0.0);
         }
 
         Lyrics(
@@ -229,6 +234,24 @@ final class LyricsService {
             String source,
             List<Lyrics> alternates
         ) {
+            this(title, artist, durationSec, instrumental, synced, plain, source,
+                alternates, false, 0, 1.0, 0.0);
+        }
+
+        Lyrics(
+            String title,
+            String artist,
+            int durationSec,
+            boolean instrumental,
+            List<Line> synced,
+            String plain,
+            String source,
+            List<Lyrics> alternates,
+            boolean acousticallyAligned,
+            int alignedShiftMs,
+            double alignedTempoScale,
+            double alignedConfidence
+        ) {
             this.title = title == null ? "" : title;
             this.artist = artist == null ? "" : artist;
             this.durationSec = Math.max(0, durationSec);
@@ -237,10 +260,26 @@ final class LyricsService {
             this.plain = plain == null ? "" : plain;
             this.source = source == null ? "" : source;
             this.alternates = alternates == null ? Collections.emptyList() : Collections.unmodifiableList(alternates);
+            this.acousticallyAligned = acousticallyAligned;
+            this.alignedShiftMs = alignedShiftMs;
+            this.alignedTempoScale = alignedTempoScale > 0.0 ? alignedTempoScale : 1.0;
+            this.alignedConfidence = alignedConfidence;
         }
 
         Lyrics withAlternates(List<Lyrics> list) {
-            return new Lyrics(title, artist, durationSec, instrumental, synced, plain, source, list);
+            return new Lyrics(title, artist, durationSec, instrumental, synced, plain, source, list,
+                acousticallyAligned, alignedShiftMs, alignedTempoScale, alignedConfidence);
+        }
+
+        Lyrics withAlignment(
+            List<Line> alignedLines,
+            int shiftMs,
+            double tempoScale,
+            double confidence,
+            List<Lyrics> list
+        ) {
+            return new Lyrics(title, artist, durationSec, instrumental, alignedLines, plain, source,
+                list == null ? alternates : list, true, shiftMs, tempoScale, confidence);
         }
 
         boolean hasSynced() {
@@ -280,6 +319,9 @@ final class LyricsService {
         String statusLabel(int audioDurationMs, boolean liveSyncActive) {
             if (instrumental) return "Lyrics · instrumental";
             if (hasSynced()) {
+                if (acousticallyAligned) {
+                    return liveSyncActive ? "Lyrics · acoustic sync" : "Lyrics · aligned";
+                }
                 Boolean match = durationCheckMatches(audioDurationMs);
                 if (Boolean.FALSE.equals(match)) {
                     return "Lyrics · synced (track length differs)";
