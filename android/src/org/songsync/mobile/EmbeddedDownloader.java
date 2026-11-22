@@ -91,18 +91,33 @@ public final class EmbeddedDownloader {
         Context context, OnlineService.Track track, File target, BooleanSupplier active,
         Consumer<String> stages, Supplier<String> videoLookup, CandidateVerifier verifier
     ) throws IOException {
-        return runPythonFetch(context, "fetch", track.video, track.title, track.artist,
-            target, active, stages, videoLookup, verifier);
+        return fetch(context, track, target, active, stages, videoLookup, verifier, false, false);
+    }
+
+    static String fetch(
+        Context context, OnlineService.Track track, File target, BooleanSupplier active,
+        Consumer<String> stages, Supplier<String> videoLookup, CandidateVerifier verifier,
+        boolean cleanOnly, boolean trackIsExplicit
+    ) throws IOException {
+        return runPythonFetch(context, false, track.video, track.title, track.artist,
+            target, active, stages, videoLookup, verifier, cleanOnly, trackIsExplicit);
     }
 
     static boolean fetchHQ(
         Context context, String videoUrl, String title, String artist, File target,
         BooleanSupplier active
     ) {
+        return fetchHQ(context, videoUrl, title, artist, target, active, false, false);
+    }
+
+    static boolean fetchHQ(
+        Context context, String videoUrl, String title, String artist, File target,
+        BooleanSupplier active, boolean cleanOnly, boolean trackIsExplicit
+    ) {
         if (videoUrl == null || videoUrl.isEmpty() || !active.getAsBoolean()) return false;
         try {
-            String video = runPythonFetch(context, "fetch_hq", videoUrl, title, artist,
-                target, active, ignored -> { }, null, null);
+            String video = runPythonFetch(context, true, videoUrl, title, artist,
+                target, active, ignored -> { }, null, null, cleanOnly, trackIsExplicit);
             return video != null && target.isFile() && target.length() > 0;
         } catch (IOException ignored) {
             return false;
@@ -110,9 +125,9 @@ public final class EmbeddedDownloader {
     }
 
     private static String runPythonFetch(
-        Context context, String attr, String videoUrl, String title, String artist,
+        Context context, boolean highQuality, String videoUrl, String title, String artist,
         File target, BooleanSupplier active, Consumer<String> stages, Supplier<String> videoLookup,
-        CandidateVerifier verifier
+        CandidateVerifier verifier, boolean cleanOnly, boolean trackIsExplicit
     ) throws IOException {
         if (!active.getAsBoolean()) return null;
         Context app = context.getApplicationContext();
@@ -125,10 +140,15 @@ public final class EmbeddedDownloader {
                 if (!Python.isStarted()) Python.start(new AndroidPlatform(app));
             }
             if (!active.getAsBoolean()) return null;
-            PyObject result = Python.getInstance().getModule("embedded_downloader")
-                .callAttr(attr, videoUrl, title, artist,
-                    target.getAbsolutePath(), engine.getAbsolutePath(),
-                    new DownloadState(active, stages, videoLookup, verifier));
+            DownloadState state = new DownloadState(active, stages, videoLookup, verifier);
+            PyObject mod = Python.getInstance().getModule("embedded_downloader");
+            PyObject result = highQuality
+                ? mod.callAttr("fetch_hq", videoUrl, title, artist,
+                    target.getAbsolutePath(), engine.getAbsolutePath(), state,
+                    Boolean.valueOf(cleanOnly), Boolean.valueOf(trackIsExplicit))
+                : mod.callAttr("fetch", videoUrl, title, artist,
+                    target.getAbsolutePath(), engine.getAbsolutePath(), state,
+                    Boolean.FALSE, Boolean.valueOf(cleanOnly), Boolean.valueOf(trackIsExplicit));
             if (!active.getAsBoolean()) return null;
             if (result == null) throw new IOException("The downloader stopped before returning audio.");
             JSONObject outcome = new JSONObject(result.toString());

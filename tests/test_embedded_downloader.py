@@ -682,3 +682,114 @@ def test_options_enable_continuedl_and_retries_across_profiles(tmp_path, monkeyp
         assert opts["extractor_retries"] >= min_retries
         assert callable(opts["retry_sleep_functions"]["http"])
         assert callable(opts["retry_sleep_functions"]["fragment"])
+
+
+def test_clean_mode_ranked_videos_prefers_clean_and_rejects_explicit(monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    entries = [
+        {
+            "id": "exp00000001",
+            "title": "Sample Song (Explicit) - Sample Artist",
+            "channel": "Sample Artist",
+            "channel_is_verified": True,
+            "duration": 200,
+        },
+        {
+            "id": "age00000002",
+            "title": "Sample Song - Sample Artist (Official Audio)",
+            "channel": "Sample Artist - Topic",
+            "age_limit": 18,
+            "duration": 200,
+        },
+        {
+            "id": "raw00000003",
+            "title": "Sample Song (Official Audio) - Sample Artist",
+            "channel": "Sample Artist - Topic",
+            "duration": 200,
+        },
+        {
+            "id": "cln00000004",
+            "title": "Sample Song (Clean Version) - Sample Artist",
+            "channel": "Sample Artist",
+            "duration": 200,
+        },
+    ]
+
+    clean_soft = ed.ranked_videos("Sample Song", "Sample Artist", entries, clean_only=True)
+    ids_soft = [link.rsplit("v=", 1)[-1] for link in clean_soft]
+    assert "exp00000001" not in ids_soft
+    assert "age00000002" not in ids_soft
+    assert ids_soft[0] == "cln00000004"
+
+    clean_strict = ed.ranked_videos(
+        "Sample Song",
+        "Sample Artist",
+        entries,
+        clean_only=True,
+        require_clean_tag=True,
+    )
+    assert clean_strict == ["https://www.youtube.com/watch?v=cln00000004"]
+
+
+def test_clean_mode_fetch_skips_direct_explicit_url_and_picks_clean_edit(tmp_path, monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    direct_url = "https://www.youtube.com/watch?v=directexp01"
+    clean_url = "https://www.youtube.com/watch?v=cleanedit02"
+    target = tmp_path / "out.audio"
+    quickjs = tmp_path / "qjs"
+    quickjs.write_bytes(b"")
+
+    downloaded_urls = []
+
+    class FakeYoutubeDL:
+        def __init__(self, opts):
+            self.outtmpl = opts["outtmpl"]
+            self.base_filter = opts["match_filter"]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def download(self, links):
+            link = links[0]
+            downloaded_urls.append(link)
+            info = {
+                "webpage_url": link,
+                "title": (
+                    "Sample Song (Clean Version)"
+                    if link == clean_url
+                    else "Sample Song (Official Audio)"
+                ),
+                "channel": "Sample Artist",
+                "duration": 180,
+                "tags": [],
+            }
+            if self.base_filter(info):
+                return
+            out = Path(self.outtmpl.replace("%(ext)s", "m4a"))
+            out.write_bytes(b"clean-audio")
+
+    monkeypatch.setattr(ed, "YoutubeDL", FakeYoutubeDL)
+    monkeypatch.setattr(
+        ed,
+        "_iter_search",
+        lambda title, artist, is_active=None, clean_only=False, require_clean_tag=False: iter(
+            [clean_url]
+        ),
+    )
+
+    raw = ed.fetch(
+        direct_url,
+        "Sample Song",
+        "Sample Artist",
+        target,
+        quickjs,
+        _FakeState(),
+        clean_only=True,
+        track_is_explicit=True,
+    )
+    assert json.loads(raw) == {"video": clean_url}
+    assert direct_url not in downloaded_urls
+    assert target.read_bytes() == b"clean-audio"

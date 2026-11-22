@@ -53,6 +53,22 @@ final class LyricsService {
         "\\b(?:live|acoustic|remix|cover|karaoke|instrumental|sped\\s+up|slowed|reverb|nightcore|parody|tribute)\\b",
         Pattern.CASE_INSENSITIVE
     );
+    private static final Pattern CLEAN_LRC_TAG = Pattern.compile(
+        "\\b(?:clean(?:\\s+(?:version|edit))?|radio\\s+(?:edit|version)|censored|edited\\s+version)\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern EXPLICIT_LRC_TAG = Pattern.compile(
+        "\\b(?:explicit|dirty|uncensored|nsfw)\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern PROFANITY_RE = Pattern.compile(
+        "\\b(?:fuck(?:er|ers|ing|ed|s)?|motherfuck(?:er|ers|ing)?|shit(?:ty|ting|s)?|"
+            + "bitch(?:es|ing|y)?|asshole(?:s)?|bastard(?:s)?|bullshit|"
+            + "dick(?:head|s)?|cock(?:sucker|s)?|pussy|cunt(?:s)?|"
+            + "slut(?:s)?|whore(?:s)?|nigg(?:a|as|er|ers)|fag(?:got|gots|s)?|"
+            + "goddamn|damn(?:ed)?)\\b",
+        Pattern.CASE_INSENSITIVE
+    );
     private static final Set<String> ARTIST_NOISE_WORDS = new HashSet<>(Arrays.asList(
         "the", "and", "for", "feat", "with", "los", "las", "del", "van", "von", "der", "official", "music"
     ));
@@ -546,6 +562,18 @@ final class LyricsService {
         int durationSec,
         String queryContext
     ) {
+        return rankCandidates(candidates, queryTitle, queryArtist, queryAlbum, durationSec, queryContext, false);
+    }
+
+    static List<Candidate> rankCandidates(
+        List<Candidate> candidates,
+        String queryTitle,
+        String queryArtist,
+        String queryAlbum,
+        int durationSec,
+        String queryContext,
+        boolean cleanMode
+    ) {
         if (candidates == null || candidates.isEmpty()) return Collections.emptyList();
         String normTitle = normalize(cleanTitle(queryTitle));
         String normArtist = normalize(cleanArtist(queryArtist));
@@ -616,6 +644,20 @@ final class LyricsService {
             if (!ALTERNATE_LRC_VERSION.matcher(queryTitle).find()
                 && ALTERNATE_LRC_VERSION.matcher(c.title).find()) {
                 score -= 22;
+            }
+            if (cleanMode) {
+                if (CLEAN_LRC_TAG.matcher(c.title).find() || CLEAN_LRC_TAG.matcher(c.albumName).find()) {
+                    score += 14;
+                }
+                if (EXPLICIT_LRC_TAG.matcher(c.title).find()) {
+                    score -= 18;
+                }
+                String lyricSample = !c.syncedLyrics.isEmpty() ? c.syncedLyrics : c.plainLyrics;
+                if (containsProfanity(lyricSample)) {
+                    score -= 10;
+                } else if (!lyricSample.isEmpty()) {
+                    score += 4;
+                }
             }
             if (durationSec > 0 && c.durationSec > 0) {
                 int diff = Math.abs(c.durationSec - durationSec);
@@ -781,6 +823,76 @@ final class LyricsService {
         return fetchDetailed(rawTitle, rawArtist, rawAlbum, durationSec, fallbackPlain, active).lyrics;
     }
 
+    static boolean containsProfanity(String text) {
+        return text != null && !text.isEmpty() && PROFANITY_RE.matcher(text).find();
+    }
+
+    static String censorProfanity(String text) {
+        if (text == null || text.isEmpty()) return text;
+        Matcher m = PROFANITY_RE.matcher(text);
+        if (!m.find()) return text;
+        StringBuilder sb = new StringBuilder(text.length());
+        int last = 0;
+        do {
+            sb.append(text, last, m.start());
+            String word = m.group();
+            // Keep first character and preserve exact character length so word highlight indices stay valid.
+            sb.append(word.charAt(0));
+            for (int i = 1; i < word.length(); i++) {
+                sb.append('*');
+            }
+            last = m.end();
+        } while (m.find());
+        sb.append(text, last, text.length());
+        return sb.toString();
+    }
+
+    static Lyrics censorLyrics(Lyrics lyrics) {
+        if (lyrics == null) return null;
+        List<Line> cleanSynced = lyrics.synced;
+        if (!lyrics.synced.isEmpty()) {
+            cleanSynced = new ArrayList<>(lyrics.synced.size());
+            for (Line l : lyrics.synced) {
+                String masked = censorProfanity(l.text);
+                cleanSynced.add(masked.equals(l.text) ? l : new Line(l.timeMs, l.endTimeMs, masked, l.words));
+            }
+        }
+        String cleanPlain = censorProfanity(lyrics.plain);
+        List<Lyrics> cleanAlts = lyrics.alternates;
+        if (!lyrics.alternates.isEmpty()) {
+            cleanAlts = new ArrayList<>(lyrics.alternates.size());
+            for (Lyrics alt : lyrics.alternates) {
+                cleanAlts.add(alt == lyrics ? null : censorLyricsSingle(alt));
+            }
+        }
+        Lyrics result = new Lyrics(
+            lyrics.title, lyrics.artist, lyrics.durationSec, lyrics.instrumental,
+            cleanSynced, cleanPlain, lyrics.source, Collections.<Lyrics>emptyList(),
+            lyrics.acousticallyAligned, lyrics.alignedShiftMs, lyrics.alignedTempoScale, lyrics.alignedConfidence);
+        if (!cleanAlts.isEmpty()) {
+            List<Lyrics> finalized = new ArrayList<>(cleanAlts.size());
+            for (Lyrics a : cleanAlts) finalized.add(a == null ? result : a);
+            return result.withAlternates(finalized);
+        }
+        return result;
+    }
+
+    private static Lyrics censorLyricsSingle(Lyrics lyrics) {
+        if (lyrics == null) return null;
+        List<Line> cleanSynced = lyrics.synced;
+        if (!lyrics.synced.isEmpty()) {
+            cleanSynced = new ArrayList<>(lyrics.synced.size());
+            for (Line l : lyrics.synced) {
+                String masked = censorProfanity(l.text);
+                cleanSynced.add(masked.equals(l.text) ? l : new Line(l.timeMs, l.endTimeMs, masked, l.words));
+            }
+        }
+        return new Lyrics(
+            lyrics.title, lyrics.artist, lyrics.durationSec, lyrics.instrumental,
+            cleanSynced, censorProfanity(lyrics.plain), lyrics.source, lyrics.alternates,
+            lyrics.acousticallyAligned, lyrics.alignedShiftMs, lyrics.alignedTempoScale, lyrics.alignedConfidence);
+    }
+
     static FetchResult fetchDetailed(
         String rawTitle,
         String rawArtist,
@@ -788,6 +900,35 @@ final class LyricsService {
         int durationSec,
         String fallbackPlain,
         BooleanSupplier active
+    ) {
+        return fetchDetailed(rawTitle, rawArtist, rawAlbum, durationSec, fallbackPlain, active, false);
+    }
+
+    static FetchResult fetchDetailed(
+        String rawTitle,
+        String rawArtist,
+        String rawAlbum,
+        int durationSec,
+        String fallbackPlain,
+        BooleanSupplier active,
+        boolean cleanMode
+    ) {
+        FetchResult raw = fetchDetailedRaw(
+            rawTitle, rawArtist, rawAlbum, durationSec, fallbackPlain, active, cleanMode);
+        if (cleanMode && raw.lyrics != null) {
+            return new FetchResult(censorLyrics(raw.lyrics), raw.scriptMismatch);
+        }
+        return raw;
+    }
+
+    private static FetchResult fetchDetailedRaw(
+        String rawTitle,
+        String rawArtist,
+        String rawAlbum,
+        int durationSec,
+        String fallbackPlain,
+        BooleanSupplier active,
+        boolean cleanMode
     ) {
         String title = cleanTitle(rawTitle);
         String artist = cleanArtist(rawArtist);
@@ -801,7 +942,8 @@ final class LyricsService {
                     List<Candidate> exactList = rawExact == null
                         ? Collections.<Candidate>emptyList()
                         : Collections.singletonList(rawExact);
-                    Candidate exact = pickBestCandidate(exactList, title, artist, album, durationSec, fallbackPlain);
+                    Candidate exact = pickBestCandidate(
+                        exactList, title, artist, album, durationSec, fallbackPlain);
                     if (exact == null && hadOnlyScriptMismatch(exactList, title, artist, fallbackPlain)) {
                         scriptMismatch = true;
                     }
@@ -820,7 +962,7 @@ final class LyricsService {
                         } catch (IOException | JSONException ignored) {
                         }
                         List<Candidate> rankedPool = rankCandidates(
-                            pool, title, artist, album, durationSec, fallbackPlain);
+                            pool, title, artist, album, durationSec, fallbackPlain, cleanMode);
                         Candidate primary = rankedPool.isEmpty() ? exact : rankedPool.get(0);
                         return new FetchResult(buildLyricsWithAlternates(primary, rankedPool), false);
                     }
@@ -830,7 +972,7 @@ final class LyricsService {
                     List<Candidate> byFields = requestSearch(
                         "track_name=" + enc(title) + "&artist_name=" + enc(artist));
                     List<Candidate> rankedFields = rankCandidates(
-                        byFields, title, artist, album, durationSec, fallbackPlain);
+                        byFields, title, artist, album, durationSec, fallbackPlain, cleanMode);
                     if (rankedFields.isEmpty() && hadOnlyScriptMismatch(byFields, title, artist, fallbackPlain)) {
                         scriptMismatch = true;
                     }
@@ -846,7 +988,7 @@ final class LyricsService {
                     String q = artist.isEmpty() ? title : (title + " " + artist);
                     List<Candidate> byQuery = requestSearch("q=" + enc(q));
                     List<Candidate> rankedQuery = rankCandidates(
-                        byQuery, title, artist, album, durationSec, fallbackPlain);
+                        byQuery, title, artist, album, durationSec, fallbackPlain, cleanMode);
                     if (rankedQuery.isEmpty() && hadOnlyScriptMismatch(byQuery, title, artist, fallbackPlain)) {
                         scriptMismatch = true;
                     }
@@ -863,7 +1005,7 @@ final class LyricsService {
                     String qShort = artist.isEmpty() ? shortTitle : (shortTitle + " " + artist);
                     List<Candidate> byShort = requestSearch("q=" + enc(qShort));
                     List<Candidate> rankedShort = rankCandidates(
-                        byShort, shortTitle, artist, album, durationSec, fallbackPlain);
+                        byShort, shortTitle, artist, album, durationSec, fallbackPlain, cleanMode);
                     if (rankedShort.isEmpty() && hadOnlyScriptMismatch(byShort, shortTitle, artist, fallbackPlain)) {
                         scriptMismatch = true;
                     }

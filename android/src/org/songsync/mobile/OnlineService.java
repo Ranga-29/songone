@@ -42,17 +42,18 @@ final class OnlineService {
         final URI artwork;
         final String album;
         final String released;
+        final boolean explicit;
 
         Track(String title, String artist, String key, String video) {
-            this(title, artist, key, video, "", null, "", "");
+            this(title, artist, key, video, "", null, "", "", false);
         }
 
         Track(String title, String artist, String key, String video, String fallbackLyrics) {
-            this(title, artist, key, video, fallbackLyrics, null, "", "");
+            this(title, artist, key, video, fallbackLyrics, null, "", "", false);
         }
 
         Track(String title, String artist, String key, String video, String fallbackLyrics, URI artwork) {
-            this(title, artist, key, video, fallbackLyrics, artwork, "", "");
+            this(title, artist, key, video, fallbackLyrics, artwork, "", "", false);
         }
 
         Track(
@@ -65,6 +66,20 @@ final class OnlineService {
             String album,
             String released
         ) {
+            this(title, artist, key, video, fallbackLyrics, artwork, album, released, false);
+        }
+
+        Track(
+            String title,
+            String artist,
+            String key,
+            String video,
+            String fallbackLyrics,
+            URI artwork,
+            String album,
+            String released,
+            boolean explicit
+        ) {
             this.title = title;
             this.artist = artist;
             this.key = key;
@@ -73,10 +88,11 @@ final class OnlineService {
             this.artwork = artwork;
             this.album = album == null ? "" : album.trim();
             this.released = released == null ? "" : released.trim();
+            this.explicit = explicit;
         }
 
         Track withVideo(String link) {
-            return new Track(title, artist, key, link, fallbackLyrics, artwork, album, released);
+            return new Track(title, artist, key, link, fallbackLyrics, artwork, album, released, explicit);
         }
 
         String displayName() {
@@ -181,10 +197,14 @@ final class OnlineService {
             String rawArtwork = images == null ? "" : images.optString("coverarthq");
             if (rawArtwork.isEmpty() && images != null) rawArtwork = images.optString("coverart");
             URI artwork = rawArtwork.isEmpty() ? null : artworkUri(rawArtwork);
+            JSONObject hub = track.optJSONObject("hub");
+            boolean explicit = track.optBoolean("explicit", false)
+                || (hub != null && hub.optBoolean("explicit", false));
             Track parsed = new Track(
                 title, artist, track.optString("key"), extractDirectVideo(track),
                 extractFallbackLyrics(track), artwork,
-                extractMetadataValue(track, "Album"), extractMetadataValue(track, "Released"));
+                extractMetadataValue(track, "Album"), extractMetadataValue(track, "Released"),
+                explicit);
             boolean confident = isConfidentMatch(sampleMs, matchCount, timeSkew, freqSkew);
             return new Recognition(parsed, matchCount, timeSkew, freqSkew, confident, offsetSeconds);
         } catch (JSONException error) {
@@ -495,10 +515,17 @@ final class OnlineService {
     }
 
     static List<SearchResult> searchTracks(String query) throws IOException {
+        return searchTracks(query, false);
+    }
+
+    static List<SearchResult> searchTracks(String query, boolean cleanMode) throws IOException {
         if (query == null || query.trim().isEmpty()) return new ArrayList<>();
-        URI uri = URI.create(
-            "https://itunes.apple.com/search?media=music&entity=song&limit=12&term="
-                + URLEncoder.encode(query.trim(), "UTF-8"));
+        String url = "https://itunes.apple.com/search?media=music&entity=song&limit=12&term="
+            + URLEncoder.encode(query.trim(), "UTF-8");
+        if (cleanMode) {
+            url += "&explicit=No";
+        }
+        URI uri = URI.create(url);
         HttpURLConnection connection = connect(uri);
         try {
             JSONObject root = readJson(connection);
@@ -509,7 +536,14 @@ final class OnlineService {
             for (int i = 0; i < results.length(); i++) {
                 JSONObject item = results.optJSONObject(i);
                 if (item == null) continue;
+                String explicitness = item.optString("trackExplicitness", "");
+                boolean itemExplicit = "explicit".equalsIgnoreCase(explicitness);
+                if (cleanMode && itemExplicit) continue;
                 String title = item.optString("trackName").trim();
+                if (cleanMode) {
+                    String censored = item.optString("trackCensoredName").trim();
+                    if (!censored.isEmpty()) title = censored;
+                }
                 String artist = item.optString("artistName").trim();
                 if (title.isEmpty()) continue;
                 String dedupKey = (title + "|" + artist).toLowerCase(Locale.ROOT);
@@ -518,7 +552,8 @@ final class OnlineService {
                 URI artwork = artworkUri(item.optString("artworkUrl100"));
                 String album = item.optString("collectionName").trim();
                 String released = item.optString("releaseDate").trim();
-                Track track = new Track(title, artist, "itunes:" + trackId, null, "", artwork, album, released);
+                Track track = new Track(title, artist, "itunes:" + trackId, null, "", artwork,
+                    album, released, itemExplicit);
                 out.add(new SearchResult(track, album, item.optInt("trackTimeMillis", 0)));
             }
             return out;
@@ -526,6 +561,43 @@ final class OnlineService {
             throw new IOException("The search server sent an unexpected response.", error);
         } finally {
             connection.disconnect();
+        }
+    }
+
+    static boolean isTrackExplicitLookup(String title, String artist) {
+        if (title == null || title.trim().isEmpty()) return false;
+        String cleanT = LyricsService.cleanTitle(title);
+        String cleanA = LyricsService.cleanArtist(artist);
+        String q = cleanA.isEmpty() ? cleanT : (cleanT + " " + cleanA);
+        try {
+            URI uri = URI.create(
+                "https://itunes.apple.com/search?media=music&entity=song&limit=6&term="
+                    + URLEncoder.encode(q.trim(), "UTF-8"));
+            HttpURLConnection connection = connect(uri);
+            try {
+                JSONObject root = readJson(connection);
+                JSONArray results = root.optJSONArray("results");
+                if (results == null) return false;
+                String normT = cleanT.toLowerCase(Locale.ROOT);
+                boolean sawExplicit = false;
+                boolean sawCleaned = false;
+                for (int i = 0; i < results.length(); i++) {
+                    JSONObject item = results.optJSONObject(i);
+                    if (item == null) continue;
+                    String itemTitle = LyricsService.cleanTitle(item.optString("trackName")).toLowerCase(Locale.ROOT);
+                    if (!itemTitle.equals(normT) && !itemTitle.contains(normT) && !normT.contains(itemTitle)) {
+                        continue;
+                    }
+                    String exp = item.optString("trackExplicitness", "");
+                    if ("explicit".equalsIgnoreCase(exp)) sawExplicit = true;
+                    else if ("cleaned".equalsIgnoreCase(exp)) sawCleaned = true;
+                }
+                return sawExplicit || sawCleaned;
+            } finally {
+                connection.disconnect();
+            }
+        } catch (IOException | JSONException | IllegalArgumentException ignored) {
+            return false;
         }
     }
 

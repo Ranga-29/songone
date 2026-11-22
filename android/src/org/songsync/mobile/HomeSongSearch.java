@@ -23,6 +23,7 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import java.util.List;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 final class HomeSongSearch implements SongSearchRequests.Listener {
@@ -45,13 +46,21 @@ final class HomeSongSearch implements SongSearchRequests.Listener {
 
     HomeSongSearch(Activity activity, MobileUi ui, LinearLayout home, LinearLayout details,
             Consumer<OnlineService.SearchResult> pick) {
+        this(activity, ui, home, details, () -> false, pick);
+    }
+
+    HomeSongSearch(Activity activity, MobileUi ui, LinearLayout home, LinearLayout details,
+            BooleanSupplier cleanMode, Consumer<OnlineService.SearchResult> pick) {
         this.activity = activity;
         this.ui = ui;
         this.home = home;
         this.details = details;
         this.pick = pick;
         Handler main = new Handler(Looper.getMainLooper());
-        requests = new SongSearchRequests(main::post, OnlineService::searchTracks, this);
+        requests = new SongSearchRequests(
+            main::post,
+            query -> OnlineService.searchTracks(query, cleanMode != null && cleanMode.getAsBoolean()),
+            this);
         home.setFocusableInTouchMode(true);
 
         LinearLayout top = ui.row();
@@ -278,6 +287,13 @@ final class HomeSongSearch implements SongSearchRequests.Listener {
         input.requestFocus();
         input.setText(query);
         input.setSelection(input.length());
+    }
+
+    void refreshIfActive() {
+        if (active && !typed.trim().isEmpty()) {
+            requests.reset();
+            requests.search(typed, true);
+        }
     }
 
     void destroy() {

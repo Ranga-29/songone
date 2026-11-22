@@ -172,11 +172,14 @@ public final class MainActivity extends Activity {
     private Button audioModeButton;
     private Button channelModeButton;
     private Switch hqModeButton;
+    private Switch cleanModeButton;
     private Button resetDeviceCalButton;
     private TextView outputDeviceStatus;
     private volatile AudioEffects.AudioMode activeAudioMode = AudioEffects.AudioMode.NORMAL;
     private volatile ChannelRouting.Mode activeChannelRouting = ChannelRouting.Mode.STEREO;
     private volatile boolean hqModeEnabled = true;
+    private volatile boolean cleanModeEnabled;
+    private volatile boolean cachedCleanMode;
     private LibraryStore libraryStore;
     private HistoryStore historyStore;
     private volatile List<HistoryEntry> historyEntries = new ArrayList<>();
@@ -308,6 +311,8 @@ public final class MainActivity extends Activity {
         volatile String hqTrackArtist = "";
         volatile boolean hqUpgradeStarted;
         volatile boolean hqUpgraded;
+        volatile boolean cleanMode;
+        volatile boolean trackIsExplicit;
         volatile AudioInput.Decoded preDecoded;
         volatile Matcher preMatcher;
         final PlaybackTiming.SyncTracker syncTracker = new PlaybackTiming.SyncTracker();
@@ -646,6 +651,7 @@ public final class MainActivity extends Activity {
         preferredGuide = prefs().getInt("lyric_guide", PRONUNCIATION);
         devMode = prefs().getBoolean("dev_mode_logs", false);
         hqModeEnabled = prefs().getBoolean("hq_mode_enabled", true);
+        cleanModeEnabled = prefs().getBoolean("clean_mode_enabled", false);
         try {
             activeAudioMode = AudioEffects.AudioMode.valueOf(
                 prefs().getString("audio_mode", AudioEffects.AudioMode.NORMAL.name()));
@@ -688,6 +694,7 @@ public final class MainActivity extends Activity {
         LinearLayout content = mobile.screen(Tab.IDENTIFY, "Home");
         LinearLayout homeDetails = mobile.column();
         songSearch = new HomeSongSearch(this, mobile, content, homeDetails,
+            () -> cleanModeEnabled,
             result -> syncSearchedTrack(result.track, result.durationMs));
         mobile.onLeaveHome = songSearch::close;
         mobile.append(content, homeDetails, 0);
@@ -1120,9 +1127,15 @@ public final class MainActivity extends Activity {
         channelModeButton = mobile.button("Output channels: " + activeChannelRouting.label, false,
             this::showChannelRoutingDialog);
         hqModeButton = mobile.toggleSwitch("Best audio quality", hqModeEnabled, this::setHqMode);
+        cleanModeButton = mobile.toggleSwitch("Clean mode (only clean versions)", cleanModeEnabled, this::setCleanMode);
+        TextView cleanHint = mobile.caption(
+            "Download, sync, and display only clean (non-explicit) versions when available.",
+            12, MobileUi.MUTED);
         mobile.append(audio, audioModeButton, 10);
         mobile.append(audio, channelModeButton, 8);
         mobile.append(audio, hqModeButton, 8);
+        mobile.append(audio, cleanModeButton, 8);
+        mobile.append(audio, cleanHint, 4);
         mobile.append(content, audio, 8);
 
         mobile.section(content, "Calibration", 20);
@@ -1616,8 +1629,9 @@ public final class MainActivity extends Activity {
         lyricsStatusText = "loading";
         ui.post(this::renderLyricsNow);
         Thread t = new Thread(() -> {
+            boolean clean = cleanModeEnabled;
             LyricsService.FetchResult result = LyricsService.fetchDetailed(
-                title, artist, album, durationSec, fallbackPlain, () -> requestKey.equals(lyricsRequestKey));
+                title, artist, album, durationSec, fallbackPlain, () -> requestKey.equals(lyricsRequestKey), clean);
             LyricsService.Lyrics fetched = result.lyrics;
             if (!requestKey.equals(lyricsRequestKey)) return;
 
@@ -1749,7 +1763,7 @@ public final class MainActivity extends Activity {
                 }
             });
             LyricsService.FetchResult result = LyricsService.fetchDetailed(
-                metaTitle, metaArtist, plainAlbum, durationSec, "", () -> key.equals(lyricsRequestKey));
+                metaTitle, metaArtist, plainAlbum, durationSec, "", () -> key.equals(lyricsRequestKey), cleanModeEnabled);
             LyricsService.Lyrics fetched = result.lyrics;
             if (!key.equals(lyricsRequestKey)) return;
             rawFetchedLyrics = fetched;
@@ -1809,7 +1823,8 @@ public final class MainActivity extends Activity {
         if (raw == null || raw.instrumental || active == null) return raw;
         LyricAligner.VocalFeatures feat = ensureVocalFeatures(active);
         if (feat == null || feat.numFrames < 10) return raw;
-        return LyricAligner.align(raw, feat, computeShazamAudioHintMs(active));
+        LyricsService.Lyrics aligned = LyricAligner.align(raw, feat, computeShazamAudioHintMs(active));
+        return cleanModeEnabled ? LyricsService.censorLyrics(aligned) : aligned;
     }
 
     private void alignCurrentLyricsAsync(Session active, String expectedRequestKey) {
@@ -1819,7 +1834,8 @@ public final class MainActivity extends Activity {
             if (feat == null || feat.numFrames < 10) return;
             LyricsService.Lyrics raw = rawFetchedLyrics;
             if (raw == null || raw.instrumental || !expectedRequestKey.equals(lyricsRequestKey)) return;
-            LyricsService.Lyrics aligned = LyricAligner.align(raw, feat, computeShazamAudioHintMs(active));
+            LyricsService.Lyrics rawAligned = LyricAligner.align(raw, feat, computeShazamAudioHintMs(active));
+            LyricsService.Lyrics aligned = cleanModeEnabled ? LyricsService.censorLyrics(rawAligned) : rawAligned;
             if (aligned == null || !expectedRequestKey.equals(lyricsRequestKey) || rawFetchedLyrics != raw) return;
             LyricsService.Lyrics prevActive = activeLyrics;
             boolean switchedAlt = prevActive != null && (prevActive.synced.size() != aligned.synced.size()
@@ -3341,6 +3357,7 @@ public final class MainActivity extends Activity {
                 OnlineService.Track cachedTrack = cachedDownloadedTrack;
                 File cachedFile = cachedDownloadedFile;
                 boolean sameCached = cachedTrack != null && discovered.sameSong(cachedTrack)
+                    && (!cleanModeEnabled || cachedCleanMode)
                     && cachedFile != null && cachedFile.isFile() && cachedFile.length() > 0;
                 if (sameCached && discovered.video == null && !cachedHqVideoUrl.isEmpty()) {
                     discovered = discovered.withVideo(cachedHqVideoUrl);
@@ -3468,6 +3485,12 @@ public final class MainActivity extends Activity {
                         }
                         return "ok";
                     };
+                    final boolean cleanOnly = cleanModeEnabled;
+                    final boolean trackIsExplicit = cleanOnly && (dlTrack.explicit
+                        || LyricsService.containsProfanity(dlTrack.fallbackLyrics)
+                        || OnlineService.isTrackExplicitLookup(dlTrack.title, dlTrack.artist));
+                    active.cleanMode = cleanOnly;
+                    active.trackIsExplicit = trackIsExplicit;
                     String video = EmbeddedDownloader.fetch(this, dlTrack, file, () -> session == active,
                         message -> update(active, () -> status.setText(message)),
                         dlTrack.video != null ? null : () -> {
@@ -3483,7 +3506,7 @@ public final class MainActivity extends Activity {
                                 });
                             }
                             return found;
-                        }, audioVerifier);
+                        }, audioVerifier, cleanOnly, trackIsExplicit);
                     if (video != null && session == active && isSameLockedRecording(active, dlTrack)) {
                         active.hqVideoUrl = video;
                         active.preDecoded = verifiedDecodedByLink.get(video);
@@ -3665,8 +3688,9 @@ public final class MainActivity extends Activity {
         String link = foundTrack.video;
         if (link == null) {
             try {
-                link = "https://www.youtube.com/results?search_query=" + URLEncoder.encode(
-                    foundTrack.artist + " " + foundTrack.title, "UTF-8");
+                String q = foundTrack.artist + " " + foundTrack.title
+                    + (cleanModeEnabled ? " clean version" : "");
+                link = "https://www.youtube.com/results?search_query=" + URLEncoder.encode(q, "UTF-8");
             } catch (IOException error) {
                 status.setText("Couldn’t open this search.");
                 return;
@@ -3702,6 +3726,7 @@ public final class MainActivity extends Activity {
         OnlineService.Track cachedTrack = cachedDownloadedTrack;
         File cachedFile = cachedDownloadedFile;
         boolean sameCached = cachedTrack != null && picked.sameSong(cachedTrack)
+            && (!cleanModeEnabled || cachedCleanMode)
             && cachedFile != null && cachedFile.isFile() && cachedFile.length() > 0;
         if (session != null) finishSession("Switching song…");
         showTrack(picked);
@@ -3725,9 +3750,16 @@ public final class MainActivity extends Activity {
         active.discoveredTrack = picked;
         active.trackLabel = picked.displayName();
         new Thread(() -> downloadRecording(active, picked.displayName(), ".audio", file -> {
+            boolean cleanOnly = cleanModeEnabled;
+            boolean trackIsExplicit = cleanOnly && (picked.explicit
+                || LyricsService.containsProfanity(picked.fallbackLyrics)
+                || OnlineService.isTrackExplicitLookup(picked.title, picked.artist));
+            active.cleanMode = cleanOnly;
+            active.trackIsExplicit = trackIsExplicit;
             String video = EmbeddedDownloader.fetch(
                 this, picked, file, () -> session == active,
-                stage -> update(active, () -> status.setText(stage)));
+                stage -> update(active, () -> status.setText(stage)),
+                null, null, cleanOnly, trackIsExplicit);
             if (video != null) {
                 active.hqVideoUrl = video;
                 active.discoveredTrack = picked.withVideo(video);
@@ -3812,6 +3844,7 @@ public final class MainActivity extends Activity {
                 downloaded = completed;
                 cachedDownloadedFile = completed;
                 cachedDownloadedTrack = doneTrack;
+                cachedCleanMode = active.cleanMode;
                 cachedDecoded = reusedDecoded;
                 cachedMatcher = reusedMatcher;
                 cachedHasIntroShift = reusedHasShift;
@@ -3960,7 +3993,8 @@ public final class MainActivity extends Activity {
                 hqFile = File.createTempFile("song-sync-hq-", ".audio", getCacheDir());
                 boolean ok = EmbeddedDownloader.fetchHQ(
                     this, video, active.hqTrackTitle, active.hqTrackArtist,
-                    hqFile, () -> session == active && active.captureActive);
+                    hqFile, () -> session == active && active.captureActive,
+                    active.cleanMode, active.trackIsExplicit);
                 if (!ok || session != active || !active.captureActive) return;
                 AudioInput.Decoded hqDecoded = AudioInput.decodeAudio(
                     this, Uri.fromFile(hqFile), () -> session == active && active.captureActive);
@@ -5594,6 +5628,12 @@ public final class MainActivity extends Activity {
                     || lower.contains("http 503") || lower.contains("http 504")) {
                     return "The music service is temporarily unavailable. Try again shortly.";
                 }
+                if (lower.contains("skipping explicit version")
+                    || lower.contains("skipping untagged explicit")
+                    || lower.contains("age-restricted video in clean mode")
+                    || lower.contains("no clean version")) {
+                    return "No clean version was found for this explicit track.";
+                }
                 if (lower.contains("built-in downloader failed")
                     || lower.contains("http error")
                     || lower.contains("the server returned http")
@@ -7028,6 +7068,24 @@ public final class MainActivity extends Activity {
         Session active = session;
         if (hqModeEnabled && active != null && started && !active.hqUpgraded) {
             startHqUpgrade(active);
+        }
+    }
+
+    private void setCleanMode(boolean enabled) {
+        if (cleanModeEnabled == enabled) return;
+        cleanModeEnabled = enabled;
+        prefs().edit().putBoolean("clean_mode_enabled", cleanModeEnabled).apply();
+        if (cleanModeButton != null && cleanModeButton.isChecked() != cleanModeEnabled) {
+            cleanModeButton.setChecked(cleanModeEnabled);
+        }
+        if (songSearch != null) {
+            songSearch.refreshIfActive();
+        }
+        if (cleanModeEnabled && activeLyrics != null) {
+            activeLyrics = LyricsService.censorLyrics(activeLyrics);
+            displayedLyrics = null;
+            plainLyrics = null;
+            renderLyricsNow();
         }
     }
 

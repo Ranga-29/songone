@@ -23,6 +23,10 @@ ALTERNATE_ALWAYS = re.compile(
     r"teaser|promo|trailer|ringtone)\b"
 )
 MAX_FETCH_BUDGET_S = 40.0
+EXPLICIT_VERSION_RE = re.compile(r"\b(?:explicit|dirty|uncensored|nsfw|parental advisory)\b")
+CLEAN_VERSION_RE = re.compile(
+    r"\b(?:clean(?:\s+(?:version|edit|mix|audio))?|radio\s+(?:edit|version)|censored|edited\s+version)\b"
+)
 ALTERNATE_CONDITIONAL_PHRASES = re.compile(r"\b(?:sped up|slowed|bass boosted)\b")
 ALTERNATE_CONDITIONAL = (
     "live",
@@ -372,7 +376,18 @@ def _language_penalty(extra_words, expected_langs):
     return -6 * len(extra_langs)
 
 
-def ranked_videos(title, artist, entries):
+def _has_explicit_tag(text, expected_text=""):
+    for match in EXPLICIT_VERSION_RE.finditer(text):
+        if match.group(0) not in expected_text:
+            return True
+    return False
+
+
+def _has_clean_tag(text):
+    return bool(CLEAN_VERSION_RE.search(text))
+
+
+def ranked_videos(title, artist, entries, clean_only=False, require_clean_tag=False):
     title_variants, album = _title_variants(title)
     names = {
         normalized(artist),
@@ -455,6 +470,17 @@ def ranked_videos(title, artist, entries):
             extra = extra.replace(f" {credit} ", " ")
         if _has_forbidden_alternate(f"{extra} {channel}", expected_words, expected_text):
             continue
+        if clean_only:
+            age_limit = entry.get("age_limit")
+            if isinstance(age_limit, (int, float)) and age_limit >= 18:
+                continue
+            if _has_explicit_tag(f"{name} {channel}", expected_text):
+                continue
+            is_clean = _has_clean_tag(name)
+            if require_clean_tag and not is_clean:
+                continue
+        else:
+            is_clean = False
         lang_score = _language_penalty(set(extra.split()), expected_langs)
         if lang_score is None:
             continue
@@ -487,6 +513,7 @@ def ranked_videos(title, artist, entries):
             + 5 * official_audio
             + 2 * topic_channel
             + 2 * lyric_video
+            + 18 * is_clean
             - (3 if music_video and not official_audio else 0)
             - (4 if video_remaster and not official_audio else 0)
             + lang_score
@@ -517,7 +544,7 @@ def _run_search(query_text):
         return []
 
 
-def _iter_search(title, artist, is_active=None):
+def _iter_search(title, artist, is_active=None, clean_only=False, require_clean_tag=False):
     title_without_album, album = song_source(title)
     base_title = strip_edition_suffixes(title_without_album) or title_without_album
     if not normalized(base_title):
@@ -525,7 +552,29 @@ def _iter_search(title, artist, is_active=None):
     lead_credit = CREDIT_SEPARATOR.split(artist or "", 1)[0].strip()
 
     seen = []
-    if lead_credit:
+    if clean_only:
+        if lead_credit:
+            queries = [
+                " ".join(part for part in (base_title, lead_credit, "clean version") if part),
+                " ".join(part for part in (base_title, lead_credit, "clean") if part),
+                " ".join(part for part in (base_title, lead_credit, "radio edit") if part),
+            ]
+            if not require_clean_tag:
+                queries.append(
+                    " ".join(
+                        part for part in (base_title, album, lead_credit, "official audio") if part
+                    )
+                )
+        else:
+            queries = [
+                " ".join(part for part in (base_title, "clean version") if part),
+                " ".join(part for part in (base_title, "radio edit") if part),
+            ]
+            if not require_clean_tag:
+                queries.append(
+                    " ".join(part for part in (base_title, album, "official audio") if part)
+                )
+    elif lead_credit:
         queries = [
             " ".join(part for part in (base_title, album, lead_credit, "official audio") if part),
             " ".join(part for part in (lead_credit, base_title) if part),
@@ -541,7 +590,19 @@ def _iter_search(title, artist, is_active=None):
             break
         if index == 2 and len(seen) >= 2:
             break
-        for link in ranked_videos(title, artist, _run_search(query)):
+        entries = _run_search(query)
+        ranked = (
+            ranked_videos(
+                title,
+                artist,
+                entries,
+                clean_only=clean_only,
+                require_clean_tag=require_clean_tag,
+            )
+            if clean_only
+            else ranked_videos(title, artist, entries)
+        )
+        for link in ranked:
             if link not in seen:
                 seen.append(link)
                 yield link
@@ -549,7 +610,17 @@ def _iter_search(title, artist, is_active=None):
             break
 
 
-def search(title, artist, is_active=None):
+def search(title, artist, is_active=None, clean_only=False, require_clean_tag=False):
+    if clean_only:
+        return list(
+            _iter_search(
+                title,
+                artist,
+                is_active=is_active,
+                clean_only=True,
+                require_clean_tag=require_clean_tag,
+            )
+        )
     return list(_iter_search(title, artist, is_active=is_active))
 
 
@@ -621,7 +692,17 @@ def _quickjs_env(quickjs_parent, cache_dir):
                 _ENV_PREVIOUS_TEMP = None
 
 
-def fetch(url, title, artist, target, quickjs, active, high_quality=False):
+def fetch(
+    url,
+    title,
+    artist,
+    target,
+    quickjs,
+    active,
+    high_quality=False,
+    clean_only=False,
+    track_is_explicit=False,
+):
     if not active.isActive():
         return None
 
@@ -645,7 +726,8 @@ def fetch(url, title, artist, target, quickjs, active, high_quality=False):
     active_phases = {}
     phase_state = threading.local()
     attempted = set()
-    remaining = [2]
+    skip_direct = bool(clean_only and track_is_explicit)
+    remaining = [1 if skip_direct else 2]
     deadline = time.monotonic() + (45.0 if high_quality else MAX_FETCH_BUDGET_S)
 
     last_meta = {}
@@ -691,6 +773,19 @@ def fetch(url, title, artist, target, quickjs, active, high_quality=False):
         if _has_forbidden_alternate(f"{video_title} {channel}", expected_words, expected_text):
             record_error("Skipping live/alternate version.")
             return "Skipping live/alternate version."
+        if clean_only:
+            age_limit = info.get("age_limit")
+            if isinstance(age_limit, (int, float)) and age_limit >= 18:
+                record_error("Skipping age-restricted video in Clean mode.")
+                return "Skipping age-restricted video in Clean mode."
+            if _has_explicit_tag(f"{video_title} {channel}", expected_text):
+                record_error("Skipping explicit version in Clean mode.")
+                return "Skipping explicit version in Clean mode."
+            tags_text = f" {normalized(' '.join(str(t) for t in (info.get('tags') or ())[:10]))} "
+            is_clean_cand = _has_clean_tag(video_title) or _has_clean_tag(tags_text)
+            if track_is_explicit and not is_clean_cand:
+                record_error("Skipping untagged explicit track in Clean mode.")
+                return "Skipping untagged explicit track in Clean mode."
         is_official = (
             channel.endswith(" topic")
             or info.get("channel_is_verified") is True
@@ -844,7 +939,13 @@ def fetch(url, title, artist, target, quickjs, active, high_quality=False):
                 candidates = (
                     search(title, artist, is_active=still_running)
                     if search is not _DEFAULT_SEARCH
-                    else _iter_search(title, artist, is_active=still_running)
+                    else _iter_search(
+                        title,
+                        artist,
+                        is_active=still_running,
+                        clean_only=clean_only,
+                        require_clean_tag=bool(clean_only and track_is_explicit),
+                    )
                 )
                 tried = []
                 for link in candidates:
@@ -875,11 +976,17 @@ def fetch(url, title, artist, target, quickjs, active, high_quality=False):
                     return json.dumps({"video": url})
         return json.dumps({"error": "HQ stream unavailable."}) if active.isActive() else None
 
-    active.stage("Fetching audio from both sources… Keep the source playing.")
-    for worker_name, worker_fn in (
-        ("songsync-dl-direct", run_direct),
-        ("songsync-dl-search", run_search),
-    ):
+    active.stage(
+        "Searching for a clean version… Keep the source playing."
+        if clean_only
+        else "Fetching audio from both sources… Keep the source playing."
+    )
+    workers = (
+        (("songsync-dl-search", run_search),)
+        if skip_direct
+        else (("songsync-dl-direct", run_direct), ("songsync-dl-search", run_search))
+    )
+    for worker_name, worker_fn in workers:
         threading.Thread(target=worker_fn, name=worker_name, daemon=True).start()
 
     with winner_lock:
@@ -908,6 +1015,18 @@ def fetch(url, title, artist, target, quickjs, active, high_quality=False):
     return json.dumps({"error": "No matching video supplied playable audio. Try a link or file."})
 
 
-def fetch_hq(url, title, artist, target, quickjs, active):
+def fetch_hq(
+    url, title, artist, target, quickjs, active, clean_only=False, track_is_explicit=False
+):
     """Background high-quality audio upgrade for the already-selected studio video."""
-    return fetch(url, title, artist, target, quickjs, active, high_quality=True)
+    return fetch(
+        url,
+        title,
+        artist,
+        target,
+        quickjs,
+        active,
+        high_quality=True,
+        clean_only=clean_only,
+        track_is_explicit=track_is_explicit,
+    )

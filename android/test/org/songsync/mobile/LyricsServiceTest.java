@@ -326,6 +326,26 @@ public final class LyricsServiceTest {
                 Arrays.asList(truncated, complete),
                 "Beauty And A Beat", "Justin Bieber", 240, "") == complete,
                 "Complete full-song LRC must beat truncated half-song LRC");
+
+        // Clean mode prefers clean LRC candidate and preserves string length when masking profanity.
+        LyricsService.Candidate explicitLrc = new LyricsService.Candidate(
+                "Sample Track (Explicit)", "Sample Artist", 200, false,
+                "Yeah fuck that noise", "[00:10.00]Yeah fuck that noise"
+        );
+        LyricsService.Candidate cleanLrc = new LyricsService.Candidate(
+                "Sample Track (Clean Version)", "Sample Artist", 200, false,
+                "Yeah forget that noise", "[00:10.00]Yeah forget that noise"
+        );
+        List<LyricsService.Candidate> cleanRanked = LyricsService.rankCandidates(
+                Arrays.asList(explicitLrc, cleanLrc),
+                "Sample Track", "Sample Artist", "", 200, "", true);
+        assertTrue(!cleanRanked.isEmpty() && cleanRanked.get(0) == cleanLrc,
+                "Clean mode must rank clean LRC above explicit LRC");
+        assertTrue(LyricsService.containsProfanity("Wait what the fuck"),
+                "containsProfanity must detect explicit language");
+        assertEqual("Wait what the f***",
+                LyricsService.censorProfanity("Wait what the fuck"),
+                "censorProfanity must preserve exact length for word highlight spans");
     }
 
     private static void assertTrue(boolean cond, String message) {
