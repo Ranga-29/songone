@@ -640,9 +640,7 @@ def _iter_search(
         if index == 2 and (fast_mode or short_track or len(seen) >= 2):
             break
         entries = (
-            _run_search(query, fast_mode=True)
-            if (fast_mode or short_track)
-            else _run_search(query)
+            _run_search(query, fast_mode=True) if (fast_mode or short_track) else _run_search(query)
         )
         ranked = (
             ranked_videos(
@@ -817,7 +815,9 @@ def fetch(
                 last_errors.append(cleaned)
 
     def still_running():
-        return not winner_event.is_set() and active.isActive() and time.monotonic() < deadline_ref[0]
+        return (
+            not winner_event.is_set() and active.isActive() and time.monotonic() < deadline_ref[0]
+        )
 
     def url_filter(info, *, incomplete=False):
         if not still_running():

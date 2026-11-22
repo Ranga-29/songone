@@ -775,8 +775,8 @@ def test_clean_mode_fetch_skips_direct_explicit_url_and_picks_clean_edit(tmp_pat
     monkeypatch.setattr(
         ed,
         "_iter_search",
-        lambda title, artist, is_active=None, clean_only=False, require_clean_tag=False, fast_mode=False, short_track=False: iter(
-            [clean_url]
+        lambda title, artist, is_active=None, clean_only=False, require_clean_tag=False, fast_mode=False, short_track=False: (
+            iter([clean_url])
         ),
     )
 
@@ -797,9 +797,7 @@ def test_clean_mode_fetch_skips_direct_explicit_url_and_picks_clean_edit(tmp_pat
 
 def test_fast_mode_options_and_fetch_budget(tmp_path, monkeypatch):
     ed = _load_embedded_downloader(monkeypatch)
-    fast_opts = ed.options(
-        tmp_path, tmp_path / "qjs", lambda _p: None, fast_mode=True
-    )
+    fast_opts = ed.options(tmp_path, tmp_path / "qjs", lambda _p: None, fast_mode=True)
     assert fast_opts["format"] == ed.FAST_PLAYABLE
     assert fast_opts["socket_timeout"] == 4
     assert fast_opts["retries"] == 1
@@ -862,8 +860,8 @@ def test_short_track_auto_detected_by_duration_under_140s(tmp_path, monkeypatch)
     monkeypatch.setattr(
         ed,
         "_iter_search",
-        lambda title, artist, is_active=None, clean_only=False, require_clean_tag=False, fast_mode=False, short_track=False: iter(
-            []
+        lambda title, artist, is_active=None, clean_only=False, require_clean_tag=False, fast_mode=False, short_track=False: (
+            iter([])
         ),
     )
     raw = ed.fetch(
