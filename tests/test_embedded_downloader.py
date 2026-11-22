@@ -675,9 +675,7 @@ def test_options_enable_continuedl_and_retries_across_profiles(tmp_path, monkeyp
     ed = _load_embedded_downloader(monkeypatch)
     qjs = tmp_path / "qjs"
     for hq, fb, min_retries in [(False, False, 1), (False, True, 2), (True, False, 3)]:
-        opts = ed.options(
-            tmp_path, qjs, lambda _d: None, high_quality=hq, fallback=fb
-        )
+        opts = ed.options(tmp_path, qjs, lambda _d: None, high_quality=hq, fallback=fb)
         assert opts["continuedl"] is True
         assert opts["retries"] >= min_retries
         assert opts["fragment_retries"] >= min_retries
