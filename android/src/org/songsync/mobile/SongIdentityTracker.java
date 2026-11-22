@@ -21,6 +21,8 @@ final class SongIdentityTracker {
     // Fast/concert continuous song-change detection constants.
     static final long FAST_CONTINUOUS_POLL_MS = 5_000L;
     static final long FAST_CANDIDATE_POLL_MS = 2_000L;
+    static final long SHORT_CONTINUOUS_POLL_MS = 3_500L;
+    static final long SHORT_CANDIDATE_POLL_MS = 1_500L;
     static final long FAST_MIN_UNMATCHED_FOR_SINGLE_CONFIDENT_MS = 4_500L;
     static final long FAST_MIN_UNMATCHED_FOR_CORROBORATED_MS = 1_500L;
     static final int FAST_ANTI_STARVATION_COUNT = 3;
@@ -161,6 +163,12 @@ final class SongIdentityTracker {
     synchronized long nextCheckDelayMs(
         long msSinceLocalMatch, boolean audibleExternal, boolean fastMode
     ) {
+        return nextCheckDelayMs(msSinceLocalMatch, audibleExternal, fastMode, false);
+    }
+
+    synchronized long nextCheckDelayMs(
+        long msSinceLocalMatch, boolean audibleExternal, boolean fastMode, boolean shortTrack
+    ) {
         if (!fastMode) {
             return nextCheckDelayMs(msSinceLocalMatch, audibleExternal);
         }
@@ -168,9 +176,9 @@ final class SongIdentityTracker {
             return Long.MAX_VALUE;
         }
         if (!candidateKey.isEmpty() || msSinceLocalMatch >= 2_000L) {
-            return FAST_CANDIDATE_POLL_MS;
+            return shortTrack ? SHORT_CANDIDATE_POLL_MS : FAST_CANDIDATE_POLL_MS;
         }
-        return FAST_CONTINUOUS_POLL_MS;
+        return shortTrack ? SHORT_CONTINUOUS_POLL_MS : FAST_CONTINUOUS_POLL_MS;
     }
 
     private void startCandidate(

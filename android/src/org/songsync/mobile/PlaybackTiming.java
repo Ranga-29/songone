@@ -8,6 +8,9 @@ final class PlaybackTiming {
     static final long RECOVERY_CHECK_INTERVAL_NS = 280_000_000L;
     static final long FAST_MODE_CHECK_INTERVAL_NS = 260_000_000L;
     static final long FAST_MODE_RECOVERY_INTERVAL_NS = 190_000_000L;
+    static final long SHORT_MODE_CHECK_INTERVAL_NS = 200_000_000L;
+    static final long SHORT_MODE_RECOVERY_INTERVAL_NS = 140_000_000L;
+    static final int SHORT_TRACK_MS = 140_000; // 2:20 threshold for short-track 15-20s optimization
     static final long CHECK_INTERVAL_NS = 1_250_000_000L;
     static final long RETRY_INTERVAL_NS = 650_000_000L;
     static final long SILENCE_CHECK_INTERVAL_NS = 2_500_000_000L;
@@ -658,10 +661,26 @@ final class PlaybackTiming {
         return shouldAutoScanNextSong(msSinceRealMatch, msUnmatchedMusic, msQuietSinceReal, false);
     }
 
+    static boolean isShortTrack(int durationMs) {
+        return durationMs > 0 && durationMs < SHORT_TRACK_MS;
+    }
+
     static boolean shouldAutoScanNextSong(
         long msSinceRealMatch, long msUnmatchedMusic, long msQuietSinceReal, boolean fastMode
     ) {
+        return shouldAutoScanNextSong(msSinceRealMatch, msUnmatchedMusic, msQuietSinceReal, fastMode, false);
+    }
+
+    static boolean shouldAutoScanNextSong(
+        long msSinceRealMatch, long msUnmatchedMusic, long msQuietSinceReal, boolean fastMode, boolean shortTrack
+    ) {
         long effectiveLostMs = Math.max(0L, msSinceRealMatch - Math.max(0L, msQuietSinceReal));
+        if (shortTrack && fastMode) {
+            if (msUnmatchedMusic >= 6_500L && effectiveLostMs >= 8_000L) {
+                return true;
+            }
+            return msUnmatchedMusic >= 3_500L && effectiveLostMs >= 11_000L;
+        }
         if (fastMode) {
             if (msUnmatchedMusic >= 8_500L && effectiveLostMs >= 10_000L) {
                 return true;

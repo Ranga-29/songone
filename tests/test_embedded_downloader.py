@@ -775,7 +775,7 @@ def test_clean_mode_fetch_skips_direct_explicit_url_and_picks_clean_edit(tmp_pat
     monkeypatch.setattr(
         ed,
         "_iter_search",
-        lambda title, artist, is_active=None, clean_only=False, require_clean_tag=False, fast_mode=False: iter(
+        lambda title, artist, is_active=None, clean_only=False, require_clean_tag=False, fast_mode=False, short_track=False: iter(
             [clean_url]
         ),
     )
@@ -805,3 +805,77 @@ def test_fast_mode_options_and_fetch_budget(tmp_path, monkeypatch):
     assert fast_opts["retries"] == 1
     assert fast_opts["throttledratelimit"] == 65536
     assert ed.FAST_FETCH_BUDGET_S < ed.MAX_FETCH_BUDGET_S
+
+    short_opts = ed.options(
+        tmp_path, tmp_path / "qjs", lambda _p: None, fast_mode=True, short_track=True
+    )
+    assert short_opts["format"] == ed.SHORT_PLAYABLE
+    assert short_opts["socket_timeout"] == 3
+    assert short_opts["throttledratelimit"] == 81920
+    assert ed.SHORT_DURATION_S == 140
+    assert ed.SHORT_FETCH_BUDGET_S < ed.FAST_FETCH_BUDGET_S
+
+
+def test_short_track_auto_detected_by_duration_under_140s(tmp_path, monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    seen_formats = []
+    target = tmp_path / "short.audio"
+    quickjs = tmp_path / "qjs"
+    quickjs.write_bytes(b"")
+
+    class _FakeState:
+        def isActive(self):
+            return True
+
+        def stage(self, _msg):
+            pass
+
+        def lookupVideo(self):
+            return None
+
+    class FakeYoutubeDL:
+        def __init__(self, opts):
+            self.outtmpl = opts["outtmpl"]
+            self.base_filter = opts["match_filter"]
+            seen_formats.append(opts["format"])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def download(self, links):
+            info = {
+                "webpage_url": links[0],
+                "title": "Short Song (Official Audio)",
+                "channel": "Artist - Topic",
+                "duration": 118,  # < 2:20 (140s)
+                "tags": [],
+            }
+            if self.base_filter(info):
+                return
+            out = Path(self.outtmpl.replace("%(ext)s", "m4a"))
+            out.write_bytes(b"short-audio")
+
+    monkeypatch.setattr(ed, "YoutubeDL", FakeYoutubeDL)
+    monkeypatch.setattr(
+        ed,
+        "_iter_search",
+        lambda title, artist, is_active=None, clean_only=False, require_clean_tag=False, fast_mode=False, short_track=False: iter(
+            []
+        ),
+    )
+    raw = ed.fetch(
+        "https://www.youtube.com/watch?v=shorttrack1",
+        "Short Song",
+        "Artist",
+        target,
+        quickjs,
+        _FakeState(),
+        fast_mode=True,
+        short_track=True,
+    )
+    assert json.loads(raw)["video"] == "https://www.youtube.com/watch?v=shorttrack1"
+    assert ed.SHORT_PLAYABLE in seen_formats
+    assert target.read_bytes() == b"short-audio"

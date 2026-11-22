@@ -300,6 +300,12 @@ public final class PlaybackTimingTest {
             "Fast mode confirms large seeks in 220ms");
         check(PlaybackTiming.shouldAutoScanNextSong(10_500L, 9_000L, 0L, true),
             "Fast mode triggers next-song scan quickly when music stops matching");
+
+        // Short tracks (< 2:20 = 140s) get even faster end-of-song transition detection.
+        check(PlaybackTiming.isShortTrack(139_999), "< 2:20 must qualify as short track");
+        check(!PlaybackTiming.isShortTrack(140_000), ">= 2:20 must use standard timing");
+        check(PlaybackTiming.shouldAutoScanNextSong(8_200L, 6_600L, 0L, true, true),
+            "Short track (< 2:20) in Fast mode triggers next-song scan after 6.5s unmatched / 8s lost");
     }
 
     private static void check(boolean condition, String message) {

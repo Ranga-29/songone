@@ -24,6 +24,8 @@ ALTERNATE_ALWAYS = re.compile(
 )
 MAX_FETCH_BUDGET_S = 40.0
 FAST_FETCH_BUDGET_S = 18.0
+SHORT_DURATION_S = 140
+SHORT_FETCH_BUDGET_S = 11.0
 EXPLICIT_VERSION_RE = re.compile(r"\b(?:explicit|dirty|uncensored|nsfw|parental advisory)\b")
 CLEAN_VERSION_RE = re.compile(
     r"\b(?:clean(?:\s+(?:version|edit|mix|audio))?|radio\s+(?:edit|version)|censored|edited\s+version)\b"
@@ -120,6 +122,11 @@ FAST_PLAYABLE = (
     "bestaudio[ext=webm][abr<=72][protocol^=http][protocol!*=m3u8][protocol!*=dash][filesize<=?24M]/"
     f"{PLAYABLE}"
 )
+SHORT_PLAYABLE = (
+    "bestaudio[ext=m4a][abr<=56][protocol^=http][protocol!*=m3u8][protocol!*=dash][filesize<=?12M]/"
+    "bestaudio[ext=m4a][abr<=72][protocol^=http][protocol!*=m3u8][protocol!*=dash][filesize<=?12M]/"
+    f"{FAST_PLAYABLE}"
+)
 HQ_PLAYABLE = (
     "bestaudio[ext=m4a][abr>=110][protocol!*=m3u8][protocol!*=dash][filesize<=?48M]/"
     "bestaudio[ext=webm][abr>=110][protocol!*=m3u8][protocol!*=dash][filesize<=?48M]/"
@@ -200,31 +207,41 @@ def options(
     fallback=False,
     err_sink=None,
     fast_mode=False,
+    short_track=False,
 ):
     if fallback:
         yt_args = {
             "skip": ["translated_subs"],
             "player_client": ["tv_samsung", "android_vr", "web"],
         }
-    elif fast_mode:
+    elif fast_mode or short_track:
         yt_args = {"skip": ["translated_subs"], "player_client": ["android_vr", "visionos"]}
     else:
         yt_args = {"skip": ["translated_subs"], "player_client": ["visionos", "android_vr"]}
-    base_fmt = FAST_PLAYABLE if (fast_mode and not high_quality) else PLAYABLE
+    base_fmt = (
+        SHORT_PLAYABLE
+        if (short_track and not high_quality)
+        else (FAST_PLAYABLE if (fast_mode and not high_quality) else PLAYABLE)
+    )
     fmt = (
         HQ_PLAYABLE
         if high_quality
         else (f"{base_fmt}/bestaudio/best[filesize<=?48M]" if fallback else base_fmt)
     )
+    compact = fast_mode or short_track
     opts = {
         "format": fmt,
         "format_sort": (
             ["proto:https", "acodec:aac", "ext:m4a", "abr"]
             if high_quality
             else (
-                ["proto:https", "ext:m4a", "acodec:aac", "abr~56"]
-                if fast_mode
-                else ["proto:https", "abr~64", "acodec:aac", "ext:m4a"]
+                ["proto:https", "ext:m4a", "acodec:aac", "abr~48"]
+                if short_track
+                else (
+                    ["proto:https", "ext:m4a", "acodec:aac", "abr~56"]
+                    if fast_mode
+                    else ["proto:https", "abr~64", "acodec:aac", "ext:m4a"]
+                )
             )
         ),
         "outtmpl": str(folder / "track.%(ext)s"),
@@ -234,10 +251,18 @@ def options(
         or match_filter_func(f"duration <= {MAX_DURATION_S} & !is_live"),
         "concurrent_fragment_downloads": 1,
         "max_filesize": MAX_BYTES,
-        "socket_timeout": 12 if high_quality else ((6 if fast_mode else 8) if fallback else (4 if fast_mode else 6)),
-        "retries": 3 if high_quality else (1 if fast_mode else (2 if fallback else 1)),
-        "extractor_retries": 3 if high_quality else (1 if fast_mode else (2 if fallback else 1)),
-        "fragment_retries": 3 if high_quality else (1 if fast_mode else (2 if fallback else 1)),
+        "socket_timeout": (
+            12
+            if high_quality
+            else (
+                (4 if short_track else (6 if fast_mode else 8))
+                if fallback
+                else (3 if short_track else (4 if fast_mode else 6))
+            )
+        ),
+        "retries": 3 if high_quality else (1 if compact else (2 if fallback else 1)),
+        "extractor_retries": 3 if high_quality else (1 if compact else (2 if fallback else 1)),
+        "fragment_retries": 3 if high_quality else (1 if compact else (2 if fallback else 1)),
         "continuedl": True,
         "retry_sleep_functions": {
             "http": _retry_sleep,
@@ -253,7 +278,7 @@ def options(
     }
     if not high_quality and not fallback:
         # Keep primary single-stream (avoids per-MB Range reconnect stalls on mobile/VPN) and bail fast if throttled.
-        opts["throttledratelimit"] = 65536 if fast_mode else 49152
+        opts["throttledratelimit"] = 81920 if short_track else (65536 if fast_mode else 49152)
     elif fallback:
         opts["http_chunk_size"] = 1048576
         opts["source_address"] = "0.0.0.0"
@@ -561,7 +586,13 @@ def _run_search(query_text, fast_mode=False):
 
 
 def _iter_search(
-    title, artist, is_active=None, clean_only=False, require_clean_tag=False, fast_mode=False
+    title,
+    artist,
+    is_active=None,
+    clean_only=False,
+    require_clean_tag=False,
+    fast_mode=False,
+    short_track=False,
 ):
     title_without_album, album = song_source(title)
     base_title = strip_edition_suffixes(title_without_album) or title_without_album
@@ -606,9 +637,13 @@ def _iter_search(
     for index, query in enumerate(queries):
         if is_active is not None and not is_active():
             break
-        if index == 2 and (fast_mode or len(seen) >= 2):
+        if index == 2 and (fast_mode or short_track or len(seen) >= 2):
             break
-        entries = _run_search(query, fast_mode=True) if fast_mode else _run_search(query)
+        entries = (
+            _run_search(query, fast_mode=True)
+            if (fast_mode or short_track)
+            else _run_search(query)
+        )
         ranked = (
             ranked_videos(
                 title,
@@ -721,6 +756,7 @@ def fetch(
     clean_only=False,
     track_is_explicit=False,
     fast_mode=False,
+    short_track=False,
 ):
     if not active.isActive():
         return None
@@ -747,8 +783,18 @@ def fetch(
     attempted = set()
     skip_direct = bool(clean_only and track_is_explicit)
     remaining = [1 if skip_direct else 2]
-    budget_s = 45.0 if high_quality else (FAST_FETCH_BUDGET_S if fast_mode else MAX_FETCH_BUDGET_S)
-    deadline = time.monotonic() + budget_s
+    start_time = time.monotonic()
+    short_state = {"active": bool(short_track and not high_quality)}
+    budget_s = (
+        45.0
+        if high_quality
+        else (
+            SHORT_FETCH_BUDGET_S
+            if short_state["active"]
+            else (FAST_FETCH_BUDGET_S if fast_mode else MAX_FETCH_BUDGET_S)
+        )
+    )
+    deadline_ref = [start_time + budget_s]
 
     last_meta = {}
 
@@ -771,7 +817,7 @@ def fetch(
                 last_errors.append(cleaned)
 
     def still_running():
-        return not winner_event.is_set() and active.isActive() and time.monotonic() < deadline
+        return not winner_event.is_set() and active.isActive() and time.monotonic() < deadline_ref[0]
 
     def url_filter(info, *, incomplete=False):
         if not still_running():
@@ -780,6 +826,20 @@ def fetch(
         if base_reason:
             record_error(base_reason)
             return base_reason
+        dur = info.get("duration")
+        if (
+            not high_quality
+            and isinstance(dur, (int, float))
+            and 0 < dur < SHORT_DURATION_S
+            and not short_state["active"]
+        ):
+            with winner_lock:
+                short_state["active"] = True
+                now = time.monotonic()
+                deadline_ref[0] = min(
+                    deadline_ref[0],
+                    max(now + 5.0, start_time + SHORT_FETCH_BUDGET_S + 2.0),
+                )
         if info.get("was_live") is True or info.get("live_status") in {
             "is_live",
             "was_live",
@@ -873,9 +933,13 @@ def fetch(
                             stall_state["bytes"] = done
                             stall_state["at"] = now
                         elif now - stall_state["at"] >= (
-                            (6.0 if force_retry else 4.5)
-                            if fast_mode
-                            else (10.0 if force_retry else 8.0)
+                            (4.5 if force_retry else 3.0)
+                            if short_state["active"]
+                            else (
+                                (6.0 if force_retry else 4.5)
+                                if fast_mode
+                                else (10.0 if force_retry else 8.0)
+                            )
                         ):
                             raise DownloadError(
                                 f"Stream stalled at {min(100, int(done * 100 / total)) if total > 0 else 0}%"
@@ -891,6 +955,7 @@ def fetch(
                         fallback=force_retry,
                         err_sink=record_error,
                         fast_mode=fast_mode,
+                        short_track=short_state["active"],
                     )
                 ) as downloader:
                     downloader.download([link])
@@ -971,10 +1036,11 @@ def fetch(
                         clean_only=clean_only,
                         require_clean_tag=bool(clean_only and track_is_explicit),
                         fast_mode=fast_mode,
+                        short_track=short_state["active"],
                     )
                 )
                 tried = []
-                max_tries = 3 if fast_mode else 5
+                max_tries = 3 if (fast_mode or short_state["active"]) else 5
                 for link in candidates:
                     if not still_running() or len(tried) >= max_tries:
                         break
@@ -1021,7 +1087,7 @@ def fetch(
             not winner_event.is_set()
             and active.isActive()
             and remaining[0] > 0
-            and time.monotonic() < deadline
+            and time.monotonic() < deadline_ref[0]
         ):
             done_cond.wait(timeout=0.1)
         if winner_event.is_set():
@@ -1033,7 +1099,7 @@ def fetch(
         detail = (
             last_errors[-1]
             if last_errors
-            else (timeout_note if time.monotonic() >= deadline else "")
+            else (timeout_note if time.monotonic() >= deadline_ref[0] else "")
         )
     if detail:
         return json.dumps(

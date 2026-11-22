@@ -93,6 +93,13 @@ public class SongIdentityTrackerTest {
             3L, "song3", true, 22.0, ft + 15_000L, ft + 15_200L, true);
         check(fd3 == SongIdentityTracker.Decision.SWITCH && "song3".equals(fast.confirmedKey()),
             "Confident new track paired with >=4.5s local mismatch should switch immediately");
+
+        // Short tracks (< 2:20) poll even more aggressively in Fast mode (3.5s steady / 1.5s candidate).
+        check(fast.nextCheckDelayMs(0L, true, true, true) == SongIdentityTracker.SHORT_CONTINUOUS_POLL_MS,
+            "Short track (< 2:20) polls continuously at 3.5s");
+        fast.onOnlineResult(4L, "song4", false, 8.0, ft + 18_500L, ft + 18_700L, true);
+        check(fast.nextCheckDelayMs(0L, true, true, true) == SongIdentityTracker.SHORT_CANDIDATE_POLL_MS,
+            "Short track candidate polls escalate to 1.5s");
     }
 
     private static void check(boolean condition, String message) {
