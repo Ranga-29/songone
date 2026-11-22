@@ -1,5 +1,6 @@
 """Download one playable audio stream without transcoding."""
 
+import inspect
 import json
 import os
 import re
@@ -561,7 +562,7 @@ def ranked_videos(title, artist, entries, clean_only=False, require_clean_tag=Fa
     return [f"https://www.youtube.com/watch?v={ident}" for _, ident in ranked]
 
 
-def _run_search(query_text, fast_mode=False):
+def _run_search(query_text, fast_mode=False, err_sink=None):
     limit = 4 if fast_mode else 8
     try:
         with YoutubeDL(
@@ -572,14 +573,16 @@ def _run_search(query_text, fast_mode=False):
                 "quiet": True,
                 "no_warnings": True,
                 "logger": QuietLog(),
-                "socket_timeout": 3 if fast_mode else 5,
+                "socket_timeout": 4 if fast_mode else 5,
                 "retries": 0,
                 "extractor_retries": 0,
             }
         ) as downloader:
             info = downloader.extract_info(f"ytsearch{limit}:{query_text[:250]}", download=False)
             return (info or {}).get("entries") or []
-    except Exception:
+    except Exception as exc:
+        if err_sink is not None:
+            err_sink(str(exc) or exc.__class__.__name__)
         return []
 
 
@@ -591,6 +594,7 @@ def _iter_search(
     require_clean_tag=False,
     fast_mode=False,
     short_track=False,
+    err_sink=None,
 ):
     title_without_album, album = song_source(title)
     base_title = strip_edition_suffixes(title_without_album) or title_without_album
@@ -637,9 +641,13 @@ def _iter_search(
             break
         if index == 2 and (fast_mode or short_track or len(seen) >= 2):
             break
-        entries = (
-            _run_search(query, fast_mode=True) if (fast_mode or short_track) else _run_search(query)
-        )
+        run_kwargs = {}
+        run_params = inspect.signature(_run_search).parameters
+        if (fast_mode or short_track) and "fast_mode" in run_params:
+            run_kwargs["fast_mode"] = True
+        if err_sink is not None and "err_sink" in run_params:
+            run_kwargs["err_sink"] = err_sink
+        entries = _run_search(query, **run_kwargs)
         ranked = (
             ranked_videos(
                 title,
@@ -826,19 +834,6 @@ def fetch(
             record_error(base_reason)
             return base_reason
         dur = info.get("duration")
-        if (
-            not high_quality
-            and isinstance(dur, (int, float))
-            and 0 < dur < SHORT_DURATION_S
-            and not short_state["active"]
-        ):
-            with winner_lock:
-                short_state["active"] = True
-                now = time.monotonic()
-                deadline_ref[0] = min(
-                    deadline_ref[0],
-                    max(now + 5.0, start_time + SHORT_FETCH_BUDGET_S + 2.0),
-                )
         if info.get("was_live") is True or info.get("live_status") in {
             "is_live",
             "was_live",
@@ -879,6 +874,21 @@ def fetch(
         if _language_penalty(set(video_title.split()), expected_langs) is None:
             record_error("Skipping mismatched language version.")
             return "Skipping mismatched language version."
+        # Tighten fetch deadline only after a short candidate (< 140s) clears all rejection filters,
+        # so rejected teasers/clips never poison the budget of longer songs like Free Bird.
+        if (
+            not high_quality
+            and isinstance(dur, (int, float))
+            and 0 < dur < SHORT_DURATION_S
+            and not short_state["active"]
+        ):
+            with winner_lock:
+                short_state["active"] = True
+                now = time.monotonic()
+                deadline_ref[0] = min(
+                    deadline_ref[0],
+                    max(now + 5.0, start_time + SHORT_FETCH_BUDGET_S + 2.0),
+                )
         link_key = info.get("webpage_url") or ""
         last_meta[link_key] = {
             "title": str(info.get("title") or ""),
@@ -1031,18 +1041,19 @@ def fetch(
         try:
             with _quickjs_env(quickjs.parent, target.parent):
                 set_phase("search")
+                search_kwargs = {
+                    "is_active": still_running,
+                    "clean_only": clean_only,
+                    "require_clean_tag": bool(clean_only and track_is_explicit),
+                    "fast_mode": fast_mode,
+                    "short_track": short_state["active"],
+                }
+                if "err_sink" in inspect.signature(_iter_search).parameters:
+                    search_kwargs["err_sink"] = record_error
                 candidates = (
                     search(title, artist, is_active=still_running)
                     if search is not _DEFAULT_SEARCH
-                    else _iter_search(
-                        title,
-                        artist,
-                        is_active=still_running,
-                        clean_only=clean_only,
-                        require_clean_tag=bool(clean_only and track_is_explicit),
-                        fast_mode=fast_mode,
-                        short_track=short_state["active"],
-                    )
+                    else _iter_search(title, artist, **search_kwargs)
                 )
                 tried = []
                 max_tries = 3 if (fast_mode or short_state["active"]) else 5
@@ -1092,7 +1103,7 @@ def fetch(
             not winner_event.is_set()
             and active.isActive()
             and remaining[0] > 0
-            and time.monotonic() < (deadline_ref[0] + (6.0 if verifying_count[0] > 0 else 0.0))
+            and time.monotonic() < (deadline_ref[0] + (15.0 if verifying_count[0] > 0 else 0.0))
         ):
             done_cond.wait(timeout=0.1)
         if winner_event.is_set():

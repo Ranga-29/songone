@@ -2399,11 +2399,17 @@ public final class MainActivity extends Activity {
 
     private void recordLyricsDiagEntry(Session active, PcmPlayer player, LyricsService.Lyrics lyrics) {
         if (lyricsDiagStore == null || active == null || active.sessionId <= 0L) return;
-        String track = !active.trackLabel.isEmpty()
-            ? active.trackLabel
-            : (trackLabel != null ? trackLabel : "");
+        String fallbackLabel = trackLabel != null ? trackLabel : "";
+        if (NO_RECORDING.equals(fallbackLabel) || "Waiting for next song…".equals(fallbackLabel)) {
+            fallbackLabel = "";
+        }
+        String track = !active.trackLabel.isEmpty() ? active.trackLabel : fallbackLabel;
         if (track.isEmpty() && lyrics != null && !lyrics.title.isEmpty()) {
             track = lyrics.artist.isEmpty() ? lyrics.title : (lyrics.artist + " - " + lyrics.title);
+        }
+        if ((track.isEmpty() || NO_RECORDING.equals(track) || "Waiting for next song…".equals(track))
+            && lyrics == null) {
+            return;
         }
         int audioDurMs = (started && player != null)
             ? player.durationMs()

@@ -84,9 +84,7 @@ final class Matcher {
     private double[] refCoarseSum;
     private double[] refCoarseSquares;
     private int refCoarseLen;
-    private int refCoarseFftSize;
-    private float[] refCoarseFftRe;
-    private float[] refCoarseFftIm;
+    private float[] refCoarse;
     private volatile int[] tableHash;
     private int[] tableStart;
     private int[] tableCount;
@@ -169,18 +167,7 @@ final class Matcher {
             refCoarseSum[i + 1] = refCoarseSum[i] + s;
             refCoarseSquares[i + 1] = refCoarseSquares[i] + s * s;
         }
-
-        if (refCoarseLen > 0) {
-            refCoarseFftSize = nextPow2(refCoarseLen);
-            refCoarseFftRe = new float[refCoarseFftSize];
-            refCoarseFftIm = new float[refCoarseFftSize];
-            System.arraycopy(coarse, 0, refCoarseFftRe, 0, refCoarseLen);
-            fft(refCoarseFftRe, refCoarseFftIm, false);
-        } else {
-            refCoarseFftSize = 0;
-            refCoarseFftRe = null;
-            refCoarseFftIm = null;
-        }
+        refCoarse = refCoarseLen > 0 ? coarse : null;
     }
 
     private void buildLandmarkIndex() {
@@ -453,7 +440,14 @@ final class Matcher {
         if (landmarkHit != null) return landmarkHit;
 
         // Tier 2: Coarse whole-track FFT cross-correlation + full-rate local refinement.
-        Hit coarseHit = correlateCoarse(query, 0.22, 1.20, "fft", true);
+        double[] coarseScores0 = correlateCoarsePhase(query, 0);
+        double[] coarseScores1 = null;
+        Hit coarseHit = null;
+        if (coarseScores0 != null) {
+            coarseScores1 = correlateCoarsePhase(query, 1);
+            coarseHit = evaluateCoarseScores(
+                coarseScores0, coarseScores1, query.length, 0.22, 1.20, "fft");
+        }
         if (coarseHit != null) {
             Hit refined = alignLocal(centered, energy, coarseHit.start, RATE / 2, "fft");
             if (refined != null && refined.score >= 0.25) return refined;
@@ -465,11 +459,14 @@ final class Matcher {
             if (excerptHit != null) return excerptHit;
         }
 
-        // Tier 4: Low-volume / low-SNR distinct-peak FFT fallback (safe down to ~-63 dBFS).
-        Hit lowVolCoarse = correlateCoarse(query, 0.15, 1.28, "fft_lowvol", true);
-        if (lowVolCoarse != null) {
-            Hit refinedLow = alignLocal(centered, energy, lowVolCoarse.start, RATE / 2, "fft_lowvol");
-            if (refinedLow != null && refinedLow.score >= 0.16) return refinedLow;
+        // Tier 4: Low-volume / low-SNR distinct-peak FFT fallback (reuse coarse scores from Tier 2).
+        if (coarseScores0 != null) {
+            Hit lowVolCoarse = evaluateCoarseScores(
+                coarseScores0, coarseScores1, query.length, 0.15, 1.28, "fft_lowvol");
+            if (lowVolCoarse != null) {
+                Hit refinedLow = alignLocal(centered, energy, lowVolCoarse.start, RATE / 2, "fft_lowvol");
+                if (refinedLow != null && refinedLow.score >= 0.16) return refinedLow;
+            }
         }
         return null;
     }
@@ -619,51 +616,58 @@ final class Matcher {
         float[] coarseQuery = downsample2x(rawQuery, phase);
         int count = coarseQuery.length;
         int limit = refCoarseLen - count;
-        if (limit < 0 || count == 0 || refCoarseFftRe == null) return null;
+        if (limit < 0 || count == 0 || refCoarse == null) return null;
 
         double energy = center(coarseQuery);
         if (energy < 1e-7) return null;
 
-        int size = refCoarseFftSize;
-        float[] qr = new float[size];
-        float[] qi = new float[size];
+        // Overlap-save segmented FFT keeps transient working memory constant (~1 MB for 8s queries)
+        // instead of multi-million-sample whole-track FFT arrays that saturate Android's 512 MB heap.
+        int chunkSize = nextPow2(Math.max(65536, count * 2));
+        float[] qr = new float[chunkSize];
+        float[] qi = new float[chunkSize];
         System.arraycopy(coarseQuery, 0, qr, 0, count);
         fft(qr, qi, false);
 
-        float[] pr = new float[size];
-        float[] pi = new float[size];
-        for (int i = 0; i < size; i++) {
-            float a = refCoarseFftRe[i];
-            float b = refCoarseFftIm[i];
-            pr[i] = a * qr[i] + b * qi[i];
-            pi[i] = b * qr[i] - a * qi[i];
-        }
-        fft(pr, pi, true);
-
+        float[] pr = new float[chunkSize];
+        float[] pi = new float[chunkSize];
         double[] scores = new double[limit + 1];
-        for (int offset = 0; offset <= limit; offset++) {
-            double sum = refCoarseSum[offset + count] - refCoarseSum[offset];
-            double squares = refCoarseSquares[offset + count] - refCoarseSquares[offset];
-            scores[offset] = score(pr[offset] / size, energy, sum, squares, count);
+        int validPerChunk = chunkSize - count + 1;
+        for (int blockStart = 0; blockStart <= limit; blockStart += validPerChunk) {
+            int segLen = Math.min(chunkSize, refCoarseLen - blockStart);
+            int validCount = Math.min(validPerChunk, limit + 1 - blockStart);
+            System.arraycopy(refCoarse, blockStart, pr, 0, segLen);
+            if (segLen < chunkSize) Arrays.fill(pr, segLen, chunkSize, 0f);
+            Arrays.fill(pi, 0, chunkSize, 0f);
+            fft(pr, pi, false);
+
+            for (int i = 0; i < chunkSize; i++) {
+                float a = pr[i];
+                float b = pi[i];
+                pr[i] = a * qr[i] + b * qi[i];
+                pi[i] = b * qr[i] - a * qi[i];
+            }
+            fft(pr, pi, true);
+
+            for (int rel = 0; rel < validCount; rel++) {
+                int offset = blockStart + rel;
+                double sum = refCoarseSum[offset + count] - refCoarseSum[offset];
+                double squares = refCoarseSquares[offset + count] - refCoarseSquares[offset];
+                scores[offset] = score(pr[rel] / chunkSize, energy, sum, squares, count);
+            }
         }
         return scores;
     }
 
-    private Hit correlateCoarse(
-        float[] rawQuery, double minScore, double minRatio, String method, boolean checkOddOnMiss
+    private Hit evaluateCoarseScores(
+        double[] scores0, double[] scores1, int queryLen, double minScore, double minRatio, String method
     ) {
-        double[] scores0 = correlateCoarsePhase(rawQuery, 0);
         if (scores0 == null) return null;
-
-        int maxFull = Math.max(0, reference.length - rawQuery.length);
+        int maxFull = Math.max(0, reference.length - queryLen);
         int best0 = 0;
         for (int k = 1; k < scores0.length; k++) {
             if (scores0[k] > scores0[best0]) best0 = k;
         }
-        boolean hasCandidate0 = scores0[best0] >= minScore;
-        if (!hasCandidate0 && !checkOddOnMiss) return null;
-
-        double[] scores1 = correlateCoarsePhase(rawQuery, 1);
         int bestFull = Math.min(maxFull, best0 * 2);
         double bestScore = scores0[best0];
         if (scores1 != null) {
@@ -693,6 +697,22 @@ final class Matcher {
             }
         }
         return bestScore >= minRatio * competitor ? new Hit(bestFull, bestScore, method) : null;
+    }
+
+    private Hit correlateCoarse(
+        float[] rawQuery, double minScore, double minRatio, String method, boolean checkOddOnMiss
+    ) {
+        double[] scores0 = correlateCoarsePhase(rawQuery, 0);
+        if (scores0 == null) return null;
+
+        int best0 = 0;
+        for (int k = 1; k < scores0.length; k++) {
+            if (scores0[k] > scores0[best0]) best0 = k;
+        }
+        if (scores0[best0] < minScore && !checkOddOnMiss) return null;
+
+        double[] scores1 = correlateCoarsePhase(rawQuery, 1);
+        return evaluateCoarseScores(scores0, scores1, rawQuery.length, minScore, minRatio, method);
     }
 
     private double[] correlateRange(float[] centeredQuery, double energy, int low, int high) {

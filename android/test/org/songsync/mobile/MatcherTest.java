@@ -38,6 +38,7 @@ public final class MatcherTest {
         testSignalQualityAndQuietLowVolumeV14();
         testVersionVerificationAndRepeatedChorusV15();
         testConcertTempoToleranceFallback();
+        testLongTrackSegmentedCoarseFft();
         System.out.println("Android matching passed for noisy excerpts, drift, repeats, edited clips, filtering, low-volume SNR, v15 versions, and ambiguous audio.");
     }
 
@@ -360,6 +361,30 @@ public final class MatcherTest {
 
         float[] query = downsampleAll(corruptedIn, inputRate);
         checkNear(matcher.locate(query), 8 * Matcher.RATE, 2);
+    }
+
+    private static void testLongTrackSegmentedCoarseFft() {
+        int rate = Matcher.RATE;
+        Random rng = new Random(777);
+        // 120s track (720,000 full / 360,000 coarse) spans ~9 overlap-save 65,536-sample blocks.
+        float[] track = new float[120 * rate];
+        for (int i = 0; i < track.length; i++) track[i] = rng.nextFloat() - 0.5f;
+        Matcher matcher = new Matcher(track);
+
+        // Odd sample offset in a late block exercises multi-block boundaries and Tier 2/Tier 4 coarse FFT.
+        int offset = 95 * rate + 123;
+        float[] noisyQuery = Arrays.copyOfRange(track, offset, offset + 8 * rate);
+        for (int i = 0; i < noisyQuery.length; i++) {
+            noisyQuery[i] = 0.05f * noisyQuery[i] + 0.025f * (rng.nextFloat() - 0.5f);
+        }
+        checkNear(matcher.locate(noisyQuery), offset, 1);
+
+        // Ultra-low-SNR query forces Tier 4 (fft_lowvol) reuse of the already-computed coarse scores.
+        float[] lowSnrQuery = Arrays.copyOfRange(track, 60 * rate + 17, 68 * rate + 17);
+        for (int i = 0; i < lowSnrQuery.length; i++) {
+            lowSnrQuery[i] = 0.03f * lowSnrQuery[i] + 0.08f * (rng.nextFloat() - 0.5f);
+        }
+        checkNear(matcher.locate(lowSnrQuery), 60 * rate + 17, 2);
     }
 
     private static float[] downsampleAll(float[] input, int inputRate) throws IOException {

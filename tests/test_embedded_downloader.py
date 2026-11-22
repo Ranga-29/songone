@@ -942,3 +942,130 @@ def test_short_track_auto_detected_by_duration_under_140s(tmp_path, monkeypatch)
     assert json.loads(raw)["video"] == "https://www.youtube.com/watch?v=shorttrack1"
     assert ed.SHORT_PLAYABLE in seen_formats
     assert target.read_bytes() == b"short-audio"
+
+
+def test_rejected_short_teaser_does_not_poison_long_track_budget(tmp_path, monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    monkeypatch.setattr(ed, "SHORT_FETCH_BUDGET_S", 0.01)
+    monkeypatch.setattr(ed, "MAX_FETCH_BUDGET_S", 5.0)
+    target = tmp_path / "freebird.audio"
+    quickjs = tmp_path / "qjs"
+    quickjs.write_bytes(b"")
+
+    class _FakeState:
+        def isActive(self):
+            return True
+
+        def stage(self, _msg):
+            pass
+
+        def lookupVideo(self):
+            return None
+
+    class FakeYoutubeDL:
+        def __init__(self, opts):
+            self.outtmpl = opts["outtmpl"]
+            self.base_filter = opts["match_filter"]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def download(self, links):
+            if "teaser1" in links[0]:
+                info = {
+                    "webpage_url": links[0],
+                    "title": "Free Bird Official Teaser",
+                    "channel": "Lynyrd Skynyrd",
+                    "duration": 35,
+                    "tags": [],
+                }
+                reason = self.base_filter(info)
+                assert reason is not None
+                return
+            # Allow SHORT_FETCH_BUDGET_S (0.01s) to pass if short_state had been poisoned.
+            import time
+
+            time.sleep(0.05)
+            info = {
+                "webpage_url": links[0],
+                "title": "Free Bird (Official Audio)",
+                "channel": "Lynyrd Skynyrd - Topic",
+                "duration": 550,
+                "tags": [],
+            }
+            if self.base_filter(info):
+                return
+            out = Path(self.outtmpl.replace("%(ext)s", "m4a"))
+            out.write_bytes(b"free-bird-audio")
+
+    monkeypatch.setattr(ed, "YoutubeDL", FakeYoutubeDL)
+    monkeypatch.setattr(
+        ed,
+        "_iter_search",
+        lambda title, artist, is_active=None, clean_only=False, require_clean_tag=False, fast_mode=False, short_track=False, err_sink=None: (
+            iter(
+                [
+                    "https://www.youtube.com/watch?v=shortteaser1",
+                    "https://www.youtube.com/watch?v=0LwcvjNJTuM",
+                ]
+            )
+        ),
+    )
+    raw = ed.fetch(
+        None,
+        "Free Bird",
+        "Lynyrd Skynyrd",
+        target,
+        quickjs,
+        _FakeState(),
+        fast_mode=False,
+        short_track=False,
+    )
+    assert json.loads(raw) == {"video": "https://www.youtube.com/watch?v=0LwcvjNJTuM"}
+    assert target.read_bytes() == b"free-bird-audio"
+
+
+def test_run_search_surfaces_exception_message(tmp_path, monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    target = tmp_path / "searchfail.audio"
+    quickjs = tmp_path / "qjs"
+    quickjs.write_bytes(b"")
+
+    class _FakeState:
+        def isActive(self):
+            return True
+
+        def stage(self, _msg):
+            pass
+
+        def lookupVideo(self):
+            return None
+
+    class FailingSearchYtdl:
+        def __init__(self, _opts):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def extract_info(self, *_args, **_kwargs):
+            raise RuntimeError("search socket timed out")
+
+    monkeypatch.setattr(ed, "YoutubeDL", FailingSearchYtdl)
+    raw = ed.fetch(
+        None,
+        "Love Me Not",
+        "Ravyn Lenae",
+        target,
+        quickjs,
+        _FakeState(),
+        fast_mode=True,
+    )
+    payload = json.loads(raw)
+    assert "search socket timed out" in payload["error"]
