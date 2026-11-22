@@ -16,6 +16,7 @@ public final class LyricAlignerTest {
         testOutroTrimmedTrackWithSmallHintDoesNotJumpBackAcrossIntro();
         testFastModeAlignsShiftedVocalsAccurately();
         testPreservesFullLineCountAlternateAndAvoidsMatchingDurBarAlias();
+        testOutroExtendedAudioDoesNotShiftLyricsIntoMiddle();
         System.out.println("LyricAlignerTest: ok");
     }
 
@@ -300,6 +301,32 @@ public final class LyricAlignerTest {
             "aligner must keep complete 8-line lyrics over incomplete 3-line sparse subset");
         assertTrue(Math.abs(aligned.alignedShiftMs) <= 600,
             "matching duration periodic song must stay anchored near 0ms instead of jumping +/-5s bar alias, got "
+                + aligned.alignedShiftMs);
+    }
+
+    private static void testOutroExtendedAudioDoesNotShiftLyricsIntoMiddle() {
+        // Vocals start near 1s and align cleanly at 0ms, while audio has an extra +12s outro tail
+        // (54s audio vs 42s LRC) — aligner must NOT invent a +12s intro shift just to match durations.
+        int[][] spans = {
+            {1000, 3600},
+            {7000, 9600},
+            {14000, 16600},
+            {21000, 23600},
+            {28000, 30600},
+            {35000, 37600},
+        };
+        float[] audio = synthSong(54000, spans, 0.015);
+        LyricAligner.VocalFeatures feat = LyricAligner.extractFeatures(audio);
+        LyricsService.Lyrics lrc = new LyricsService.Lyrics(
+            "OutroExtended", "Artist", 42, false,
+            LyricsService.parseLrc(
+                "[00:01.00]Line one starts early\n[00:07.00]Line two follows cleanly\n"
+                    + "[00:14.00]Line three stays aligned\n[00:21.00]Line four stays aligned\n"
+                    + "[00:28.00]Line five stays aligned\n[00:35.00]Line six finishes\n"),
+            "", "lrclib");
+        LyricsService.Lyrics aligned = LyricAligner.alignFast(lrc, feat, null);
+        assertTrue(Math.abs(aligned.alignedShiftMs) <= 600,
+            "outro-extended audio must stay near 0ms instead of shifting +12s into middle, got "
                 + aligned.alignedShiftMs);
     }
 

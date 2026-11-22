@@ -369,6 +369,7 @@ public final class MainActivity extends Activity {
         final SongIdentityTracker identityTracker = new SongIdentityTracker();
         final AtomicBoolean identityCheckInFlight = new AtomicBoolean(false);
         final AtomicLong identityCheckSeq = new AtomicLong(0L);
+        volatile long identityBackoffUntilMs;
         volatile String lockedRecordingKey = "";
         volatile boolean manualMode;
         volatile boolean manualPaused;
@@ -5282,8 +5283,22 @@ public final class MainActivity extends Activity {
                         }
                     }
                 } else {
-                    int expectedLast = (int) Math.round(last.millisecondsAt(trackAt) * Matcher.RATE / 1000.0);
-                    hit = matcher.track(trackInput, expectedLast, Matcher.TRACK_RADIUS);
+                    // If a large seek candidate is pending, test it BEFORE expectedLast so old speaker echo
+                    // on T_old cannot block confirming the new seeked position T_new.
+                    if (pending != null && end - pending.capturedAtNs <= 4_000_000_000L
+                        && Math.abs(pending.shiftFrom(last)) > 500.0) {
+                        int expectedPending = (int) Math.round(
+                            pending.millisecondsAt(trackAt) * Matcher.RATE / 1000.0);
+                        Matcher.Hit pendingHit = matcher.trackWide(
+                            trackInput, expectedPending, Matcher.TRACK_RADIUS);
+                        if (pendingHit != null && pendingHit.score >= 0.28) {
+                            hit = pendingHit;
+                        }
+                    }
+                    if (hit == null) {
+                        int expectedLast = (int) Math.round(last.millisecondsAt(trackAt) * Matcher.RATE / 1000.0);
+                        hit = matcher.track(trackInput, expectedLast, Matcher.TRACK_RADIUS);
+                    }
 
                     if (hit == null) {
                         if (speakerLatencyKnown && !queryEchoCancelled) {
@@ -5387,6 +5402,7 @@ public final class MainActivity extends Activity {
             active.lastCheckAtNs = System.nanoTime();
             lastCheck = active.lastCheckAtNs;
             boolean endGuardRejected = false;
+            boolean forcePendingJumpConfirm = false;
             Observation candidate = hit == null ? null
                 : new Observation(hit.start, at, end, hit.score, snap.timestamped, hit.method);
             if (candidate != null && last != null && durationMs > 0) {
@@ -5397,8 +5413,15 @@ public final class MainActivity extends Activity {
                     endGuardRejected = true;
                 } else if (!PlaybackTiming.isPlausibleSeekJump(
                     shiftMs, candidate.score, active.sourcePaused, expectedLastMs, durationMs)) {
-                    candidate = null;
-                    endGuardRejected = true;
+                    boolean fullClipCandidate = !"recent".equals(candidate.method);
+                    if (fullClipCandidate && candidate.score >= 0.28) {
+                        // Allow corroborated two-step confirmation for genuine reverse seeks in noisy rooms
+                        // while still rejecting unconfirmed single-frame backward jumps and 4s recent slices.
+                        forcePendingJumpConfirm = true;
+                    } else {
+                        candidate = null;
+                        endGuardRejected = true;
+                    }
                 }
             }
             double residualSumSq = 0.0;
@@ -5449,7 +5472,7 @@ public final class MainActivity extends Activity {
                 }
                 if (speakerHold) {
                     active.speakerHoldStreak++;
-                    if (active.speakerHoldStreak >= 3 && (active.speakerHoldStreak % 3) == 0
+                    if (active.speakerHoldStreak >= 2 && (active.speakerHoldStreak % 2) == 0
                         && !quiet && (!aecActive || residualRms >= 0.0005)
                         && speakerHoldScore < 0.38) {
                         if (speakerLatencyKnown && !queryEchoCancelled) {
@@ -5466,18 +5489,19 @@ public final class MainActivity extends Activity {
                                 }
                             }
                         }
-                        Matcher.Hit seekHit = (active.speakerHoldStreak % 6) == 0
+                        Matcher.Hit seekHit = (active.speakerHoldStreak % 4) == 0
                             ? matcher.locate(queryInput)
                             : matcher.locateLandmarksOnly(queryInput);
-                        if (seekHit != null && seekHit.score >= (fast ? 0.30 : 0.32)) {
+                        if (seekHit != null && seekHit.score >= (fast ? 0.28 : 0.30)) {
                             Observation seekObs = new Observation(
                                 seekHit.start, queryAt, end, seekHit.score, snap.timestamped, seekHit.method);
                             double seekShift = seekObs.shiftFrom(last);
-                            boolean validEnd = durationMs <= 0
-                                || PlaybackTiming.isPlausibleSeekJump(
-                                    seekShift, seekObs.score, active.sourcePaused, last.millisecondsAt(end), durationMs);
-                            if (Math.abs(seekShift) > 500.0 && validEnd
+                            if (Math.abs(seekShift) > 500.0
                                 && !SpeakerSync.isLikelySpeakerEchoShift(seekShift, advanceMs, speakerLatencyKnown)) {
+                                if (!PlaybackTiming.isPlausibleSeekJump(
+                                    seekShift, seekObs.score, active.sourcePaused, last.millisecondsAt(end), durationMs)) {
+                                    forcePendingJumpConfirm = true;
+                                }
                                 candidate = seekObs;
                                 hit = seekHit;
                                 at = queryAt;
@@ -5515,11 +5539,11 @@ public final class MainActivity extends Activity {
                     && Math.abs(shiftFromLast) <= 400.0
                     && observation.score >= 0.34
                     && active.syncTracker.canApplyCorrection(end, shiftFromLast, fastSync);
-                boolean localHighConf = directLocalNudge || (Math.abs(shiftFromLast) <= maxDirectShiftMs
+                boolean localHighConf = !forcePendingJumpConfirm && (directLocalNudge || (Math.abs(shiftFromLast) <= maxDirectShiftMs
                     && fastDirectMethod
                     && observation.score >= minDirectScore
-                    && active.syncTracker.canApplyCorrection(end, shiftFromLast, fastSync));
-                if (!resumeFromSourcePause && Math.abs(shiftFromLast) > 30.0) {
+                    && active.syncTracker.canApplyCorrection(end, shiftFromLast, fastSync)));
+                if ((!resumeFromSourcePause || forcePendingJumpConfirm) && Math.abs(shiftFromLast) > 30.0) {
                     if (localHighConf && Math.abs(shiftFromLast) >= PlaybackTiming.SYNC_TOLERANCE_MS) {
                         fastLocalRecovery = true;
                         active.syncTracker.recordJumpCorrection(
@@ -5831,6 +5855,9 @@ public final class MainActivity extends Activity {
             effectiveSinceReal = Math.max(effectiveSinceReal, SongIdentityTracker.MIN_UNMATCHED_FOR_SWITCH_MS);
         }
         long nowMs = System.currentTimeMillis();
+        if (nowMs < active.identityBackoffUntilMs) {
+            return prevCheckAtMs;
+        }
         long delayMs = active.identityTracker.nextCheckDelayMs(
             effectiveSinceReal, audibleExternal, fast, active.shortTrack);
         if (nowMs - prevCheckAtMs >= delayMs
@@ -5889,11 +5916,13 @@ public final class MainActivity extends Activity {
                     return;
                 }
                 if (isSelfPlaybackEcho(rec, clipStartNs)) {
+                    active.identityBackoffUntilMs = System.currentTimeMillis() + 8_000L;
                     devLogStructured("identity_self_echo", "INFO",
                         "Ignored self-playback echo key=" + rec.track.key + " off=" + rec.offsetSeconds,
                         active, System.nanoTime(), null, null, 0L, null);
                     return;
                 }
+                active.identityBackoffUntilMs = 0L;
                 SongIdentityTracker.Decision decision = active.identityTracker.onOnlineResult(
                     seq,
                     rec.track.key,
@@ -5923,9 +5952,13 @@ public final class MainActivity extends Activity {
                     });
                 }
             } catch (IOException | RuntimeException error) {
+                String msg = error.getMessage();
+                if (msg != null && msg.contains("429")) {
+                    active.identityBackoffUntilMs = System.currentTimeMillis() + 18_000L;
+                }
                 if (devMode) {
                     devLogStructured("identity_check_error", "WARNING",
-                        error.getMessage(), active, System.nanoTime(), null, null, 0L, null);
+                        msg, active, System.nanoTime(), null, null, 0L, null);
                 }
             } finally {
                 active.identityCheckInFlight.set(false);

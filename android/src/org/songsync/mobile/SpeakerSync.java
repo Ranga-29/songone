@@ -322,8 +322,8 @@ final class SpeakerSync {
         static final int PRE_SAMPLES = 60;
         static final int POST_SAMPLES = 360;
         static final int FILTER_TAPS = PRE_SAMPLES + POST_SAMPLES + 1;
-        static final int PRE_SAMPLES_16K = 48;
-        static final int POST_SAMPLES_16K = 200;
+        static final int PRE_SAMPLES_16K = 96;
+        static final int POST_SAMPLES_16K = 360;
 
         static final class Result {
             final float[] residual;

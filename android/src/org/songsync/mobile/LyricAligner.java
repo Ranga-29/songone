@@ -606,9 +606,6 @@ final class LyricAligner {
         double gainOverZero = bestScore - zeroScore;
         boolean hintMatches = shazamHintAudioShiftMs != null
             && Math.abs(bestOffset - shazamHintAudioShiftMs.intValue()) <= 6500;
-        boolean durDiffHelps = audioDurMs > 0 && lrcDurMs > 0
-            && Math.abs(audioDurMs - lrcDurMs) > 4000
-            && Math.abs((audioDurMs - bestOffset) - lrcDurMs) + 2500 < Math.abs(audioDurMs - lrcDurMs);
 
         boolean accept;
         if (hasStrongAcousticHint) {
@@ -622,8 +619,9 @@ final class LyricAligner {
                 && Math.abs(audioDurMs - lrcDurMs) <= 3500
                 && shazamHintAudioShiftMs == null
                 && Math.abs(bestOffset) > 1500;
-            double requiredMargin = (hintMatches || durDiffHelps)
-                ? 0.014 : (matchingDurBigShift ? 0.042 : 0.032);
+            boolean unverifiedIntroShift = shazamHintAudioShiftMs == null && bestOffset > 4000;
+            double requiredMargin = hintMatches
+                ? 0.014 : (unverifiedIntroShift ? 0.055 : (matchingDurBigShift ? 0.042 : 0.032));
             accept = gainOverZero > requiredMargin;
         }
 
