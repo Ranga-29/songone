@@ -961,7 +961,7 @@ final class Matcher {
         return locateCandidates(query, maxCandidates, true);
     }
 
-    private Hit[] locateCandidates(float[] query, int maxCandidates, boolean allowCoarseFallback) {
+    Hit[] locateCandidates(float[] query, int maxCandidates, boolean allowCoarseFallback) {
         ensureLandmarkIndex();
         int limit = reference.length - query.length;
         if (limit < 0 || query.length < RATE) return new Hit[0];

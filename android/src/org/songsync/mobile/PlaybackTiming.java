@@ -81,7 +81,7 @@ final class PlaybackTiming {
         double shiftMs, double score, boolean sourcePaused, double expectedPosMs, double durationMs
     ) {
         if (sourcePaused) return true;
-        if (shiftMs < -5000.0 && (durationMs <= 0.0 || expectedPosMs < durationMs - 10_000.0)) {
+        if (shiftMs < -5000.0) {
             return score >= 0.50;
         }
         return true;

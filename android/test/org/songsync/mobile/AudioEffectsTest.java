@@ -120,6 +120,9 @@ public final class AudioEffectsTest {
         if (PlaybackTiming.isPlausibleSeekJump(-45000.0, 0.35, false, 120_000.0, 240_000.0)) {
             throw new AssertionError("Marginal chorus match must not jump backward 45s mid-song.");
         }
+        if (PlaybackTiming.isPlausibleSeekJump(-102420.0, 0.382, false, 262_459.0, 268_980.0)) {
+            throw new AssertionError("Marginal late-song chorus match must not jump backward 102s near track end.");
+        }
         if (!PlaybackTiming.isPlausibleSeekJump(-45000.0, 0.72, false, 120_000.0, 240_000.0)) {
             throw new AssertionError("High-confidence user seek backward must still be honored.");
         }

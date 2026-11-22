@@ -339,6 +339,7 @@ public final class MainActivity extends Activity {
         volatile long lastCaptureAgeMs = -1;
         volatile double lastMicDbfs = Double.NaN;
         volatile int consecutiveMisses;
+        volatile int speakerHoldStreak;
         volatile int micSampleRate;
         volatile String micAudioSource = "";
         volatile long micTimestampDelayMs = -1;
@@ -363,6 +364,7 @@ public final class MainActivity extends Activity {
         volatile long continuousQuietStartNs;
         volatile long weakMusicStartNs;
         volatile double noiseFloorRms = 1e-4;
+        volatile double initialPreLockDbfs = Double.NaN;
         volatile RecognitionState.Phase recognitionPhase = RecognitionState.Phase.LISTENING;
         final SongIdentityTracker identityTracker = new SongIdentityTracker();
         final AtomicBoolean identityCheckInFlight = new AtomicBoolean(false);
@@ -2091,8 +2093,7 @@ public final class MainActivity extends Activity {
         long nowNs = System.nanoTime();
         double elapsedMs = (nowNs - active.shazamClipStartNs) / 1_000_000.0;
         double shazamNowMs = Math.max(0.0, active.shazamOffsetSec * 1000.0 + elapsedMs);
-        double hqOff = activePlayer != null ? activePlayer.hqOffsetMs : 0.0;
-        double audioNowMs = active.sync.millisecondsAt(nowNs) + hqOff;
+        double audioNowMs = active.sync.millisecondsAt(nowNs);
         return LyricsService.computeIntroShiftMs(
             shazamNowMs, audioNowMs, audioDurMs, lyrics.durationSec,
             elapsedMs, active.hasPreVerifiedIntroShift, active.preVerifiedIntroShiftMs);
@@ -5076,6 +5077,9 @@ public final class MainActivity extends Activity {
             for (float s : snap.query) sumSq += (double) s * s;
             double rms = Math.sqrt(sumSq / snap.query.length);
             active.lastMicDbfs = 20.0 * Math.log10(Math.max(rms, 1e-9));
+            if (last == null && !Double.isFinite(active.initialPreLockDbfs)) {
+                active.initialPreLockDbfs = active.lastMicDbfs;
+            }
             Matcher.SignalQuality sigQuality = Matcher.evaluateSignal(snap.query, Matcher.RATE);
             double prevFloor = active.noiseFloorRms;
             if (sigQuality.isSilence || rms < Math.max(8e-5, prevFloor * 1.4)) {
@@ -5242,7 +5246,7 @@ public final class MainActivity extends Activity {
                                 && active.shazamOffsetSec >= -15.0
                                 && active.shazamClipStartNs > 0L;
                             if (active.chorusCandidates == null && !hasShazamHint) {
-                                Matcher.Hit[] chorusCands = matcher.locateCandidates(snap.query, 5);
+                                Matcher.Hit[] chorusCands = matcher.locateCandidates(snap.query, 5, false);
                                 if (chorusCands.length >= 2) {
                                     active.chorusCandidates = chorusCands;
                                     active.chorusCapturedAtNs = queryAt;
@@ -5252,7 +5256,9 @@ public final class MainActivity extends Activity {
                                 }
                             }
                             int initMissLimit = fast ? 1 : (active.chorusCandidates != null ? 2 : 1);
-                            if (active.initialMisses >= initMissLimit) {
+                            boolean runBestEffort = active.initialMisses >= initMissLimit
+                                && (durationMs <= 180_000 || (active.initialMisses % 2 == 1));
+                            if (runBestEffort) {
                                 int hintSample = -1;
                                 if (Double.isFinite(active.shazamOffsetSec)
                                     && active.shazamOffsetSec >= -15.0
@@ -5338,7 +5344,8 @@ public final class MainActivity extends Activity {
                             hit = deepFallback
                                 ? matcher.locate(queryInput)
                                 : matcher.locateLandmarksOnly(queryInput);
-                            // Test the freshest trailing 4s slice on any miss so seeks/realignments lock without multi-cycle delay.
+                            // Test the freshest trailing 4s slice on any miss so seeks/realignments lock quickly,
+                            // while requiring strong confidence so a short slice never jumps onto a repeated chorus.
                             int recentLen = 4 * Matcher.RATE;
                             if (hit == null && queryInput.length > recentLen + Matcher.RATE) {
                                 float[] recent = Arrays.copyOfRange(
@@ -5346,9 +5353,15 @@ public final class MainActivity extends Activity {
                                 Matcher.Hit recentHit = deepFallback
                                     ? matcher.locate(recent)
                                     : matcher.locateLandmarksOnly(recent);
-                                if (recentHit != null && recentHit.score >= 0.30) {
-                                    at = end - (long) recentLen * 1_000_000_000L / Matcher.RATE;
-                                    hit = new Matcher.Hit(recentHit.start, recentHit.score, "recent");
+                                if (recentHit != null && recentHit.score >= 0.38) {
+                                    long recentAt = end - (long) recentLen * 1_000_000_000L / Matcher.RATE;
+                                    double recentExpectedMs = 1000.0 * recentHit.start / Matcher.RATE;
+                                    double lastAtRecentMs = last.millisecondsAt(recentAt);
+                                    if (Math.abs(recentExpectedMs - lastAtRecentMs) <= 5000.0
+                                        || recentHit.score >= 0.55) {
+                                        at = recentAt;
+                                        hit = new Matcher.Hit(recentHit.start, recentHit.score, "recent");
+                                    }
                                 }
                             }
                             if (hit == null && fast) {
@@ -5396,20 +5409,26 @@ public final class MainActivity extends Activity {
                     if (SpeakerSync.isLikelySpeakerEchoShift(
                         shiftFromLast, advanceMs, speakerLatencyKnown)) {
                         double residualPeak = rawLockScore(matcher, trackInput, last, trackAt);
-                        double holdTol = speakerLatencyKnown ? 20.0 : 15.0;
-                        if (Math.abs(shiftFromLast) <= holdTol) {
-                            speakerHold = true;
-                            speakerHoldScore = candidate.score;
-                            candidate = null;
-                        } else {
-                            candidate = null;
-                            if (residualPeak >= 0.18 || (!aecActive && rawLockScore(matcher, snap.tracking, last, trackAt) >= 0.25)) {
+                        boolean strongExternalDrift = aecActive && aecErleDb >= 3.5
+                            && residualPeak >= 0.28
+                            && candidate.score >= 0.30
+                            && Math.abs(shiftFromLast) > PlaybackTiming.DEAD_BAND_MS;
+                        if (!strongExternalDrift) {
+                            double holdTol = speakerLatencyKnown ? PlaybackTiming.DEAD_BAND_MS : 15.0;
+                            if (Math.abs(shiftFromLast) <= holdTol) {
                                 speakerHold = true;
-                                speakerHoldScore = Math.max(residualPeak, 0.25);
+                                speakerHoldScore = candidate.score;
+                                candidate = null;
+                            } else {
+                                candidate = null;
+                                if (residualPeak >= 0.18 || (!aecActive && rawLockScore(matcher, snap.tracking, last, trackAt) >= 0.25)) {
+                                    speakerHold = true;
+                                    speakerHoldScore = Math.max(residualPeak, 0.25);
+                                }
                             }
-                        }
-                        if (speakerHold && aecActive && aecErleDb >= 6.0 && residualPeak >= 0.30) {
-                            active.lastRealMatchNs = end;
+                            if (speakerHold && aecActive && aecErleDb >= 6.0 && residualPeak >= 0.30) {
+                                active.lastRealMatchNs = end;
+                            }
                         }
                     }
                 } else if (aecActive && aecErleDb >= 2.0 && !endGuardRejected && !quiet) {
@@ -5424,6 +5443,50 @@ public final class MainActivity extends Activity {
                         }
                     }
                 }
+                if (speakerHold) {
+                    active.speakerHoldStreak++;
+                    if (active.speakerHoldStreak >= 3 && (active.speakerHoldStreak % 3) == 0
+                        && !quiet && (!aecActive || residualRms >= 0.0005)
+                        && speakerHoldScore < 0.38) {
+                        if (speakerLatencyKnown && !queryEchoCancelled) {
+                            queryEchoCancelled = true;
+                            float[] playedQuery = active.echoBuffer.extractAligned(
+                                end, snap.query.length, aecLagNs,
+                                SpeakerSync.EchoCanceller.PRE_SAMPLES,
+                                SpeakerSync.EchoCanceller.POST_SAMPLES);
+                            if (playedQuery != null) {
+                                SpeakerSync.EchoCanceller.Result qRes =
+                                    SpeakerSync.EchoCanceller.cancel(snap.query, playedQuery);
+                                if (qRes.active) {
+                                    queryInput = qRes.residual;
+                                }
+                            }
+                        }
+                        Matcher.Hit seekHit = (active.speakerHoldStreak % 6) == 0
+                            ? matcher.locate(queryInput)
+                            : matcher.locateLandmarksOnly(queryInput);
+                        if (seekHit != null && seekHit.score >= (fast ? 0.30 : 0.32)) {
+                            Observation seekObs = new Observation(
+                                seekHit.start, queryAt, end, seekHit.score, snap.timestamped, seekHit.method);
+                            double seekShift = seekObs.shiftFrom(last);
+                            boolean validEnd = durationMs <= 0
+                                || PlaybackTiming.isPlausibleSeekJump(
+                                    seekShift, seekObs.score, active.sourcePaused, last.millisecondsAt(end), durationMs);
+                            if (Math.abs(seekShift) > 500.0 && validEnd
+                                && !SpeakerSync.isLikelySpeakerEchoShift(seekShift, advanceMs, speakerLatencyKnown)) {
+                                candidate = seekObs;
+                                hit = seekHit;
+                                at = queryAt;
+                                speakerHold = false;
+                                speakerHoldScore = 0.0;
+                            }
+                        }
+                    }
+                } else {
+                    active.speakerHoldStreak = 0;
+                }
+            } else {
+                active.speakerHoldStreak = 0;
             }
 
             final Observation observation = candidate;
@@ -5443,10 +5506,15 @@ public final class MainActivity extends Activity {
                             || "concert_tempo".equals(observation.method)));
                 double maxDirectShiftMs = fastSync ? 12000.0 : 3200.0;
                 double minDirectScore = fastSync ? 0.36 : 0.40;
-                boolean localHighConf = Math.abs(shiftFromLast) <= maxDirectShiftMs
+                boolean directLocalNudge = ("track".equals(observation.method) || "track_wide".equals(observation.method))
+                    && !speakerOutput
+                    && Math.abs(shiftFromLast) <= 400.0
+                    && observation.score >= 0.34
+                    && active.syncTracker.canApplyCorrection(end, shiftFromLast, fastSync);
+                boolean localHighConf = directLocalNudge || (Math.abs(shiftFromLast) <= maxDirectShiftMs
                     && fastDirectMethod
                     && observation.score >= minDirectScore
-                    && active.syncTracker.canApplyCorrection(end, shiftFromLast, fastSync);
+                    && active.syncTracker.canApplyCorrection(end, shiftFromLast, fastSync));
                 if (!resumeFromSourcePause && Math.abs(shiftFromLast) > 30.0) {
                     if (localHighConf && Math.abs(shiftFromLast) >= PlaybackTiming.SYNC_TOLERANCE_MS) {
                         fastLocalRecovery = true;
@@ -5454,7 +5522,7 @@ public final class MainActivity extends Activity {
                             end, shiftFromLast, Math.abs(shiftFromLast) >= PlaybackTiming.LARGE_ERROR_MS);
                     } else {
                         long pendingAge = pending == null ? 0L : end - pending.capturedAtNs;
-                        double pendingTolMs = fastSync ? 50.0 : 35.0;
+                        double pendingTolMs = fastSync ? 75.0 : 55.0;
                         boolean matchesPending = pending != null
                             && Math.abs(observation.shiftFrom(pending)) <= pendingTolMs
                             && pendingAge > 0 && pendingAge <= 6_000_000_000L;
@@ -5544,7 +5612,10 @@ public final class MainActivity extends Activity {
                     if (active.unmatchedMusicStartNs == 0L) active.unmatchedMusicStartNs = end;
                     long preLockUnmatchedMs = Math.max(0L, (end - active.unmatchedMusicStartNs) / 1_000_000L);
                     long preLockSinceStartMs = Math.max(0L, (end - active.startedAtNs) / 1_000_000L);
-                    if (preLockUnmatchedMs >= (fast ? 5_000L : 8_000L)) {
+                    boolean louderCloseMic = Double.isFinite(active.initialPreLockDbfs)
+                        && active.lastMicDbfs >= active.initialPreLockDbfs + 8.0
+                        && active.initialMisses >= 2;
+                    if (preLockUnmatchedMs >= (fast ? 5_000L : 8_000L) || louderCloseMic) {
                         lastIdentityCheckAtMs = maybeTriggerBackgroundIdentityCheck(
                             active, window, fast, true,
                             preLockSinceStartMs, preLockUnmatchedMs, lastIdentityCheckAtMs);
@@ -5606,6 +5677,7 @@ public final class MainActivity extends Activity {
                 active.trailingMisses = 0;
                 active.unmatchedMusicStartNs = 0L;
                 active.consecutiveMisses = 0;
+                active.speakerHoldStreak = 0;
                 active.quietStartNs = 0L;
                 active.quietAccumNs = 0L;
                 active.continuousQuietStartNs = 0L;
@@ -5617,7 +5689,7 @@ public final class MainActivity extends Activity {
                 PcmPlayer curPlayer = pcmPlayer;
                 if (started && curPlayer != null) {
                     PlaybackPosition pos = curPlayer.position();
-                    obsErr = Double.valueOf(observation.millisecondsAt(pos.atNs) + advanceMs + curPlayer.hqOffsetMs - pos.milliseconds);
+                    obsErr = Double.valueOf(observation.millisecondsAt(pos.atNs) + advanceMs - pos.milliseconds);
                 }
                 double observedMsAtEnd = observation.millisecondsAt(end);
                 double expectedMsAtEnd = last != null ? last.millisecondsAt(end) : observedMsAtEnd;
@@ -5704,7 +5776,7 @@ public final class MainActivity extends Activity {
                 Double absErrMs = null;
                 if (started && activePlayer != null && observation != null && !needsConfirmation) {
                     PlaybackPosition pos = activePlayer.position();
-                    double err = observation.millisecondsAt(pos.atNs) + advanceMs + activePlayer.hqOffsetMs - pos.milliseconds;
+                    double err = observation.millisecondsAt(pos.atNs) + advanceMs - pos.milliseconds;
                     absErrMs = err;
                     checkEvent.put("error_ms", Math.round(err));
                 }
@@ -5736,17 +5808,24 @@ public final class MainActivity extends Activity {
         long prevCheckAtMs
     ) {
         String lockKey = effectiveLockKey(active);
-        boolean allowPreStart = !started && msUnmatchedMusic >= (fast ? 5_000L : 8_000L);
+        boolean louderCloseMic = !started && Double.isFinite(active.initialPreLockDbfs)
+            && active.lastMicDbfs >= active.initialPreLockDbfs + 8.0 && active.initialMisses >= 2;
+        boolean allowPreStart = !started && (msUnmatchedMusic >= (fast ? 5_000L : 8_000L) || louderCloseMic);
         if ((!started && !allowPreStart) || !audibleExternal || active.autoScanTriggered || lockKey.isEmpty()) {
             return prevCheckAtMs;
         }
         if (active.identityTracker.confirmedKey().isEmpty()) {
             active.identityTracker.confirm(lockKey, System.currentTimeMillis());
         }
-        if (!fast && msUnmatchedMusic < 6_000L && msSinceReal < 6_000L) {
+        if (!fast && !louderCloseMic && msUnmatchedMusic < 6_000L && msSinceReal < 6_000L) {
             return prevCheckAtMs;
         }
-        long effectiveSinceReal = fast ? msSinceReal : Math.max(msSinceReal, msUnmatchedMusic);
+        long effectiveSinceReal = fast || louderCloseMic
+            ? Math.max(msSinceReal, msUnmatchedMusic)
+            : Math.max(msSinceReal, msUnmatchedMusic);
+        if (louderCloseMic && prevCheckAtMs == 0L) {
+            effectiveSinceReal = Math.max(effectiveSinceReal, SongIdentityTracker.MIN_UNMATCHED_FOR_SWITCH_MS);
+        }
         long nowMs = System.currentTimeMillis();
         long delayMs = active.identityTracker.nextCheckDelayMs(
             effectiveSinceReal, audibleExternal, fast, active.shortTrack);
@@ -5818,7 +5897,8 @@ public final class MainActivity extends Activity {
                     rec.offsetSeconds,
                     clipStartNs / 1_000_000L,
                     System.currentTimeMillis(),
-                    fast);
+                    fast,
+                    !started && active.lastRealMatchNs == 0L);
                 if (decision == SongIdentityTracker.Decision.CANDIDATE && devMode) {
                     devLogStructured("identity_candidate", "INFO",
                         "Candidate song=" + rec.track.displayName() + " key=" + rec.track.key
@@ -6115,7 +6195,7 @@ public final class MainActivity extends Activity {
             }
             PlaybackPosition current = readPlaybackPosition(activePlayer);
             int expected = PlaybackTiming.targetMs(
-                observation.millisecondsAt(current.atNs) + advanceMs + activePlayer.hqOffsetMs,
+                observation.millisecondsAt(current.atNs) + advanceMs,
                 activePlayer.durationMs());
             double error = expected - current.milliseconds;
             int largeErr = (fastModeEnabled || active.fastMode || active.shortTrack)

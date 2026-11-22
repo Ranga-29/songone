@@ -109,6 +109,14 @@ public class SongIdentityTrackerTest {
             2L, "songNew", true, 16.5, ft + 11_500L, ft + 11_700L, false);
         check(driftSwitch == SongIdentityTracker.Decision.SWITCH && "songNew".equals(drift.confirmedKey()),
             "Corroborating candidate within 5s offset jitter must still switch without resetting");
+
+        // Pre-lock recovery (neverMatchedLocally=true): a single confident different song switches immediately.
+        SongIdentityTracker preLock = new SongIdentityTracker();
+        preLock.confirm("wrongDistantCover", ft);
+        SongIdentityTracker.Decision preSwitch = preLock.onOnlineResult(
+            1L, "realCloseSong", true, 15.0, ft + 8_000L, ft + 8_200L, false, true);
+        check(preSwitch == SongIdentityTracker.Decision.SWITCH && "realCloseSong".equals(preLock.confirmedKey()),
+            "Pre-lock confident re-identification must immediately recover from wrong distant guess");
     }
 
     private static void check(boolean condition, String message) {

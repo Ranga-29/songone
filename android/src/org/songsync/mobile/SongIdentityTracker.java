@@ -78,18 +78,32 @@ final class SongIdentityTracker {
     synchronized Decision onOnlineResult(
         long seq, String key, boolean confident, double offsetSec, long clipStartMs, long nowMs, boolean fastMode
     ) {
+        return onOnlineResult(seq, key, confident, offsetSec, clipStartMs, nowMs, fastMode, false);
+    }
+
+    synchronized Decision onOnlineResult(
+        long seq, String key, boolean confident, double offsetSec, long clipStartMs, long nowMs,
+        boolean fastMode, boolean neverLockedLocally
+    ) {
         if (!acceptSequence(seq)) return Decision.IGNORE;
-        return onOnlineResult(key, confident, offsetSec, clipStartMs, nowMs, fastMode);
+        return onOnlineResult(key, confident, offsetSec, clipStartMs, nowMs, fastMode, neverLockedLocally);
     }
 
     synchronized Decision onOnlineResult(
         String key, boolean confident, double offsetSec, long clipStartMs, long nowMs
     ) {
-        return onOnlineResult(key, confident, offsetSec, clipStartMs, nowMs, false);
+        return onOnlineResult(key, confident, offsetSec, clipStartMs, nowMs, false, false);
     }
 
     synchronized Decision onOnlineResult(
         String key, boolean confident, double offsetSec, long clipStartMs, long nowMs, boolean fastMode
+    ) {
+        return onOnlineResult(key, confident, offsetSec, clipStartMs, nowMs, fastMode, false);
+    }
+
+    synchronized Decision onOnlineResult(
+        String key, boolean confident, double offsetSec, long clipStartMs, long nowMs,
+        boolean fastMode, boolean neverLockedLocally
     ) {
         if (key == null || key.isEmpty()) return Decision.IGNORE;
         if (!confirmedKey.isEmpty() && confirmedKey.equals(key)) {
@@ -115,6 +129,12 @@ final class SongIdentityTracker {
         }
 
         long msSinceLocal = nowMs - lastLocalMatchMs;
+        // If current downloaded track has never locked locally at all (e.g. a weak 10ft Shazam guess
+        // of the wrong cover), a confident new Shazam identification should switch immediately.
+        if (neverLockedLocally && confident) {
+            confirm(key, nowMs);
+            return Decision.SWITCH;
+        }
         // In Fast/concert mode, a confident different Shazam match when local correlation
         // has continuously missed the current song for >= 4.5s is strong dual-signal evidence.
         if (fastMode && confident && msSinceLocal >= FAST_MIN_UNMATCHED_FOR_SINGLE_CONFIDENT_MS) {
