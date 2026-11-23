@@ -56,7 +56,8 @@ final class LibraryStore {
                     o.optString("artworkUri"),
                     o.optString("videoUrl"),
                     o.optInt("durationMs", 0),
-                    o.optLong("savedAtMs", 0L)
+                    o.optLong("savedAtMs", 0L),
+                    o.optInt("introShiftMs", 0)
                 );
                 File f = audioFile(entry);
                 if (f != null && f.isFile() && f.length() > 0L) {
@@ -73,6 +74,12 @@ final class LibraryStore {
 
     synchronized List<QueueModel.TrackEntry> saveRecording(
         OnlineService.Track track, File sourceAudio, int durationMs
+    ) {
+        return saveRecording(track, sourceAudio, durationMs, 0);
+    }
+
+    synchronized List<QueueModel.TrackEntry> saveRecording(
+        OnlineService.Track track, File sourceAudio, int durationMs, int introShiftMs
     ) {
         List<QueueModel.TrackEntry> list = load();
         if (track == null || track.title.isEmpty() || sourceAudio == null
@@ -108,7 +115,8 @@ final class LibraryStore {
             track.artwork != null ? track.artwork.toString() : "",
             track.video != null ? track.video : "",
             durationMs,
-            System.currentTimeMillis()
+            System.currentTimeMillis(),
+            introShiftMs
         );
         List<QueueModel.TrackEntry> evicted = QueueModel.upsertAndEvict(list, entry);
         Set<String> keepFiles = new HashSet<>();
@@ -121,6 +129,49 @@ final class LibraryStore {
         }
         saveList(list);
         return list;
+    }
+
+    synchronized QueueModel.TrackEntry findEntry(OnlineService.Track track) {
+        if (track == null) return null;
+        List<QueueModel.TrackEntry> list = load();
+        for (QueueModel.TrackEntry e : list) {
+            if (track.key != null && !track.key.isEmpty() && track.key.equals(e.key)) {
+                return e;
+            }
+            if (!track.title.isEmpty() && track.title.equalsIgnoreCase(e.title)) {
+                if (track.artist.isEmpty() || e.artist.isEmpty()
+                    || track.artist.equalsIgnoreCase(e.artist)
+                    || track.artist.contains(e.artist) || e.artist.contains(track.artist)) {
+                    return e;
+                }
+            }
+        }
+        return null;
+    }
+
+    synchronized File findAudioFile(OnlineService.Track track) {
+        QueueModel.TrackEntry e = findEntry(track);
+        if (e == null) return null;
+        File f = audioFile(e);
+        return (f != null && f.isFile() && f.length() > 0L) ? f : null;
+    }
+
+    synchronized boolean updateIntroShift(String keyOrTitle, int introShiftMs) {
+        if (keyOrTitle == null || keyOrTitle.isEmpty() || introShiftMs == 0) return false;
+        List<QueueModel.TrackEntry> list = load();
+        boolean changed = false;
+        for (int i = 0; i < list.size(); i++) {
+            QueueModel.TrackEntry e = list.get(i);
+            boolean match = keyOrTitle.equals(e.key) || keyOrTitle.equalsIgnoreCase(e.title);
+            if (match && e.introShiftMs != introShiftMs) {
+                list.set(i, e.withIntroShift(introShiftMs));
+                changed = true;
+            }
+        }
+        if (changed) {
+            saveList(list);
+        }
+        return changed;
     }
 
     synchronized List<QueueModel.TrackEntry> remove(QueueModel.TrackEntry entry) {
@@ -153,6 +204,7 @@ final class LibraryStore {
                 o.put("videoUrl", e.videoUrl);
                 o.put("durationMs", e.durationMs);
                 o.put("savedAtMs", e.savedAtMs);
+                o.put("introShiftMs", e.introShiftMs);
                 arr.put(o);
             } catch (JSONException ignored) {
             }

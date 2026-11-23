@@ -24,6 +24,7 @@ final class QueueModel {
         final String videoUrl;
         final int durationMs;
         final long savedAtMs;
+        final int introShiftMs;
 
         TrackEntry(
             String key,
@@ -37,6 +38,22 @@ final class QueueModel {
             int durationMs,
             long savedAtMs
         ) {
+            this(key, title, artist, album, released, fileName, artworkUri, videoUrl, durationMs, savedAtMs, 0);
+        }
+
+        TrackEntry(
+            String key,
+            String title,
+            String artist,
+            String album,
+            String released,
+            String fileName,
+            String artworkUri,
+            String videoUrl,
+            int durationMs,
+            long savedAtMs,
+            int introShiftMs
+        ) {
             this.key = key == null ? "" : key.trim();
             this.title = title == null ? "" : title.trim();
             this.artist = artist == null ? "" : artist.trim();
@@ -47,6 +64,11 @@ final class QueueModel {
             this.videoUrl = videoUrl == null ? "" : videoUrl.trim();
             this.durationMs = Math.max(0, durationMs);
             this.savedAtMs = savedAtMs;
+            this.introShiftMs = introShiftMs;
+        }
+
+        TrackEntry withIntroShift(int shiftMs) {
+            return new TrackEntry(key, title, artist, album, released, fileName, artworkUri, videoUrl, durationMs, savedAtMs, shiftMs);
         }
 
         String stableId() {

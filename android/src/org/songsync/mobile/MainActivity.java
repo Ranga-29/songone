@@ -3965,9 +3965,28 @@ public final class MainActivity extends Activity {
         boolean sameCached = cachedTrack != null && picked.sameSong(cachedTrack)
             && (!cleanModeEnabled || cachedCleanMode)
             && cachedFile != null && cachedFile.isFile() && cachedFile.length() > 0;
+        if (!sameCached && libraryStore != null && !cleanModeEnabled) {
+            QueueModel.TrackEntry libEntry = libraryStore.findEntry(picked);
+            if (libEntry != null) {
+                File libFile = libraryStore.audioFile(libEntry);
+                if (libFile != null && libFile.isFile() && libFile.length() > 0) {
+                    cachedFile = libFile;
+                    cachedTrack = picked;
+                    sameCached = true;
+                    cachedCleanMode = false;
+                    cachedDownloadedTrack = picked;
+                    cachedDownloadedFile = libFile;
+                    if (libEntry.introShiftMs != 0) {
+                        cachedHasIntroShift = true;
+                        cachedIntroShiftMs = libEntry.introShiftMs;
+                    }
+                }
+            }
+        }
         if (session != null) finishSession("Switching song…");
         showTrack(picked);
         showTrackLabel(picked.displayName());
+        foundTrack = picked;
         fetchOnlineCover(picked.artwork);
         progress.setProgress(0);
         resetDisplayedTime();
@@ -3979,11 +3998,16 @@ public final class MainActivity extends Activity {
             downloaded = cachedFile;
             showRecording(Uri.fromFile(cachedFile), picked.displayName());
             listen.setEnabled(true);
+            foundTrack = picked;
             startSession();
             Session startedSess = session;
             if (startedSess != null) {
                 startedSess.discoveredTrack = picked;
                 startedSess.lockedRecordingKey = picked.key == null ? "" : picked.key;
+                if (cachedHasIntroShift && Math.abs(cachedIntroShiftMs) >= 1500) {
+                    startedSess.hasPreVerifiedIntroShift = true;
+                    startedSess.preVerifiedIntroShiftMs = cachedIntroShiftMs;
+                }
                 String key = effectiveLockKey(startedSess);
                 if (!key.isEmpty()) startedSess.identityTracker.confirm(key, System.currentTimeMillis());
             }
@@ -4108,7 +4132,7 @@ public final class MainActivity extends Activity {
                 final int libDurMs = reusedDecoded != null ? reusedDecoded.durationMs() : 0;
                 if (libraryStore != null) {
                     logWriter.execute(() -> {
-                        List<QueueModel.TrackEntry> updatedLib = libraryStore.saveRecording(libTrack, completed, libDurMs);
+                        List<QueueModel.TrackEntry> updatedLib = libraryStore.saveRecording(libTrack, completed, libDurMs, reusedIntroShift);
                         ui.post(() -> {
                             libraryEntries = updatedLib;
                             refreshLibraryUi();
@@ -4186,6 +4210,12 @@ public final class MainActivity extends Activity {
         if (knownTrack != null && (trackLabel == null || trackLabel.equals(knownTrack.displayName()))) {
             active.discoveredTrack = knownTrack;
             if (knownTrack.key != null) active.lockedRecordingKey = knownTrack.key;
+        }
+        if (cachedHasIntroShift && cachedDownloadedTrack != null
+            && (knownTrack == null || knownTrack.sameSong(cachedDownloadedTrack))
+            && Math.abs(cachedIntroShiftMs) >= 1500) {
+            active.hasPreVerifiedIntroShift = true;
+            active.preVerifiedIntroShiftMs = cachedIntroShiftMs;
         }
         String initConfirmKey = effectiveLockKey(active);
         if (!initConfirmKey.isEmpty()) {
@@ -4773,12 +4803,12 @@ public final class MainActivity extends Activity {
                     preparedMatcher.set(built);
                     active.readyAtNs = System.nanoTime();
                     built.warmupLandmarksAsync();
-                    OnlineService.Track track = foundTrack;
+                    OnlineService.Track track = active.discoveredTrack != null ? active.discoveredTrack : foundTrack;
                     int effectiveDurMs = decoded.durationMs();
                     if (active.hasPreVerifiedIntroShift && Math.abs(active.preVerifiedIntroShiftMs) >= 1500) {
                         effectiveDurMs = Math.max(0, effectiveDurMs + active.preVerifiedIntroShiftMs);
                     } else if (!active.hasPreVerifiedIntroShift && cachedHasIntroShift
-                        && cachedDownloadedTrack != null && cachedDownloadedTrack.sameSong(track)
+                        && (cachedDownloadedTrack == null || track == null || cachedDownloadedTrack.sameSong(track))
                         && Math.abs(cachedIntroShiftMs) >= 1500) {
                         active.hasPreVerifiedIntroShift = true;
                         active.preVerifiedIntroShiftMs = cachedIntroShiftMs;
@@ -5483,7 +5513,7 @@ public final class MainActivity extends Activity {
                                     speakerHoldScore = Math.max(residualPeak, 0.25);
                                 }
                             }
-                            if (speakerHold && aecActive && aecErleDb >= 6.0 && residualPeak >= 0.30) {
+                            if (speakerHold && (speakerHoldScore >= 0.25 || (aecActive && aecErleDb >= 2.0 && residualPeak >= 0.25))) {
                                 active.lastRealMatchNs = end;
                             }
                         }
@@ -5495,7 +5525,7 @@ public final class MainActivity extends Activity {
                         aecActive, aecErleDb, residualPeak, rawPeak, active.consecutiveMisses)) {
                         speakerHold = true;
                         speakerHoldScore = Math.max(residualPeak, rawPeak);
-                        if (aecErleDb >= 6.0 && residualPeak >= 0.30) {
+                        if (speakerHoldScore >= 0.25 || (aecErleDb >= 2.0 && residualPeak >= 0.25)) {
                             active.lastRealMatchNs = end;
                         }
                     }
@@ -5619,10 +5649,11 @@ public final class MainActivity extends Activity {
                 active.awaitingResync = false;
                 active.matching = true;
                 active.sourcePaused = false;
-                if (!quiet && speakerHoldScore < 0.30 && (!aecActive || aecErleDb < 4.0 || residualRms >= 0.0005)) {
+                if (!quiet && speakerHoldScore < 0.25 && (!aecActive || aecErleDb < 4.0 || residualRms >= 0.0005)) {
                     if (active.unmatchedMusicStartNs == 0L) active.unmatchedMusicStartNs = end;
-                } else if (speakerHoldScore >= 0.34 || (aecActive && aecErleDb >= 4.0 && residualRms < 0.00045)) {
+                } else if (speakerHoldScore >= 0.25 || (aecActive && aecErleDb >= 2.0 && residualRms < 0.0005)) {
                     active.unmatchedMusicStartNs = 0L;
+                    active.lastRealMatchNs = end;
                 }
                 active.consecutiveMisses = 0;
                 active.syncTracker.observeSpeakerHold(end);
@@ -5762,6 +5793,12 @@ public final class MainActivity extends Activity {
                     if (Math.abs(introShift) >= 1500 && Math.abs(introShift) <= 45_000) {
                         active.preVerifiedIntroShiftMs = introShift;
                         active.hasPreVerifiedIntroShift = true;
+                        cachedHasIntroShift = true;
+                        cachedIntroShiftMs = introShift;
+                        if (libraryStore != null && active.discoveredTrack != null) {
+                            final String trackKey = active.discoveredTrack.key;
+                            logWriter.execute(() -> libraryStore.updateIntroShift(trackKey, introShift));
+                        }
                         final LyricsService.Lyrics rawForRealign = rawFetchedLyrics;
                         if (rawForRealign != null && !rawForRealign.instrumental) {
                             Thread realignThread = new Thread(() -> {
