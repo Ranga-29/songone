@@ -20,7 +20,7 @@ final class PlaybackTiming {
     static final long CORRECTION_COOLDOWN_NS = 1_500_000_000L;
     static final long FAST_CORRECTION_COOLDOWN_NS = 260_000_000L;
     static final long LOOKUP_MAX_BUDGET_NS = 40_000_000_000L;
-    static final long FAST_LOOKUP_MAX_BUDGET_NS = 13_000_000_000L;
+    static final long FAST_LOOKUP_MAX_BUDGET_NS = 22_000_000_000L;
     static final long AUTO_SCAN_IDLE_BUDGET_NS = 15_000_000_000L;
     static final int LOOKUP_MAX_RETRIES = 9;
     static final double SYNC_TOLERANCE_MS = 80.0;

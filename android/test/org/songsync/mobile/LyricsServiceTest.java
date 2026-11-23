@@ -137,6 +137,25 @@ public final class LyricsServiceTest {
                 "முன்பே வா"
         );
         assertTrue(pickedInitials == arRahmanMatch, "merged initials artist + Tamil script match should pass");
+
+        // Hosanna test: Hindi remake (Ekk Deewana Tha in Devanagari) vs Tamil original (Vinnaithaandi Varuvaayaa).
+        LyricsService.Candidate hindiHosanna = new LyricsService.Candidate(
+                "Hosanna", "A.R. Rahman", 331, false,
+                "दिल होते जो मेरे सीने में दो",
+                "[00:05.97]दिल होते जो मेरे सीने में दो\n[00:17.20]दूसरा दिल भी मैं तुम्हें देता",
+                "Vinnaithandi Varuvaya"
+        );
+        LyricsService.Candidate tamilHosanna = new LyricsService.Candidate(
+                "Hosanna", "A.R. Rahman, Vijay Prakash, Blaaze", 331, false,
+                "என் இதயம் உடைத்தாய் நொருங்கவே",
+                "[00:06.70]என் இதயம்\n[00:11.95]உடைத்தாய் நொருங்கவே",
+                "Vinnaithaandi Varuvaayaa"
+        );
+        LyricsService.Candidate pickedHosanna = LyricsService.pickBestCandidate(
+                Arrays.asList(hindiHosanna, tamilHosanna),
+                "Hosanna (From \"Vinnathaandi Varuvaayaa\")", "A.R. Rahman", 331, ""
+        );
+        assertTrue(pickedHosanna == tamilHosanna, "Tamil original lyrics must beat Devanagari remake for Vinnaithaandi Varuvaayaa");
     }
 
     private static void testAlbumBonusAndScriptMismatchReporting() {

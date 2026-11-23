@@ -93,7 +93,7 @@ public final class MainActivity extends Activity {
     private static final int EXPORT_HISTORY = 5;
     private static final int MIC_RATE = 16000;
     private static final int[] ONLINE_CHECK_SECONDS = {2, 3, 5, 8, 12, 16, 20, 25, 30};
-    private static final int[] FAST_ONLINE_CHECK_SECONDS = {2, 3, 4, 5, 7, 9, 12};
+    private static final int[] FAST_ONLINE_CHECK_SECONDS = {2, 3, 4, 5, 7, 9, 12, 15, 18};
     private static final int ONLINE_SAMPLES = 12 * MIC_RATE;
     private static final int MAX_LOOKUP_SAMPLES = 30 * MIC_RATE;
     private static final int IDENTITY_CHECK_SAMPLES = 8 * MIC_RATE;
@@ -4060,7 +4060,7 @@ public final class MainActivity extends Activity {
         final File[] holder = new File[1];
         try {
             int retryLimit = (fastModeEnabled || active.fastMode || active.shortTrack)
-                ? 2 : DownloadRetry.MAX_ATTEMPTS;
+                ? 3 : DownloadRetry.MAX_ATTEMPTS;
             DownloadRetry.runWithRetry(retryLimit, () -> session == active, attempt -> {
                 if (holder[0] != null) {
                     holder[0].delete();
@@ -5496,11 +5496,9 @@ public final class MainActivity extends Activity {
                     if (SpeakerSync.isLikelySpeakerEchoShift(
                         shiftFromLast, advanceMs, speakerLatencyKnown)) {
                         double residualPeak = rawLockScore(matcher, trackInput, last, trackAt);
-                        boolean strongExternalDrift = aecActive && aecErleDb >= 3.5
-                            && residualPeak >= 0.28
-                            && candidate.score >= 0.30
-                            && Math.abs(shiftFromLast) > PlaybackTiming.DEAD_BAND_MS;
-                        if (!strongExternalDrift) {
+                        boolean confirmedExternalSignal = aecActive && aecErleDb >= 1.8
+                            && (residualPeak >= 0.22 || candidate.score >= 0.30);
+                        if (!confirmedExternalSignal) {
                             double holdTol = speakerLatencyKnown ? PlaybackTiming.DEAD_BAND_MS : 15.0;
                             if (Math.abs(shiftFromLast) <= holdTol) {
                                 speakerHold = true;

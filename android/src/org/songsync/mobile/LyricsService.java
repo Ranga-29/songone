@@ -580,7 +580,7 @@ final class LyricsService {
         String normAlbum = normalize(cleanTitle(queryAlbum == null ? "" : queryAlbum));
         String mergedArtist = mergeInitials(normArtist);
         String mergedCandidateHint = queryTitle + " " + queryArtist + " " + (queryContext == null ? "" : queryContext);
-        int queryScripts = detectNonLatinScripts(mergedCandidateHint);
+        int queryScripts = detectQueryScripts(mergedCandidateHint, queryAlbum, queryContext);
         int titleWordCount = meaningfulWords(normTitle);
         final List<Candidate> passed = new ArrayList<>();
         final List<Integer> scores = new ArrayList<>();
@@ -638,7 +638,21 @@ final class LyricsService {
                     || (normAlbum.length() >= 4 && cAlbum.length() >= 4
                         && ((" " + cAlbum + " ").contains(" " + normAlbum + " ")
                             || (" " + normAlbum + " ").contains(" " + cAlbum + " "))))) {
-                    score += 6;
+                    score += 20;
+                }
+            }
+            int candScripts = detectNonLatinScripts(c.syncedLyrics.isEmpty() ? c.plainLyrics : c.syncedLyrics);
+            if ((queryScripts & SCRIPT_TAMIL) != 0) {
+                if ((candScripts & SCRIPT_TAMIL) != 0) {
+                    score += 35;
+                } else if ((candScripts & SCRIPT_DEVANAGARI) != 0) {
+                    score -= 60;
+                }
+            } else if ((queryScripts & SCRIPT_DEVANAGARI) != 0) {
+                if ((candScripts & SCRIPT_DEVANAGARI) != 0) {
+                    score += 35;
+                } else if ((candScripts & SCRIPT_TAMIL) != 0) {
+                    score -= 60;
                 }
             }
             if (!ALTERNATE_LRC_VERSION.matcher(queryTitle).find()
@@ -707,7 +721,7 @@ final class LyricsService {
         String normArtist = normalize(cleanArtist(queryArtist));
         String mergedArtist = mergeInitials(normArtist);
         String mergedCandidateHint = queryTitle + " " + queryArtist + " " + (queryContext == null ? "" : queryContext);
-        int queryScripts = detectNonLatinScripts(mergedCandidateHint);
+        int queryScripts = detectQueryScripts(mergedCandidateHint, queryContext);
         int titleWordCount = meaningfulWords(normTitle);
         boolean rejectedByScript = false;
         for (Candidate c : candidates) {
@@ -933,6 +947,10 @@ final class LyricsService {
         String title = cleanTitle(rawTitle);
         String artist = cleanArtist(rawArtist);
         String album = rawAlbum == null ? "" : rawAlbum.trim();
+        String movieContext = extractMovieContext(rawTitle);
+        if (album.isEmpty() && !movieContext.isEmpty()) {
+            album = movieContext;
+        }
         boolean scriptMismatch = false;
         if (active.getAsBoolean() && !title.isEmpty()) {
             try {
@@ -943,8 +961,8 @@ final class LyricsService {
                         ? Collections.<Candidate>emptyList()
                         : Collections.singletonList(rawExact);
                     Candidate exact = pickBestCandidate(
-                        exactList, title, artist, album, durationSec, fallbackPlain);
-                    if (exact == null && hadOnlyScriptMismatch(exactList, title, artist, fallbackPlain)) {
+                        exactList, rawTitle, artist, album, durationSec, fallbackPlain);
+                    if (exact == null && hadOnlyScriptMismatch(exactList, rawTitle, artist, fallbackPlain)) {
                         scriptMismatch = true;
                     }
                     boolean exactDurationGood = durationSec <= 0
@@ -961,8 +979,16 @@ final class LyricsService {
                             pool.addAll(byFields);
                         } catch (IOException | JSONException ignored) {
                         }
+                        if (!album.isEmpty() || !movieContext.isEmpty()) {
+                            String searchAlbum = album.isEmpty() ? movieContext : album;
+                            try {
+                                List<Candidate> byMovie = requestSearch("q=" + enc(title + " " + searchAlbum));
+                                pool.addAll(byMovie);
+                            } catch (IOException | JSONException ignored) {
+                            }
+                        }
                         List<Candidate> rankedPool = rankCandidates(
-                            pool, title, artist, album, durationSec, fallbackPlain, cleanMode);
+                            pool, rawTitle, artist, album, durationSec, fallbackPlain, cleanMode);
                         Candidate primary = rankedPool.isEmpty() ? exact : rankedPool.get(0);
                         return new FetchResult(buildLyricsWithAlternates(primary, rankedPool), false);
                     }
@@ -972,8 +998,8 @@ final class LyricsService {
                     List<Candidate> byFields = requestSearch(
                         "track_name=" + enc(title) + "&artist_name=" + enc(artist));
                     List<Candidate> rankedFields = rankCandidates(
-                        byFields, title, artist, album, durationSec, fallbackPlain, cleanMode);
-                    if (rankedFields.isEmpty() && hadOnlyScriptMismatch(byFields, title, artist, fallbackPlain)) {
+                        byFields, rawTitle, artist, album, durationSec, fallbackPlain, cleanMode);
+                    if (rankedFields.isEmpty() && hadOnlyScriptMismatch(byFields, rawTitle, artist, fallbackPlain)) {
                         scriptMismatch = true;
                     }
                     Candidate best = rankedFields.isEmpty() ? null : rankedFields.get(0);
@@ -986,9 +1012,12 @@ final class LyricsService {
                 }
                 if (active.getAsBoolean()) {
                     String q = artist.isEmpty() ? title : (title + " " + artist);
+                    if (!album.isEmpty() && !q.toLowerCase(Locale.ROOT).contains(album.toLowerCase(Locale.ROOT))) {
+                        q += " " + album;
+                    }
                     List<Candidate> byQuery = requestSearch("q=" + enc(q));
                     List<Candidate> rankedQuery = rankCandidates(
-                        byQuery, title, artist, album, durationSec, fallbackPlain, cleanMode);
+                        byQuery, rawTitle, artist, album, durationSec, fallbackPlain, cleanMode);
                     if (rankedQuery.isEmpty() && hadOnlyScriptMismatch(byQuery, title, artist, fallbackPlain)) {
                         scriptMismatch = true;
                     }
@@ -1203,12 +1232,43 @@ final class LyricsService {
 
     private static final int SCRIPT_ARABIC = 1;
     private static final int SCRIPT_TAMIL = 1 << 1;
-    private static final int SCRIPT_INDIC_OTHER = 1 << 2;
+    private static final int SCRIPT_DEVANAGARI = 1 << 2;
     private static final int SCRIPT_CYRILLIC = 1 << 3;
     private static final int SCRIPT_CJK = 1 << 4;
     private static final int SCRIPT_HANGUL = 1 << 5;
     private static final int SCRIPT_THAI = 1 << 6;
     private static final int SCRIPT_HEBREW = 1 << 7;
+    private static final int SCRIPT_TELUGU = 1 << 8;
+    private static final int SCRIPT_MALAYALAM = 1 << 9;
+    private static final int SCRIPT_KANNADA = 1 << 10;
+    private static final int SCRIPT_INDIC_OTHER = 1 << 11;
+
+    private static final Pattern TAMIL_MARKERS = Pattern.compile(
+        "(?i)\\b(?:tamil|vinnaithaandi|vinnathaandi|varuvaayaa|varuvaya|paiya|thangamey|aathi|dude|oorum\\s+blood|sai\\s+abhyankkar|paal\\s+dabba|yuvan|anirudh|blaaze|vijay\\s+prakash|haricharan|tanvi\\s+shah|naan|un|kanne|vaathi|rowdy|kutty|vennilave)\\b");
+    private static final Pattern HINDI_MARKERS = Pattern.compile(
+        "(?i)\\b(?:hindi|bollywood|ekk\\s+deewana\\s+tha|arijit|pritam|shreya\\s+ghoshal|badshah|vishal-shekhar|neha\\s+kakkar|jubin|atif)\\b");
+    private static final Pattern FROM_MOVIE = Pattern.compile(
+        "(?i)\\b(?:from|in|soundtrack\\s+from)\\s+[\"']?([^\"'()]+)[\"']?");
+
+    static String extractMovieContext(String rawTitle) {
+        if (rawTitle == null || rawTitle.isEmpty()) return "";
+        java.util.regex.Matcher m = FROM_MOVIE.matcher(rawTitle);
+        if (m.find()) {
+            return m.group(1).trim();
+        }
+        return "";
+    }
+
+    static int detectQueryScripts(String... texts) {
+        int mask = 0;
+        for (String t : texts) {
+            if (t == null || t.isEmpty()) continue;
+            mask |= detectNonLatinScripts(t);
+            if (TAMIL_MARKERS.matcher(t).find()) mask |= SCRIPT_TAMIL;
+            if (HINDI_MARKERS.matcher(t).find()) mask |= SCRIPT_DEVANAGARI;
+        }
+        return mask;
+    }
 
     private static int scriptBit(int cp) {
         if ((cp >= 0x0600 && cp <= 0x06FF) || (cp >= 0x0750 && cp <= 0x077F)
@@ -1217,9 +1277,11 @@ final class LyricsService {
             return SCRIPT_ARABIC;
         }
         if (cp >= 0x0B80 && cp <= 0x0BFF) return SCRIPT_TAMIL;
-        if ((cp >= 0x0900 && cp <= 0x0B7F) || (cp >= 0x0C00 && cp <= 0x0DFF)) {
-            return SCRIPT_INDIC_OTHER;
-        }
+        if (cp >= 0x0900 && cp <= 0x097F) return SCRIPT_DEVANAGARI;
+        if (cp >= 0x0C00 && cp <= 0x0C7F) return SCRIPT_TELUGU;
+        if (cp >= 0x0C80 && cp <= 0x0CFF) return SCRIPT_KANNADA;
+        if (cp >= 0x0D00 && cp <= 0x0DFF) return SCRIPT_MALAYALAM;
+        if (cp >= 0x0980 && cp <= 0x0B7F) return SCRIPT_INDIC_OTHER;
         if (cp >= 0x0400 && cp <= 0x052F) return SCRIPT_CYRILLIC;
         if ((cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3040 && cp <= 0x30FF)) {
             return SCRIPT_CJK;
@@ -1266,8 +1328,14 @@ final class LyricsService {
             }
         }
         if (candMask == 0 || totalLetters == 0) return true;
-        // If query explicitly had non-Latin script (e.g. Tamil), reject completely different scripts (e.g. Arabic).
+        // If query explicitly had non-Latin script or language marker (e.g. Tamil), reject completely different scripts (e.g. Arabic or Hindi).
         if (queryScripts != 0 && (queryScripts & candMask) == 0 && foreignCount >= 8) {
+            return false;
+        }
+        if ((queryScripts & SCRIPT_TAMIL) != 0 && (candMask & SCRIPT_DEVANAGARI) != 0 && foreignCount >= 8) {
+            return false;
+        }
+        if ((queryScripts & SCRIPT_DEVANAGARI) != 0 && (candMask & SCRIPT_TAMIL) != 0 && foreignCount >= 8) {
             return false;
         }
         // If candidate lyrics are heavily written in Arabic/Cyrillic/CJK/etc. while query had none

@@ -125,10 +125,10 @@ final class RecognitionState {
         }
         double rmsNorm = Math.sqrt(sumSq / src.length) / 32768.0;
         double rms = Math.sqrt(sumSq / src.length);
-        boolean allowHighGain = Double.isFinite(noiseFloorRms) && noiseFloorRms > 0.0
-            && rmsNorm >= 2.0 * noiseFloorRms;
-        double maxGain = allowHighGain ? 24.0 : 12.0;
-        double gain = (rms > 6.0 && peak > 0.0 && peak < 12000.0)
+        boolean hasCalibratedNoise = Double.isFinite(noiseFloorRms) && noiseFloorRms > 0.0;
+        boolean lowSnr = hasCalibratedNoise && rmsNorm < 2.0 * noiseFloorRms;
+        double maxGain = lowSnr ? 12.0 : (peak < 500.0 ? 128.0 : (peak < 2000.0 ? 48.0 : 24.0));
+        double gain = (rms > 2.5 && peak > 0.0 && peak < 14000.0)
             ? Math.min(maxGain, 18000.0 / peak)
             : 1.0;
         if (!highPassBass && Math.abs(mean) < 1.0 && gain <= 1.01) return src;

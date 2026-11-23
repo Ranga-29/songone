@@ -658,12 +658,12 @@ final class LyricAligner {
             boolean matchingDurBigShift = audioDurMs > 0 && lrcDurMs > 0
                 && Math.abs(audioDurMs - lrcDurMs) <= 3500
                 && shazamHintAudioShiftMs == null
-                && Math.abs(bestOffset) > 1500;
+                && (bestOffset < -800 || bestOffset > 3200);
             boolean unverifiedIntroShift = shazamHintAudioShiftMs == null && bestOffset > 4000
                 && gainOverZero < 0.14;
             double requiredMargin = hintMatches
-                ? 0.014 : (unverifiedIntroShift ? 0.055 : (matchingDurBigShift ? 0.042 : 0.032));
-            accept = gainOverZero > requiredMargin;
+                ? 0.014 : (unverifiedIntroShift ? 0.055 : (matchingDurBigShift ? 0.080 : 0.032));
+            accept = gainOverZero > requiredMargin && !matchingDurBigShift;
         }
 
         if (!accept) {
@@ -725,7 +725,10 @@ final class LyricAligner {
             bonus += peak * Math.exp(-0.5 * diff * diff);
         } else if (audioDurMs > 0 && lrcDurMs > 0) {
             int durDiff = audioDurMs - lrcDurMs;
-            if (durDiff > 10_000 && offsetMs < -3000) {
+            if (Math.abs(durDiff) <= 3500) {
+                double dev = Math.abs(offsetMs) / 1000.0;
+                bonus -= 0.08 * dev * dev;
+            } else if (durDiff > 10_000 && offsetMs < -3000) {
                 bonus -= 0.08;
             }
         }
@@ -783,8 +786,8 @@ final class LyricAligner {
         int nv = vocalIndices.size();
         if (nv < 3 || features.numFrames <= 0 || features.durationMs <= 0) return;
 
-        final int stepMs = 150;
-        final int halfStates = 24; // +/- 3600 ms local non-linear warp
+        final int stepMs = 40;
+        final int halfStates = 12; // +/- 480 ms local non-linear warp for line-onset snapping
         final int numStates = halfStates * 2 + 1;
         double[][] emit = new double[nv][numStates];
         double zeroTotal = 0.0;
@@ -811,7 +814,7 @@ final class LyricAligner {
                 double preContrast = hasGap && sMs > 120.0
                     ? inAct - features.meanActivityMs(Math.max(0.0, sMs - 650.0), Math.max(20.0, sMs - 80.0))
                     : 0.0;
-                double prior = 0.025 * (shift / 1000.0) * (shift / 1000.0);
+                double prior = 0.08 * (shift / 300.0) * (shift / 300.0);
                 emit[k][s] = 0.42 * inAct + 0.35 * onset + 0.30 * preContrast - prior;
             }
             zeroTotal += emit[k][halfStates];
