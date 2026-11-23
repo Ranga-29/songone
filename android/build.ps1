@@ -59,7 +59,10 @@ Copy-Item (Join-Path $root 'LICENSE') (Join-Path $assets 'LICENSE.txt')
 Copy-Item (Join-Path $PSScriptRoot 'notices') (Join-Path $assets 'notices') -Recurse
 Run-Native $Python @((Join-Path $PSScriptRoot 'package_downloader.py'),
     (Join-Path $root '.venv/android-downloader'), '--stage', $stage)
+Run-Native $Python @((Join-Path $PSScriptRoot 'package_onnx.py'),
+    (Join-Path $root '.venv/android-onnx'), '--stage', $stage)
 $chaquopy = Join-Path $stage 'chaquopy.jar'
+$onnxJar = Join-Path $stage 'onnxruntime.jar'
 $compiled = Join-Path $stage 'manifest.apk'
 $resources = Join-Path $stage 'resources.zip'
 $packer = Join-Path $PSScriptRoot 'pack_apk.py'
@@ -70,10 +73,10 @@ $sources = (Get-ChildItem (Join-Path $PSScriptRoot 'src') -Recurse -Filter '*.ja
 $java = Join-Path $Jdk 'bin/java.exe'
 
 Run-Native (Join-Path $Jdk 'bin/javac.exe') (@('--release', '8', '-encoding', 'UTF-8',
-    '-classpath', "$AndroidJar;$chaquopy", '-d', $classes) + $sources)
+    '-classpath', "$AndroidJar;$chaquopy;$onnxJar", '-d', $classes) + $sources)
 $classFiles = (Get-ChildItem $classes -Filter '*.class' -Recurse -File).FullName
 Run-Native $java (@('-cp', (Join-Path $BuildTools 'lib/d8.jar'), 'com.android.tools.r8.D8',
-    '--lib', $AndroidJar, '--min-api', '26', '--output', $dex, $chaquopy) + $classFiles)
+    '--lib', $AndroidJar, '--min-api', '26', '--output', $dex, $chaquopy, $onnxJar) + $classFiles)
 $aapt = Join-Path $BuildTools 'aapt2.exe'
 Run-Native $aapt @('compile', '--dir', (Join-Path $PSScriptRoot 'res'), '-o', $resources)
 Run-Native $aapt @('link', '-I', $AndroidJar,

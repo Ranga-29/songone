@@ -47,6 +47,7 @@ final class LyricAligner {
         final float[] onset;
         final double[] prefActivity;
         final double[] prefOnset;
+        volatile float[][] ctcLogProbs;
 
         VocalFeatures(int hopMs, int durationMs, float[] activity, float[] onset) {
             this.hopMs = hopMs;
@@ -107,7 +108,11 @@ final class LyricAligner {
             return new VocalFeatures(HOP_MS, 0, new float[0], new float[0]);
         }
         float[] centerBoost = computeStereoCenterBoost(decoded);
-        return extractFeatures(decoded.matching, decoded.durationMs(), centerBoost);
+        VocalFeatures vf = extractFeatures(decoded.matching, decoded.durationMs(), centerBoost);
+        if (CtcForcedAligner.isAvailable()) {
+            vf.ctcLogProbs = CtcForcedAligner.computeLogProbs(decoded, null);
+        }
+        return vf;
     }
 
     static VocalFeatures extractFeatures(float[] matching6k) {
@@ -1068,6 +1073,13 @@ final class LyricAligner {
             List<LyricsService.Line.Word> alignedWords = alignWordsInLine(
                 lineStart, lineEnd, tokens, features);
             out.add(new LyricsService.Line(lineStart, lineEnd, orig.text, alignedWords));
+        }
+        if (features.ctcLogProbs != null && CtcForcedAligner.isAvailable()) {
+            CtcForcedAligner.AlignedResult ctc = CtcForcedAligner.alignLyrics(
+                out, features.ctcLogProbs, features.durationMs);
+            if (ctc != null && ctc.lines != null && ctc.lines.size() == out.size()) {
+                return ctc.lines;
+            }
         }
         return out;
     }

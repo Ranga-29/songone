@@ -660,6 +660,9 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        Thread ctcWarmup = new Thread(() -> CtcForcedAligner.init(getApplicationContext()), "ctc-init");
+        ctcWarmup.setDaemon(true);
+        ctcWarmup.start();
         syncLog = new SyncLog(getFilesDir());
         lyricsDiagStore = new LyricsDiagStore(getFilesDir());
         lyricsDiagEntries = lyricsDiagStore.loadNewestFirst();
@@ -1859,6 +1862,7 @@ public final class MainActivity extends Activity {
         if (dec == null) return null;
         synchronized (active.vocalFeaturesLock) {
             if (active.vocalFeatures == null) {
+                CtcForcedAligner.init(getApplicationContext());
                 active.vocalFeatures = LyricAligner.extractFeatures(dec);
             }
             return active.vocalFeatures;
