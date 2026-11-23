@@ -6,6 +6,7 @@ public final class AdaptiveEchoCancellerTest {
     public static void main(String[] args) {
         testMultiTapRoomEchoCancellation6k();
         testDoubleTalkPreservesExternalAudio16k();
+        testEchoBufferIntegration6k();
         testDegenerateAndHardwareFallbackSafe();
         System.out.println("AdaptiveEchoCancellerTest passed");
     }
@@ -29,11 +30,11 @@ public final class AdaptiveEchoCancellerTest {
         float[] mic = new float[micLen];
         int d1 = 42;   // 7 ms
         int d2 = 240;  // 40 ms
-        int d3 = 552;  // 92 ms (well beyond the old 16 ms single-block FIR window)
+        int d3 = 552;  // 92 ms
         for (int i = 0; i < micLen; i++) {
-            float echo = 0.65f * ref[pre + i - d1]
-                + 0.35f * ref[pre + i - d2]
-                + 0.22f * ref[pre + i - d3];
+            float echo = 0.65f * ref[post + i - d1]
+                + 0.35f * ref[post + i - d2]
+                + 0.22f * ref[post + i - d3];
             mic[i] = echo;
         }
 
@@ -63,7 +64,7 @@ public final class AdaptiveEchoCancellerTest {
         for (int i = 0; i < micLen; i++) {
             external[i] = (float) (0.18 * Math.sin(2.0 * Math.PI * 660.0 * i / rate)
                 + 0.10 * Math.sin(2.0 * Math.PI * 990.0 * i / rate));
-            float echo = 0.50f * ref[pre + i - d1] + 0.25f * ref[pre + i - d2];
+            float echo = 0.50f * ref[post + i - d1] + 0.25f * ref[post + i - d2];
             float combined = Math.max(-0.98f, Math.min(0.98f, external[i] + echo));
             mic16[i] = (short) Math.round(combined * 32767f);
         }
@@ -82,6 +83,40 @@ public final class AdaptiveEchoCancellerTest {
         }
         double corr = dot / Math.sqrt(ePow * cPow + 1e-12);
         assertTrue(corr >= 0.78, "expected external 16 kHz foreground to survive double-talk AEC cleanly, corr=" + corr);
+    }
+
+    private static void testEchoBufferIntegration6k() {
+        int rate = Matcher.RATE;
+        SpeakerSync.EchoBuffer buf = new SpeakerSync.EchoBuffer();
+        int totalPlay = 6 * rate;
+        float[] played = new float[totalPlay];
+        Random rng = new Random(77L);
+        for (int i = 0; i < totalPlay; i++) {
+            played[i] = (float) (0.30 * Math.sin(2.0 * Math.PI * 310.0 * i / rate)
+                + 0.12 * (rng.nextFloat() * 2f - 1f));
+            buf.write(played[i]);
+        }
+        long ringEndNs = 10_000_000_000L;
+        buf.markBlock(ringEndNs);
+
+        // Simulate 45 ms acoustic delay (270 samples @ 6k) while nominal lagNs is 20 ms.
+        int acousticDelaySamples = 270; // 45 ms
+        int micLen = 3 * rate;
+        long micEndNs = ringEndNs - 100_000_000L;
+        int micEndInPlayed = totalPlay - 1 - (int) Math.round(100_000_000.0 * rate / 1e9);
+        float[] mic = new float[micLen];
+        for (int i = 0; i < micLen; i++) {
+            int pIdx = micEndInPlayed - (micLen - 1 - i) - acousticDelaySamples;
+            mic[i] = 0.70f * played[pIdx];
+        }
+        float[] aligned = buf.extractAligned(
+            micEndNs, micLen, 20_000_000L,
+            AdaptiveEchoCanceller.PRE_SAMPLES_6K, AdaptiveEchoCanceller.POST_SAMPLES_6K);
+        assertTrue(aligned != null, "EchoBuffer.extractAligned should return non-null");
+        AdaptiveEchoCanceller.Result res = AdaptiveEchoCanceller.cancel6k(
+            mic, aligned, AdaptiveEchoCanceller.PRE_SAMPLES_6K, AdaptiveEchoCanceller.POST_SAMPLES_6K);
+        assertTrue(res.active && res.erleDb >= 7.0,
+            "expected end-to-end EchoBuffer + PBFDAF cancellation with 20ms fallback lag, erle=" + res.erleDb);
     }
 
     private static void testDegenerateAndHardwareFallbackSafe() {

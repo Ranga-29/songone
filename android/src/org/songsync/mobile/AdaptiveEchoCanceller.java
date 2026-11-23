@@ -10,10 +10,13 @@ import java.util.Arrays;
  * NLMS filter (PBFDAF) capable of tracking ~120-170 ms room impulse tails.
  */
 final class AdaptiveEchoCanceller {
-    static final int PRE_SAMPLES_6K = 640;   // ~107 ms past tail margin @ 6 kHz
-    static final int POST_SAMPLES_6K = 220;  // ~37 ms negative lag margin @ 6 kHz
-    static final int PRE_SAMPLES_16K = 1600; // ~100 ms past tail margin @ 16 kHz
-    static final int POST_SAMPLES_16K = 512; // ~32 ms negative lag margin @ 16 kHz
+    // Matches SpeakerSync.EchoBuffer.extractFromRing convention:
+    // alignedPlayed has [0 .. postSamples-1] before mic[0] (causal speaker delay + room tail),
+    // [postSamples .. postSamples+N-1] aligned to nominal lag 0, and preSamples after mic[N-1].
+    static final int PRE_SAMPLES_6K = 180;   // ~30 ms negative lag margin @ 6 kHz
+    static final int POST_SAMPLES_6K = 680;  // ~113 ms causal reverb tail margin @ 6 kHz
+    static final int PRE_SAMPLES_16K = 480;  // ~30 ms negative lag margin @ 16 kHz
+    static final int POST_SAMPLES_16K = 1800; // ~112.5 ms causal reverb tail margin @ 16 kHz
 
     private static final int BLOCK_6K = 256;
     private static final int PARTITIONS_6K = 4;  // 1024 taps (~171 ms)
@@ -113,7 +116,7 @@ final class AdaptiveEchoCanceller {
             || (blockSize & (blockSize - 1)) != 0 || partitions < 1) {
             return new Result(false, mic, 0.0);
         }
-        int requiredMin = mic.length + Math.max(0, preSamples);
+        int requiredMin = mic.length + Math.max(0, postSamples);
         if (alignedPlayed.length < requiredMin) {
             return new Result(false, mic, 0.0);
         }
@@ -124,7 +127,7 @@ final class AdaptiveEchoCanceller {
         for (int i = 0; i < n; i++) {
             double m = mic[i];
             micPower += m * m;
-            int rIdx = preSamples + i;
+            int rIdx = postSamples + i;
             if (rIdx >= 0 && rIdx < alignedPlayed.length) {
                 double r = alignedPlayed[rIdx];
                 refPower += r * r;
@@ -136,7 +139,8 @@ final class AdaptiveEchoCanceller {
 
         int fftSize = blockSize * 2;
         int freqBins = fftSize / 2 + 1;
-        int refShift = preSamples + postSamples;
+        int negMargin = Math.min(Math.max(0, preSamples), blockSize / 2);
+        int refShift = postSamples + negMargin;
 
         double[][] wRe = new double[partitions][freqBins];
         double[][] wIm = new double[partitions][freqBins];
