@@ -26,3 +26,4 @@ music/
 *.alac
 
 song-sync-log*
+logs/

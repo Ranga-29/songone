@@ -659,7 +659,8 @@ final class LyricAligner {
                 && Math.abs(audioDurMs - lrcDurMs) <= 3500
                 && shazamHintAudioShiftMs == null
                 && Math.abs(bestOffset) > 1500;
-            boolean unverifiedIntroShift = shazamHintAudioShiftMs == null && bestOffset > 4000;
+            boolean unverifiedIntroShift = shazamHintAudioShiftMs == null && bestOffset > 4000
+                && gainOverZero < 0.14;
             double requiredMargin = hintMatches
                 ? 0.014 : (unverifiedIntroShift ? 0.055 : (matchingDurBigShift ? 0.042 : 0.032));
             accept = gainOverZero > requiredMargin;

@@ -2485,7 +2485,9 @@ public final class MainActivity extends Activity {
         if (isBackward) {
             lyricBackwardJumps++;
             lastLyricBackwardDesc = lastLoggedLyricIdx + "->" + idx
-                + " (" + (effectivePosMs - lastLoggedLyricEffPosMs) + "ms)";
+                + (lastLoggedLyricEffPosMs != Integer.MIN_VALUE
+                    ? " (" + (effectivePosMs - lastLoggedLyricEffPosMs) + "ms)"
+                    : "");
             recordLyricsDiagEntry(active, activePlayer, lyrics);
         }
         if (!reqChanged && !isBackward
@@ -3106,11 +3108,6 @@ public final class MainActivity extends Activity {
     }
 
     private void startNextSongAutoScan(String statusMessage) {
-        // Clear stale in-memory cache so auto-scan after sync loss does not immediately
-        // re-lock the track that just failed to sync.
-        cachedDownloadedTrack = null;
-        cachedDownloadedFile = null;
-        cachedMatcher = null;
         switchToRecognizedTrack(null, 0L, statusMessage);
     }
 
@@ -5622,9 +5619,9 @@ public final class MainActivity extends Activity {
                 active.awaitingResync = false;
                 active.matching = true;
                 active.sourcePaused = false;
-                if (!quiet && (!aecActive || aecErleDb < 4.0 || residualRms >= 0.0005)) {
+                if (!quiet && speakerHoldScore < 0.30 && (!aecActive || aecErleDb < 4.0 || residualRms >= 0.0005)) {
                     if (active.unmatchedMusicStartNs == 0L) active.unmatchedMusicStartNs = end;
-                } else if (aecActive && aecErleDb >= 4.0 && residualRms < 0.00045) {
+                } else if (speakerHoldScore >= 0.34 || (aecActive && aecErleDb >= 4.0 && residualRms < 0.00045)) {
                     active.unmatchedMusicStartNs = 0L;
                 }
                 active.consecutiveMisses = 0;
@@ -5664,7 +5661,7 @@ public final class MainActivity extends Activity {
                     lastIdentityCheckAtMs = maybeTriggerBackgroundIdentityCheck(
                         active, window, fast, audibleUnmatchedMusic,
                         msSinceReal, msUnmatchedMusic, lastIdentityCheckAtMs);
-                    if (!active.autoScanTriggered && active.consecutiveMisses >= 3
+                    if (!active.autoScanTriggered && active.consecutiveMisses >= 6
                         && PlaybackTiming.shouldAutoScanNextSong(msSinceReal, msUnmatchedMusic, msQuietSinceReal, fast, shortTrack)) {
                         active.autoScanTriggered = true;
                         active.captureActive = false;
@@ -5756,6 +5753,32 @@ public final class MainActivity extends Activity {
                 active.continuousQuietStartNs = 0L;
                 active.weakMusicStartNs = 0L;
                 active.identityTracker.onLocalMatch(System.currentTimeMillis());
+                if (last == null && !active.hasPreVerifiedIntroShift
+                    && Double.isFinite(active.shazamOffsetSec) && active.shazamOffsetSec >= 0.0
+                    && active.shazamClipStartNs > 0L) {
+                    double shazamAtEndMs = active.shazamOffsetSec * 1000.0
+                        + (end - active.shazamClipStartNs) / 1_000_000.0;
+                    int introShift = (int) Math.round(shazamAtEndMs - observation.millisecondsAt(end));
+                    if (Math.abs(introShift) >= 1500 && Math.abs(introShift) <= 45_000) {
+                        active.preVerifiedIntroShiftMs = introShift;
+                        active.hasPreVerifiedIntroShift = true;
+                        final LyricsService.Lyrics rawForRealign = rawFetchedLyrics;
+                        if (rawForRealign != null && !rawForRealign.instrumental) {
+                            Thread realignThread = new Thread(() -> {
+                                if (session != active) return;
+                                LyricsService.Lyrics realigned = alignLyricsIfAudioReady(active, rawForRealign);
+                                ui.post(() -> {
+                                    if (session == active && rawFetchedLyrics == rawForRealign && realigned != null) {
+                                        activeLyrics = realigned;
+                                        if (lyricsVisible) renderLyricsNow();
+                                    }
+                                });
+                            }, "songsync-lyrics-realign");
+                            realignThread.setDaemon(true);
+                            realignThread.start();
+                        }
+                    }
+                }
                 outcome = "matched";
                 active.lastCheckOutcome = outcome;
                 Double obsErr = null;
