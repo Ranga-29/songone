@@ -9,7 +9,6 @@ public final class LyricAlignerTest {
     public static void main(String[] args) {
         testRecoversSubFiveSecondOffsetFromVocalEnvelope();
         testRecoversLargeIntroOffsetAndTempoSkew();
-        testSpeedBasedWordAlignmentTracksAsymmetricVocalBursts();
         testSelectsBestMatchingAlternateFromAudio();
         testPlainLyricsSkipInstrumentalGapAndPreserveTamilTokens();
         testRespectsStrongAcousticIntroHintOverSkitIntroNoise();
@@ -76,8 +75,8 @@ public final class LyricAlignerTest {
             "sub-5s offset must be recovered accurately, got " + aligned.alignedShiftMs);
         assertTrue(Math.abs(aligned.synced.get(0).timeMs - (4000 + shiftMs)) <= 240,
             "first line snapped near actual vocal entry, got " + aligned.synced.get(0).timeMs);
-        assertTrue(!aligned.synced.get(0).words.isEmpty(),
-            "word-level timings should be generated");
+        assertTrue(aligned.synced.get(0).words.isEmpty(),
+            "line-timed LRC should not fabricate synthetic word timings");
     }
 
     private static void testRecoversLargeIntroOffsetAndTempoSkew() {
@@ -106,36 +105,6 @@ public final class LyricAlignerTest {
         int lastExpected = spans[lrcTimes.length - 1][0];
         assertTrue(Math.abs(lastAligned - lastExpected) <= 350,
             "last line should track MV intro + tempo skew, expected=" + lastExpected + " actual=" + lastAligned);
-    }
-
-    private static void testSpeedBasedWordAlignmentTracksAsymmetricVocalBursts() {
-        // Single line at 2000..6200ms where word 1 ("Wait") is brief (2000..2350),
-        // followed by a pause, then word 2 ("now") at 3600..4100, and word 3 ("sing") at 4300..5900.
-        int[][] spans = {
-            {2000, 2360},
-            {3600, 4120},
-            {4300, 5950},
-            {7500, 9500},
-            {11000, 13000},
-        };
-        float[] audio = synthSong(15000, spans, 0.01);
-        LyricAligner.VocalFeatures feat = LyricAligner.extractFeatures(audio);
-        LyricsService.Lyrics lrc = new LyricsService.Lyrics(
-            "Pace", "Artist", 15, false,
-            LyricsService.parseLrc(
-                "[00:02.00]Wait now sing\n"
-                    + "[00:07.50]Second verse phrase\n"
-                    + "[00:11.00]Third verse phrase\n"),
-            "", "lrclib");
-
-        LyricsService.Lyrics aligned = LyricAligner.align(lrc, feat, null);
-        List<LyricsService.Line.Word> words = aligned.synced.get(0).words;
-        assertEqual(3, words.size(), "three words aligned");
-        // Word 2 ("now") should jump across the 2360..3600 pause rather than starting at uniform ~3400 or earlier.
-        assertTrue(words.get(1).timeMs >= 2900 && words.get(1).timeMs <= 3900,
-            "second word should adapt to pause before burst at 3600ms, got " + words.get(1).timeMs);
-        assertTrue(words.get(2).endMs >= 5200,
-            "held final word should cover sustained vocal tail, got " + words.get(2).endMs);
     }
 
     private static void testSelectsBestMatchingAlternateFromAudio() {
@@ -187,7 +156,7 @@ public final class LyricAlignerTest {
         assertEqual(4, aligned.synced.size(), "four lines kept");
         assertTrue(aligned.synced.get(2).timeMs >= 11500,
             "third line should land after the instrumental gap (~13s), got " + aligned.synced.get(2).timeMs);
-        assertEqual(2, aligned.synced.get(0).words.size(), "Tamil words tokenized cleanly");
+        assertTrue(aligned.synced.get(0).words.isEmpty(), "plain lyrics should not fabricate synthetic word timings");
     }
 
     private static void testRespectsStrongAcousticIntroHintOverSkitIntroNoise() {

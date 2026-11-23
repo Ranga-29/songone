@@ -47,7 +47,6 @@ final class LyricAligner {
         final float[] onset;
         final double[] prefActivity;
         final double[] prefOnset;
-        volatile float[][] ctcLogProbs;
 
         VocalFeatures(int hopMs, int durationMs, float[] activity, float[] onset) {
             this.hopMs = hopMs;
@@ -108,11 +107,7 @@ final class LyricAligner {
             return new VocalFeatures(HOP_MS, 0, new float[0], new float[0]);
         }
         float[] centerBoost = computeStereoCenterBoost(decoded);
-        VocalFeatures vf = extractFeatures(decoded.matching, decoded.durationMs(), centerBoost);
-        if (CtcForcedAligner.isAvailable()) {
-            vf.ctcLogProbs = CtcForcedAligner.computeLogProbs(decoded, null);
-        }
-        return vf;
+        return extractFeatures(decoded.matching, decoded.durationMs(), centerBoost);
     }
 
     static VocalFeatures extractFeatures(float[] matching6k) {
@@ -1070,16 +1065,8 @@ final class LyricAligner {
             List<WordToken> tokens = tokenizeLine(orig.text);
             int lineEnd = estimateLineEndMs(
                 lineStart, nomEndMs[i], nextStart, tokens, features);
-            List<LyricsService.Line.Word> alignedWords = alignWordsInLine(
-                lineStart, lineEnd, tokens, features);
-            out.add(new LyricsService.Line(lineStart, lineEnd, orig.text, alignedWords));
-        }
-        if (features.ctcLogProbs != null && CtcForcedAligner.isAvailable()) {
-            CtcForcedAligner.AlignedResult ctc = CtcForcedAligner.alignLyrics(
-                out, features.ctcLogProbs, features.durationMs);
-            if (ctc != null && ctc.lines != null && ctc.lines.size() == out.size()) {
-                return ctc.lines;
-            }
+            out.add(new LyricsService.Line(
+                lineStart, lineEnd, orig.text, Collections.<LyricsService.Line.Word>emptyList()));
         }
         return out;
     }
@@ -1125,182 +1112,6 @@ final class LyricAligner {
             }
         }
         return Math.max(lineStartMs + minDur, Math.min(hardMax, targetF * HOP_MS));
-    }
-
-    private static List<LyricsService.Line.Word> alignWordsInLine(
-        int lineStartMs,
-        int lineEndMs,
-        List<WordToken> tokens,
-        VocalFeatures features
-    ) {
-        if (tokens.isEmpty()) return Collections.emptyList();
-        int kCount = tokens.size();
-        int spanMs = Math.max(120, lineEndMs - lineStartMs);
-        int startFrame = features.frameForMs(lineStartMs);
-        int totalFrames = Math.max(kCount * 2, (int) Math.round((double) spanMs / HOP_MS));
-        if (startFrame + totalFrames > features.numFrames) {
-            totalFrames = Math.max(kCount * 2, features.numFrames - startFrame);
-        }
-
-        double totalWeight = 0.0;
-        for (WordToken t : tokens) totalWeight += t.weight;
-        if (totalWeight <= 0.0) totalWeight = kCount;
-
-        if (kCount == 1) {
-            WordToken only = tokens.get(0);
-            int endMs = Math.max(lineStartMs + 100, lineEndMs);
-            return Collections.singletonList(
-                new LyricsService.Line.Word(lineStartMs, endMs, only.startChar, only.endChar));
-        }
-
-        // If line is super fast relative to frame resolution, fall back to weight-proportional splits.
-        if (totalFrames < kCount * 3 || totalFrames > 600) {
-            return proportionalWords(lineStartMs, spanMs, tokens, totalWeight);
-        }
-
-        double[] nomDur = new double[kCount];
-        int[] minDur = new int[kCount];
-        int[] maxDur = new int[kCount];
-        int sumMin = 0;
-        int sumMax = 0;
-        for (int k = 0; k < kCount; k++) {
-            nomDur[k] = Math.max(2.0, totalFrames * (tokens.get(k).weight / totalWeight));
-            minDur[k] = Math.max(2, (int) Math.floor(0.42 * nomDur[k]));
-            maxDur[k] = Math.max(minDur[k] + 2, (int) Math.ceil(2.35 * nomDur[k]));
-            sumMin += minDur[k];
-            sumMax += maxDur[k];
-        }
-        if (sumMin > totalFrames) {
-            for (int k = 0; k < kCount; k++) minDur[k] = 2;
-        }
-        if (sumMax < totalFrames) {
-            int extra = totalFrames - sumMax + kCount;
-            for (int k = 0; k < kCount; k++) maxDur[k] += extra;
-        }
-
-        // dp[k][f] = best score placing end of word k at relative frame f (0..totalFrames).
-        double[][] dp = new double[kCount][totalFrames + 1];
-        int[][] back = new int[kCount][totalFrames + 1];
-        for (int k = 0; k < kCount; k++) {
-            Arrays.fill(dp[k], Double.NEGATIVE_INFINITY);
-        }
-
-        // First word starts at relative frame 0.
-        for (int b = minDur[0]; b <= Math.min(totalFrames, maxDur[0]); b++) {
-            double spdRatio = Math.log(b / nomDur[0]);
-            double voc = features.meanActivityFrames(startFrame, startFrame + b);
-            dp[0][b] = 0.40 * voc - 0.70 * spdRatio * spdRatio;
-            back[0][b] = 0;
-        }
-
-        for (int k = 1; k < kCount; k++) {
-            int remMin = 0;
-            for (int r = k + 1; r < kCount; r++) remMin += minDur[r];
-            int maxB = totalFrames - remMin;
-            for (int b = minDur[k]; b <= maxB; b++) {
-                int aLo = Math.max(k * 2, b - maxDur[k]);
-                int aHi = b - minDur[k];
-                double bestVal = Double.NEGATIVE_INFINITY;
-                int bestA = -1;
-                for (int a = aLo; a <= aHi; a++) {
-                    double prev = dp[k - 1][a];
-                    if (!Double.isFinite(prev)) continue;
-                    int dur = b - a;
-                    int absA = startFrame + a;
-                    int absB = startFrame + b;
-                    double spdRatio = Math.log(dur / nomDur[k]);
-                    double onset = features.maxOnsetFrames(absA - 1, absA + 1);
-                    double dip = Math.max(0.0,
-                        features.meanActivityFrames(absA, absA + 2)
-                            - features.meanActivityFrames(absA - 2, absA));
-                    double voc = features.meanActivityFrames(absA, absB);
-                    double score = prev + 0.55 * onset + 0.22 * dip + 0.40 * voc
-                        - 0.70 * spdRatio * spdRatio;
-                    if (score > bestVal) {
-                        bestVal = score;
-                        bestA = a;
-                    }
-                }
-                if (bestA >= 0) {
-                    dp[k][b] = bestVal;
-                    back[k][b] = bestA;
-                }
-            }
-        }
-
-        // Allow final word to finish slightly earlier if vocal energy drops before lineEndMs.
-        int minFinalB = Math.max(kCount * 2, (int) Math.round(totalFrames * 0.58));
-        int bestFinalB = -1;
-        double bestFinalScore = Double.NEGATIVE_INFINITY;
-        for (int b = minFinalB; b <= totalFrames; b++) {
-            if (!Double.isFinite(dp[kCount - 1][b])) continue;
-            // Small preference for using available vocal span unless trailing frames are silent.
-            double tailPenalty = 0.0;
-            if (b < totalFrames) {
-                double tailAct = features.meanActivityFrames(startFrame + b, startFrame + totalFrames);
-                tailPenalty = 0.25 * tailAct * ((totalFrames - b) / (double) Math.max(1, totalFrames));
-            }
-            double s = dp[kCount - 1][b] - tailPenalty;
-            if (s > bestFinalScore) {
-                bestFinalScore = s;
-                bestFinalB = b;
-            }
-        }
-
-        if (bestFinalB < 0) {
-            return proportionalWords(lineStartMs, spanMs, tokens, totalWeight);
-        }
-
-        int[] boundaries = new int[kCount + 1];
-        boundaries[kCount] = bestFinalB;
-        for (int k = kCount - 1; k >= 0; k--) {
-            boundaries[k] = back[k][boundaries[k + 1]];
-        }
-
-        List<LyricsService.Line.Word> words = new ArrayList<>(kCount);
-        for (int k = 0; k < kCount; k++) {
-            WordToken t = tokens.get(k);
-            int bf = boundaries[k];
-            int ef = boundaries[k + 1];
-            int absStart = startFrame + bf;
-            int absEnd = startFrame + ef;
-            if (ef - bf > 6) {
-                int minEnd = absStart + Math.max(4, (ef - bf) / 4);
-                int trimmedEnd = absEnd;
-                for (int f = absEnd - 1; f >= minEnd; f--) {
-                    if (features.meanActivityFrames(Math.max(absStart, f - 2), f + 1) >= 0.22) {
-                        trimmedEnd = Math.min(absEnd, f + 2);
-                        break;
-                    }
-                    trimmedEnd = f;
-                }
-                if (trimmedEnd > minEnd && trimmedEnd < absEnd - 3) {
-                    ef = trimmedEnd - startFrame;
-                }
-            }
-            int ws = lineStartMs + bf * HOP_MS;
-            int we = lineStartMs + ef * HOP_MS;
-            if (k == 0) ws = lineStartMs;
-            if (we <= ws) we = ws + 20;
-            words.add(new LyricsService.Line.Word(ws, we, t.startChar, t.endChar));
-        }
-        return words;
-    }
-
-    private static List<LyricsService.Line.Word> proportionalWords(
-        int lineStartMs, int spanMs, List<WordToken> tokens, double totalWeight
-    ) {
-        List<LyricsService.Line.Word> words = new ArrayList<>(tokens.size());
-        double acc = 0.0;
-        for (int k = 0; k < tokens.size(); k++) {
-            WordToken t = tokens.get(k);
-            int ws = lineStartMs + (int) Math.round(spanMs * (acc / totalWeight));
-            acc += t.weight;
-            int we = lineStartMs + (int) Math.round(spanMs * (acc / totalWeight));
-            if (we <= ws) we = ws + 20;
-            words.add(new LyricsService.Line.Word(ws, we, t.startChar, t.endChar));
-        }
-        return words;
     }
 
     private static LyricsService.Lyrics alignPlainLyrics(

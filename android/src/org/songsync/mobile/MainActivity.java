@@ -660,9 +660,6 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        Thread ctcWarmup = new Thread(() -> CtcForcedAligner.init(getApplicationContext()), "ctc-init");
-        ctcWarmup.setDaemon(true);
-        ctcWarmup.start();
         syncLog = new SyncLog(getFilesDir());
         lyricsDiagStore = new LyricsDiagStore(getFilesDir());
         lyricsDiagEntries = lyricsDiagStore.loadNewestFirst();
@@ -1862,7 +1859,6 @@ public final class MainActivity extends Activity {
         if (dec == null) return null;
         synchronized (active.vocalFeaturesLock) {
             if (active.vocalFeatures == null) {
-                CtcForcedAligner.init(getApplicationContext());
                 active.vocalFeatures = LyricAligner.extractFeatures(dec);
             }
             return active.vocalFeatures;
@@ -2078,7 +2074,9 @@ public final class MainActivity extends Activity {
                 }
                 boolean playing = active == null || (!active.paused && !active.sourcePaused);
                 float rate = playing ? (started && activePlayer != null ? activePlayer.currentSpeed : 1f) : 0f;
-                lyricsCurrent.follow(idx < 0 || "♪".equals(lines.get(idx).text) ? null : lyrics.cueAt(idx), effectivePosMs, rate);
+                LyricCue cue = idx < 0 || "♪".equals(lines.get(idx).text) ? null : lyrics.cueAt(idx);
+                if (cue != null && !cue.wordTimed) cue = null;
+                lyricsCurrent.follow(cue, effectivePosMs, rate);
                 logLyricsSyncSample(active, activePlayer, lyrics, posMs, effectivePosMs, audioDurMs, idx);
             }
             return;

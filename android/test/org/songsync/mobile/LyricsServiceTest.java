@@ -226,11 +226,11 @@ public final class LyricsServiceTest {
         assertEqual("here", wordTimed.get(0).text.substring(w1.activeStart, w1.activeEnd),
                 "enhanced word timestamp highlights exact word");
         LyricsService.WordSpan wLineStart = wordLyrics.wordHighlightAt(1, 4000);
-        assertEqual("Players", wordTimed.get(1).text.substring(wLineStart.activeStart, wLineStart.activeEnd),
-                "line-timed LRC starts on first word");
+        assertTrue(wLineStart.activeStart == 0 && wLineStart.activeEnd == 0,
+                "line-timed LRC without word timestamps does not highlight individual words");
         LyricsService.WordSpan wLineLate = wordLyrics.wordHighlightAt(1, 5600);
-        assertTrue(wLineLate.activeStart > wLineStart.activeStart,
-                "line-timed LRC progresses across words smoothly over line duration");
+        assertTrue(wLineLate.activeStart == 0 && wLineLate.activeEnd == 0,
+                "line-timed LRC without word timestamps keeps highlight empty");
 
         LyricsService.Lyrics english = new LyricsService.Lyrics(
                 "Dreams", "Fleetwood Mac", 258, false,

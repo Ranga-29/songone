@@ -14,16 +14,13 @@ public final class LyricCueTest {
         require(cue.at(9000).fraction(9000) == 1);
         require(cue.at(2700).first == 0); // Seek back from the second word.
         require(new LyricCue(lines.get(1), 19800).at(15300).fraction(15300) == 0.5f);
+        LyricCue lineOnly = new LyricCue(lines.get(2), 25000);
+        require(!lineOnly.wordTimed && lineOnly.segments.isEmpty() && lineOnly.at(20500) == null);
         LyricCue hold = new LyricCue(LyricsService.parseLrc("[00:01]<00:01>நீ<00:09>").get(0), -1);
         require(hold.wordTimed && hold.at(5000).fraction(5000) == 0.5f);
-        // Short line before a long gap must finish at natural singing speed (~1.5s), not drag across 7s.
+        // Line-timed lyrics without explicit word timestamps should not synthesize word segments.
         LyricCue fallback = new LyricCue(new LyricsService.Line(1000, "One two"), 8000);
-        require(!fallback.wordTimed && fallback.at(1600).fraction(1600) > 0
-            && fallback.at(1600).fraction(1600) < 1 && fallback.at(2600).first > 0
-            && fallback.at(2600).fraction(2600) == 1f);
-        // Verse-ending line ("Who will dance on the floor in the round", 40 chars) finishes ~3.7s even before 7s pause.
-        LyricCue verseEnd = new LyricCue(new LyricsService.Line(46900, "Who will dance on the floor in the round"), 53870);
-        require(verseEnd.at(50650).first > 30 && verseEnd.at(50650).fraction(50650) == 1f);
+        require(!fallback.wordTimed && fallback.segments.isEmpty() && fallback.at(1600) == null);
         require("saravedi aayiram".equals(TamilReading.of("சரவெடி ஆயிரம்")));
         require(TamilReading.of("Already in Latin").isEmpty());
         System.out.println("Lyric sweep intervals, held words, seeks, repeated phrases, line timing and Tamil readings passed.");
