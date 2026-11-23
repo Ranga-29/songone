@@ -299,6 +299,46 @@ final class MultiHypothesisTracker {
             : matcher.locateLandmarksOnly(query6k);
         double bestChroma = 0.0;
 
+        // Probe freshest 3.0 s trailing slice first/alongside so sudden forward/backward seeks
+        // are not drowned out by 5 s of pre-seek audio in the same window.
+        int recentLen = 3 * Matcher.RATE;
+        if (query6k.length >= recentLen + 1500) {
+            int deltaOffset = query6k.length - recentLen;
+            float[] recent = Arrays.copyOfRange(query6k, deltaOffset, query6k.length);
+            Matcher.Hit recentHit = exhaustive
+                ? matcher.locate(recent)
+                : matcher.locateLandmarksOnly(recent);
+            if (recentHit != null && recentHit.start >= deltaOffset && recentHit.score >= (fast ? 0.30 : 0.33)) {
+                int adjStart = recentHit.start - deltaOffset;
+                if (Math.abs(adjStart - expectedLastSample) > (500.0 * Matcher.RATE) / 1000.0) {
+                    if (bestHit == null || recentHit.score > bestHit.score) {
+                        bestHit = new Matcher.Hit(adjStart, recentHit.score, recentHit.method);
+                    }
+                }
+            }
+            if (chroma != null && chroma.numFrames > 0) {
+                ChromaIndex rChroma = ChromaIndex.build(recent);
+                ChromaHit[] rHits = chroma.searchTopK(rChroma, 3, 0.62, 4 * Matcher.RATE);
+                for (ChromaHit ch : rHits) {
+                    int adjStart = ch.startSample - deltaOffset;
+                    if (adjStart >= 0 && Math.abs(adjStart - expectedLastSample) > (500.0 * Matcher.RATE) / 1000.0) {
+                        int lo = Math.max(0, ch.startSample - 2 * Matcher.RATE);
+                        int hi = ch.startSample + 2 * Matcher.RATE;
+                        Matcher.Hit narrowed = matcher.trackRange(
+                            recent, lo, hi, "chroma_seek", fast ? 0.24 : 0.27, 1.08);
+                        if (narrowed != null && narrowed.start >= deltaOffset) {
+                            double weighted = narrowed.score + 0.15 * ch.cosine;
+                            double bestWeighted = bestHit == null ? -1.0 : (bestHit.score + 0.15 * bestChroma);
+                            if (weighted > bestWeighted) {
+                                bestHit = new Matcher.Hit(narrowed.start - deltaOffset, narrowed.score, "chroma_seek");
+                                bestChroma = ch.cosine;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if (chroma != null && chroma.numFrames > 0) {
             ChromaIndex qChroma = ChromaIndex.build(query6k);
             ChromaHit[] cHits = chroma.searchTopK(qChroma, 4, 0.58, 4 * Matcher.RATE);
@@ -332,7 +372,7 @@ final class MultiHypothesisTracker {
 
         Hypothesis hyp = upsertLocked(bestHit.start, queryAtNs, bestHit.score, bestChroma, bestHit.method);
         boolean twoHitConfirm = hyp.consecutiveHits >= 2 && hyp.smoothedScore >= (fast ? 0.25 : 0.27);
-        boolean instantConsensus = bestHit.score >= (fast ? 0.38 : 0.42) && bestChroma >= 0.74;
+        boolean instantConsensus = bestHit.score >= (fast ? 0.34 : 0.38) && bestChroma >= 0.74;
         if (twoHitConfirm || instantConsensus) {
             return hyp;
         }
@@ -363,11 +403,13 @@ final class MultiHypothesisTracker {
             : null;
 
         // 1. Check around expected playback cursor first (echo or drifted current song).
+        // Require solid waveform lock (or strong dual waveform+chroma agreement) so repeating
+        // choruses or residual room bleed never indefinitely block Shazam identity checks.
         if (hasCurrentCursor && expectedSample6k >= 0) {
             double cScore = qChroma != null ? currentChroma.scoreAt(qChroma, expectedSample6k) : 0.0;
             Matcher.Hit nearHit = currentMatcher.trackWide(q6k, expectedSample6k, 3 * Matcher.RATE);
             double wScore = nearHit != null ? nearHit.score : 0.0;
-            if (wScore >= 0.26 || (cScore >= 0.78 && wScore >= 0.18)) {
+            if (wScore >= 0.34 || (cScore >= 0.86 && wScore >= 0.26)) {
                 return new LocalExplainResult(
                     LocalExplainKind.EXPLAINED_CURRENT_POSITION, expectedSample6k, wScore, cScore);
             }
@@ -375,13 +417,13 @@ final class MultiHypothesisTracker {
 
         // 2. Check anywhere inside current song (fast landmark lookup + chroma seek check).
         Matcher.Hit anywhereHit = currentMatcher.locateLandmarksOnly(q6k);
-        if (anywhereHit != null && anywhereHit.score >= 0.28) {
+        if (anywhereHit != null && anywhereHit.score >= 0.30) {
             double cScore = qChroma != null ? currentChroma.scoreAt(qChroma, anywhereHit.start) : 0.0;
             if (hasCurrentCursor && Math.abs(anywhereHit.start - expectedSample6k) <= (2500 * Matcher.RATE) / 1000) {
                 return new LocalExplainResult(
                     LocalExplainKind.EXPLAINED_CURRENT_POSITION, anywhereHit.start, anywhereHit.score, cScore);
             }
-            if (anywhereHit.score >= 0.34 || cScore >= 0.70) {
+            if (anywhereHit.score >= 0.34 || (anywhereHit.score >= 0.28 && cScore >= 0.80)) {
                 return new LocalExplainResult(
                     LocalExplainKind.EXPLAINED_CURRENT_SEEK, anywhereHit.start, anywhereHit.score, cScore);
             }
@@ -389,16 +431,16 @@ final class MultiHypothesisTracker {
 
         // 3. Check chroma top-2 peaks even if landmarks were partially masked by reverb/EQ.
         if (qChroma != null && currentChroma != null) {
-            ChromaHit[] cHits = currentChroma.searchTopK(qChroma, 2, 0.74, 4 * Matcher.RATE);
+            ChromaHit[] cHits = currentChroma.searchTopK(qChroma, 2, 0.78, 4 * Matcher.RATE);
             for (ChromaHit ch : cHits) {
                 Matcher.Hit narrowed = currentMatcher.trackRange(
                     q6k,
                     Math.max(0, ch.startSample - 2 * Matcher.RATE),
                     ch.startSample + 2 * Matcher.RATE,
                     "local_chroma_check",
-                    0.22,
+                    0.26,
                     1.08);
-                if (narrowed != null && narrowed.score >= 0.24) {
+                if (narrowed != null && narrowed.score >= 0.30) {
                     boolean nearCur = hasCurrentCursor
                         && Math.abs(narrowed.start - expectedSample6k) <= (2500 * Matcher.RATE) / 1000;
                     return new LocalExplainResult(

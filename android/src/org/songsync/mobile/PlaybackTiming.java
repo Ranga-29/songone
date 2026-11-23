@@ -594,8 +594,8 @@ final class PlaybackTiming {
         if (fastMode) {
             if (speakerOutput) {
                 return Math.abs(shiftFromLastMs) > 3000.0
-                    ? pendingAgeNs >= 300_000_000L
-                    : pendingAgeNs >= 550_000_000L;
+                    ? pendingAgeNs >= 220_000_000L
+                    : pendingAgeNs >= 450_000_000L;
             }
             if (Math.abs(shiftFromLastMs) > 3000.0) {
                 return pendingAgeNs >= 220_000_000L;

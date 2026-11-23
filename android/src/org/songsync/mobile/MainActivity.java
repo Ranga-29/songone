@@ -3106,6 +3106,11 @@ public final class MainActivity extends Activity {
     }
 
     private void startNextSongAutoScan(String statusMessage) {
+        // Clear stale in-memory cache so auto-scan after sync loss does not immediately
+        // re-lock the track that just failed to sync.
+        cachedDownloadedTrack = null;
+        cachedDownloadedFile = null;
+        cachedMatcher = null;
         switchToRecognizedTrack(null, 0L, statusMessage);
     }
 
@@ -5125,23 +5130,30 @@ public final class MainActivity extends Activity {
                 && SpeakerSync.isBuiltInSpeakerLabel(activePlayerForCheck.routedOutputDevice);
             boolean speakerLatencyKnown = speakerOutput
                 && (activePlayerForCheck.hasCalibratedOffset || "confirmed".equals(active.speakerProbeState));
+            boolean useFallbackSpeakerAec = speakerOutput
+                && !speakerLatencyKnown
+                && activePlayerForCheck.startedPlayingAtNs > 0L
+                && now - activePlayerForCheck.startedPlayingAtNs >= 400_000_000L;
+            boolean canRunSpeakerAec = speakerLatencyKnown || useFallbackSpeakerAec;
             boolean aecActive = false;
             double aecErleDb = 0.0;
             float[] trackInput = snap.tracking;
             float[] queryInput = snap.query;
             boolean queryEchoCancelled = false;
             long aecLagNs = speakerLatencyKnown
-                ? activePlayerForCheck.activeSpeakerOffsetMs * 1_000_000L : 0L;
+                ? activePlayerForCheck.activeSpeakerOffsetMs * 1_000_000L
+                : (useFallbackSpeakerAec ? 20_000_000L : 0L);
 
             if (!quiet && speakerOutput && !activePlayerForCheck.hasCalibratedOffset && last != null) {
                 runPassiveEchoProbe(active, activePlayerForCheck, matcher, snap.tracking, last, end, now);
                 speakerLatencyKnown = "confirmed".equals(active.speakerProbeState);
                 if (speakerLatencyKnown) {
+                    canRunSpeakerAec = true;
                     aecLagNs = activePlayerForCheck.activeSpeakerOffsetMs * 1_000_000L;
                 }
             }
 
-            if (!quiet && last != null && speakerLatencyKnown) {
+            if (!quiet && last != null && canRunSpeakerAec) {
                 AdaptiveEchoCanceller.Result res = cancelEcho6k(
                     active, snap.tracking, end, aecLagNs);
                 if (res.active) {
@@ -5334,7 +5346,7 @@ public final class MainActivity extends Activity {
                     }
 
                     if (hit == null) {
-                        if (speakerLatencyKnown && !queryEchoCancelled) {
+                        if (canRunSpeakerAec && !queryEchoCancelled) {
                             queryEchoCancelled = true;
                             AdaptiveEchoCanceller.Result qRes = cancelEcho6k(
                                 active, snap.query, end, aecLagNs);
@@ -5367,7 +5379,7 @@ public final class MainActivity extends Activity {
                             }
                         }
                         if (hit == null) {
-                            if (speakerLatencyKnown && !queryEchoCancelled) {
+                            if (canRunSpeakerAec && !queryEchoCancelled) {
                                 queryEchoCancelled = true;
                                 AdaptiveEchoCanceller.Result qRes = cancelEcho6k(
                                     active, snap.query, end, aecLagNs);
@@ -5496,7 +5508,7 @@ public final class MainActivity extends Activity {
                     if (active.speakerHoldStreak >= 1
                         && !quiet && (!aecActive || residualRms >= 0.0005)
                         && speakerHoldScore < 0.38) {
-                        if (speakerLatencyKnown && !queryEchoCancelled) {
+                        if (canRunSpeakerAec && !queryEchoCancelled) {
                             queryEchoCancelled = true;
                             AdaptiveEchoCanceller.Result qRes = cancelEcho6k(
                                 active, snap.query, end, aecLagNs);
@@ -5559,17 +5571,23 @@ public final class MainActivity extends Activity {
                             || "recent".equals(observation.method)
                             || "hint_range".equals(observation.method)
                             || "concert_tempo".equals(observation.method)));
-                double maxDirectShiftMs = fastSync ? 12000.0 : 3200.0;
+                double maxDirectShiftMs = fastSync ? 3_500.0 : 2_000.0;
                 double minDirectScore = fastSync ? 0.36 : 0.40;
+                boolean chromaSeekConsensus = "chroma_seek".equals(observation.method)
+                    && observation.score >= (fastSync ? 0.34 : 0.38);
+                if (Math.abs(shiftFromLast) > 10_000.0 && !"chroma_seek".equals(observation.method)) {
+                    forcePendingJumpConfirm = true;
+                }
                 boolean directLocalNudge = ("track".equals(observation.method) || "track_wide".equals(observation.method))
                     && !speakerOutput
                     && Math.abs(shiftFromLast) <= 400.0
                     && observation.score >= 0.34
                     && active.syncTracker.canApplyCorrection(end, shiftFromLast, fastSync);
-                boolean localHighConf = !forcePendingJumpConfirm && (directLocalNudge || (Math.abs(shiftFromLast) <= maxDirectShiftMs
-                    && fastDirectMethod
-                    && observation.score >= minDirectScore
-                    && active.syncTracker.canApplyCorrection(end, shiftFromLast, fastSync)));
+                boolean localHighConf = (chromaSeekConsensus && !forcePendingJumpConfirm)
+                    || (!forcePendingJumpConfirm && (directLocalNudge || (Math.abs(shiftFromLast) <= maxDirectShiftMs
+                        && fastDirectMethod
+                        && observation.score >= minDirectScore
+                        && active.syncTracker.canApplyCorrection(end, shiftFromLast, fastSync))));
                 if ((!resumeFromSourcePause || forcePendingJumpConfirm) && Math.abs(shiftFromLast) > 30.0) {
                     if (localHighConf && Math.abs(shiftFromLast) >= PlaybackTiming.SYNC_TOLERANCE_MS) {
                         fastLocalRecovery = true;
@@ -5918,10 +5936,15 @@ public final class MainActivity extends Activity {
             return;
         }
         final PcmPlayer playerSnap = pcmPlayer;
-        final boolean useSpeakerAec = started && playerSnap != null
-            && SpeakerSync.isBuiltInSpeakerLabel(playerSnap.routedOutputDevice)
+        final boolean speakerOutput = started && playerSnap != null
+            && SpeakerSync.isBuiltInSpeakerLabel(playerSnap.routedOutputDevice);
+        final boolean speakerLatencyKnown = speakerOutput
             && (playerSnap.hasCalibratedOffset || "confirmed".equals(active.speakerProbeState));
-        final long aecLagNs = useSpeakerAec ? playerSnap.activeSpeakerOffsetMs * 1_000_000L : 0L;
+        final boolean useSpeakerAec = speakerOutput
+            && (speakerLatencyKnown || playerSnap.startedPlayingAtNs > 0L);
+        final long aecLagNs = speakerLatencyKnown
+            ? playerSnap.activeSpeakerOffsetMs * 1_000_000L
+            : (useSpeakerAec ? 20_000_000L : 0L);
         final long clipStartNs = snap16.endNs - (long) (snap16.samples.length * 1_000_000_000.0 / OnlineFingerprint.RATE);
         final long seq = active.identityCheckSeq.incrementAndGet();
         final double noiseFloor = active.noiseFloorRms;
@@ -5953,7 +5976,10 @@ public final class MainActivity extends Activity {
                         : -1;
                     localExplain = MultiHypothesisTracker.evaluateLocalAudio(
                         mic16, localMatcher, ensureChromaIndex(active), expected6k, obsSnap != null);
-                    if (localExplain.kind == MultiHypothesisTracker.LocalExplainKind.EXPLAINED_CURRENT_POSITION) {
+                    boolean allowPositionVeto = active.syncTracker.state != PlaybackTiming.SyncState.NO_MATCH
+                        && (msUnmatchedHint < 8_000L || localExplain.waveformScore >= 0.36);
+                    if (localExplain.kind == MultiHypothesisTracker.LocalExplainKind.EXPLAINED_CURRENT_POSITION
+                        && allowPositionVeto) {
                         active.identityBackoffUntilMs = System.currentTimeMillis() + 3_500L;
                         if (devMode) {
                             devLogStructured("identity_local_veto", "INFO",
@@ -5964,7 +5990,8 @@ public final class MainActivity extends Activity {
                         return;
                     }
                     if (localExplain.kind == MultiHypothesisTracker.LocalExplainKind.EXPLAINED_CURRENT_SEEK
-                        && localExplain.waveformScore >= 0.30) {
+                        && (localExplain.waveformScore >= 0.34
+                            || (localExplain.waveformScore >= 0.28 && localExplain.chromaCosine >= 0.80))) {
                         active.localSeekHintSample = localExplain.seekSample;
                         active.localSeekHintAtNs = clipStartNs;
                         active.identityBackoffUntilMs = System.currentTimeMillis() + 2_000L;
