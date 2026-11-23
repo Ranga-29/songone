@@ -5524,7 +5524,7 @@ public final class MainActivity extends Activity {
                             queryAt,
                             expectedQuerySample,
                             fast,
-                            (active.speakerHoldStreak % 3) == 2);
+                            (active.speakerHoldStreak % 6) == 4);
                         if (promoted != null) {
                             int promSample = (int) Math.round(promoted.anchorSample);
                             Matcher.Hit seekHit = new Matcher.Hit(promSample, promoted.smoothedScore, promoted.method);

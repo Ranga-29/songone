@@ -159,7 +159,7 @@ final class AdaptiveEchoCanceller {
         float[] best = err2 <= err1 ? pass2 : pass1;
         double bestErr = Math.min(err1, err2);
         double erleDb = bestErr < 1e-12 ? 30.0 : 10.0 * Math.log10(micPower / bestErr);
-        if (!Double.isFinite(erleDb) || erleDb < 1.2 || bestErr >= micPower * 0.88) {
+        if (!Double.isFinite(erleDb) || erleDb < 0.35 || bestErr >= micPower * 0.96) {
             return new Result(false, mic, 0.0);
         }
         return new Result(true, best, erleDb);
@@ -306,7 +306,7 @@ final class AdaptiveEchoCanceller {
                 }
 
                 // Periodically enforce causal gradient constraint in time domain so taps [B..2B-1] stay 0.
-                if ((b & 3) == 3 || b == numBlocks - 1) {
+                if ((b & 7) == 7 || b == numBlocks - 1) {
                     System.arraycopy(wR, 0, tdRe, 0, freqBins);
                     System.arraycopy(wI, 0, tdIm, 0, freqBins);
                     mirrorHermitian(tdRe, tdIm, fftSize);

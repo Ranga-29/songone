@@ -294,72 +294,63 @@ final class MultiHypothesisTracker {
         if (matcher == null || query6k == null || query6k.length < CHROMA_FFT_SIZE) return null;
         pruneLocked(queryAtNs);
 
-        Matcher.Hit bestHit = exhaustive
-            ? matcher.locate(query6k)
-            : matcher.locateLandmarksOnly(query6k);
+        // Probe freshest 3.0 s trailing slice with fast landmarks (+ at most 1 top Chroma peak)
+        // so matchLoop stays under ~20 ms per check without stalling capture/tracking.
+        int recentLen = 3 * Matcher.RATE;
+        Matcher.Hit bestHit = null;
         double bestChroma = 0.0;
 
-        // Probe freshest 3.0 s trailing slice first/alongside so sudden forward/backward seeks
-        // are not drowned out by 5 s of pre-seek audio in the same window.
-        int recentLen = 3 * Matcher.RATE;
         if (query6k.length >= recentLen + 1500) {
             int deltaOffset = query6k.length - recentLen;
             float[] recent = Arrays.copyOfRange(query6k, deltaOffset, query6k.length);
-            Matcher.Hit recentHit = exhaustive
-                ? matcher.locate(recent)
-                : matcher.locateLandmarksOnly(recent);
+            Matcher.Hit recentHit = matcher.locateLandmarksOnly(recent);
             if (recentHit != null && recentHit.start >= deltaOffset && recentHit.score >= (fast ? 0.30 : 0.33)) {
                 int adjStart = recentHit.start - deltaOffset;
                 if (Math.abs(adjStart - expectedLastSample) > (500.0 * Matcher.RATE) / 1000.0) {
-                    if (bestHit == null || recentHit.score > bestHit.score) {
-                        bestHit = new Matcher.Hit(adjStart, recentHit.score, recentHit.method);
-                    }
+                    bestHit = new Matcher.Hit(adjStart, recentHit.score, recentHit.method);
                 }
             }
-            if (chroma != null && chroma.numFrames > 0) {
+            if (bestHit == null && chroma != null && chroma.numFrames > 0) {
                 ChromaIndex rChroma = ChromaIndex.build(recent);
-                ChromaHit[] rHits = chroma.searchTopK(rChroma, 3, 0.62, 4 * Matcher.RATE);
-                for (ChromaHit ch : rHits) {
+                ChromaHit[] rHits = chroma.searchTopK(rChroma, 1, 0.68, 4 * Matcher.RATE);
+                if (rHits.length > 0) {
+                    ChromaHit ch = rHits[0];
                     int adjStart = ch.startSample - deltaOffset;
                     if (adjStart >= 0 && Math.abs(adjStart - expectedLastSample) > (500.0 * Matcher.RATE) / 1000.0) {
-                        int lo = Math.max(0, ch.startSample - 2 * Matcher.RATE);
-                        int hi = ch.startSample + 2 * Matcher.RATE;
+                        int lo = Math.max(0, ch.startSample - (3 * Matcher.RATE) / 2);
+                        int hi = ch.startSample + (3 * Matcher.RATE) / 2;
                         Matcher.Hit narrowed = matcher.trackRange(
                             recent, lo, hi, "chroma_seek", fast ? 0.24 : 0.27, 1.08);
                         if (narrowed != null && narrowed.start >= deltaOffset) {
-                            double weighted = narrowed.score + 0.15 * ch.cosine;
-                            double bestWeighted = bestHit == null ? -1.0 : (bestHit.score + 0.15 * bestChroma);
-                            if (weighted > bestWeighted) {
-                                bestHit = new Matcher.Hit(narrowed.start - deltaOffset, narrowed.score, "chroma_seek");
-                                bestChroma = ch.cosine;
-                            }
+                            bestHit = new Matcher.Hit(narrowed.start - deltaOffset, narrowed.score, "chroma_seek");
+                            bestChroma = ch.cosine;
                         }
                     }
                 }
             }
         }
 
-        if (chroma != null && chroma.numFrames > 0) {
-            ChromaIndex qChroma = ChromaIndex.build(query6k);
-            ChromaHit[] cHits = chroma.searchTopK(qChroma, 4, 0.58, 4 * Matcher.RATE);
-            for (ChromaHit ch : cHits) {
-                if (bestHit == null || Math.abs(ch.startSample - expectedLastSample) > 500.0 * Matcher.RATE / 1000.0) {
-                    int lo = Math.max(0, ch.startSample - (5 * Matcher.RATE) / 2);
-                    int hi = ch.startSample + (5 * Matcher.RATE) / 2;
-                    Matcher.Hit narrowed = matcher.trackRange(
-                        query6k, lo, hi, "chroma_seek", fast ? 0.19 : 0.22, 1.08);
-                    if (narrowed != null) {
-                        double weighted = narrowed.score + 0.15 * ch.cosine;
-                        double bestWeighted = bestHit == null ? -1.0 : (bestHit.score + 0.15 * bestChroma);
-                        if (weighted > bestWeighted) {
+        if (bestHit == null) {
+            bestHit = exhaustive ? matcher.locate(query6k) : matcher.locateLandmarksOnly(query6k);
+            if (bestHit == null && chroma != null && chroma.numFrames > 0) {
+                ChromaIndex qChroma = ChromaIndex.build(query6k);
+                ChromaHit[] cHits = chroma.searchTopK(qChroma, 1, 0.66, 4 * Matcher.RATE);
+                if (cHits.length > 0) {
+                    ChromaHit ch = cHits[0];
+                    if (Math.abs(ch.startSample - expectedLastSample) > (500.0 * Matcher.RATE) / 1000.0) {
+                        int lo = Math.max(0, ch.startSample - (3 * Matcher.RATE) / 2);
+                        int hi = ch.startSample + (3 * Matcher.RATE) / 2;
+                        Matcher.Hit narrowed = matcher.trackRange(
+                            query6k, lo, hi, "chroma_seek", fast ? 0.22 : 0.25, 1.08);
+                        if (narrowed != null) {
                             bestHit = narrowed;
                             bestChroma = ch.cosine;
                         }
                     }
                 }
             }
-            if (bestHit != null && bestChroma == 0.0) {
-                bestChroma = chroma.scoreAt(qChroma, bestHit.start);
+            if (bestHit != null && bestChroma == 0.0 && chroma != null && chroma.numFrames > 0) {
+                bestChroma = chroma.scoreAt(ChromaIndex.build(query6k), bestHit.start);
             }
         }
 
