@@ -580,14 +580,19 @@ def ranked_videos(
         dur_score = 0
         if isinstance(duration, (int, float)) and duration > 0:
             if expected_duration_s >= 120:
-                if abs(duration - expected_duration_s) <= 15:
-                    dur_score = 5
-                elif duration < expected_duration_s * 0.80 or duration > expected_duration_s * 1.45:
-                    dur_score = -10
+                if abs(duration - expected_duration_s) <= 8:
+                    dur_score = 6
+                elif abs(duration - expected_duration_s) <= 15:
+                    dur_score = 4
+                elif duration < expected_duration_s * 0.80 or duration > expected_duration_s * 1.28:
+                    dur_score = -14
             elif duration < 95:
                 dur_score = -8
             elif duration < 130:
                 dur_score = -4
+        label_bonus = (3 if label_channel else 0) + (
+            3 if label_channel and (official_audio or lyric_video) else 0
+        )
         score = (
             4 * artist_channel
             + 3 * exact_credit
@@ -597,6 +602,7 @@ def ranked_videos(
             + 5 * official_audio
             + 2 * topic_channel
             + 2 * lyric_video
+            + label_bonus
             + 18 * is_clean
             - (3 if music_video and not official_audio else 0)
             - (4 if video_remaster and not official_audio else 0)
@@ -848,6 +854,7 @@ def fetch(
     verify_lock = threading.Lock()
     done_cond = threading.Condition(winner_lock)
     winner_event = threading.Event()
+    search_done = threading.Event()
     winner = {}
     rejected_candidates = []
     last_errors = []
@@ -947,6 +954,21 @@ def fetch(
         ):
             record_error("Skipping truncated or partial clip.")
             return "Skipping truncated or partial clip."
+        if (
+            not high_quality
+            and getattr(phase_state, "worker", None) == "direct"
+            and not search_done.is_set()
+        ):
+            cand_kind = classify_version_kind(
+                info.get("title") or "", channel, info.get("tags") or ()
+            )
+            if cand_kind in {"movie_version", "music_video"} or (
+                expected_duration_s >= 120
+                and isinstance(dur, (int, float))
+                and dur > expected_duration_s * 1.25
+            ):
+                record_error("Preferring studio/lyric audio over music video.")
+                return "Preferring studio/lyric audio over music video."
         if _language_penalty(set(video_title.split()), expected_langs) is None:
             record_error("Skipping mismatched language version.")
             return "Skipping mismatched language version."
@@ -1106,7 +1128,13 @@ def fetch(
                     direct_url = lookup() if lookup is not None else None
                 if still_running() and direct_url and CANONICAL_VIDEO.fullmatch(direct_url):
                     if not download(direct_url) and still_running():
-                        download(direct_url, force_retry=True)
+                        # If direct was deferred because it was a music video while search ran,
+                        # wait for search to finish before falling back to the music video.
+                        if not search_done.is_set():
+                            remaining_s = max(0.0, deadline_ref[0] - time.monotonic())
+                            search_done.wait(timeout=remaining_s)
+                        if still_running():
+                            download(direct_url, force_retry=True)
         finally:
             set_phase(None)
             with winner_lock:
@@ -1153,6 +1181,7 @@ def fetch(
                 if tried and still_running():
                     download(tried[0], force_retry=True)
         finally:
+            search_done.set()
             set_phase(None)
             with winner_lock:
                 remaining[0] -= 1

@@ -1101,3 +1101,84 @@ def test_ranked_videos_rejects_lofi_flip_and_short_fan_edits_by_duration(monkeyp
         expected_duration_s=284,
     )
     assert ranked == ["https://www.youtube.com/watch?v=_-pdljs3KJA"]
+
+
+def test_fetch_defers_direct_music_video_so_label_lyric_audio_wins(tmp_path, monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    target = tmp_path / "kadhale.audio"
+    quickjs = tmp_path / "qjs"
+    quickjs.write_bytes(b"")
+
+    entries = [
+        {
+            "id": "L8V3ylj4NUA",
+            "title": "Kadhale Kadhale Video Song | Indru Netru Naalai",
+            "channel": "Think Music India",
+            "duration": 295,
+        },
+        {
+            "id": "4HZN0XHfw88",
+            "title": "Kadhale Kadhale Song with Lyrics | Indru Netru Naalai",
+            "channel": "Think Music India",
+            "duration": 207,
+        },
+    ]
+
+    class FilteringYtdl:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def download(self, links):
+            link = links[0]
+            info = (
+                {
+                    "webpage_url": link,
+                    "title": "Kadhale Kadhale Video Song | Indru Netru Naalai",
+                    "channel": "Think Music India",
+                    "duration": 295,
+                    "tags": [],
+                }
+                if "L8V3ylj4NUA" in link
+                else {
+                    "webpage_url": link,
+                    "title": "Kadhale Kadhale Song with Lyrics | Indru Netru Naalai",
+                    "channel": "Think Music India",
+                    "duration": 207,
+                    "tags": [],
+                }
+            )
+            if self.opts["match_filter"](info, incomplete=False):
+                return
+            out = Path(self.opts["outtmpl"].replace("%(ext)s", "m4a"))
+            out.write_bytes(b"lyric-audio")
+
+    class _FakeState:
+        def isActive(self):
+            return True
+
+        def stage(self, _msg):
+            pass
+
+        def lookupVideo(self):
+            return None
+
+    monkeypatch.setattr(ed, "YoutubeDL", FilteringYtdl)
+    monkeypatch.setattr(ed, "_run_search", lambda _q, **_kw: entries)
+
+    raw = ed.fetch(
+        "https://www.youtube.com/watch?v=L8V3ylj4NUA",
+        'Kadhale Kadhale (From "Indru Netru Naalai")',
+        "Shankar Mahadevan & Padmalatha",
+        target,
+        quickjs,
+        _FakeState(),
+        expected_duration_s=207,
+    )
+    assert json.loads(raw) == {"video": "https://www.youtube.com/watch?v=4HZN0XHfw88"}
+    assert target.read_bytes() == b"lyric-audio"

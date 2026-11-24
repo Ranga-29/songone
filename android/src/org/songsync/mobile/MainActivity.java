@@ -3541,16 +3541,31 @@ public final class MainActivity extends Activity {
                             if (candDecoded.matching.length < MIN_RECORDING_SAMPLES) {
                                 return "reject:too_short";
                             }
-                            if (expectedDurationSec >= 120
-                                && candDecoded.durationMs() < expectedDurationSec * 580L
+                            LyricsService.Lyrics liveLrc = rawFetchedLyrics;
+                            int activeExpectedDur = liveLrc != null && liveLrc.durationSec > 0
+                                ? liveLrc.durationSec : expectedDurationSec;
+                            if (activeExpectedDur >= 120
+                                && candDecoded.durationMs() < activeExpectedDur * 580L
                                 && verifierRejections[0] < 3) {
                                 verifierRejections[0]++;
                                 String rej = link + " -> duration_too_short:" + (candDecoded.durationMs() / 1000)
-                                    + "s_vs_" + expectedDurationSec + "s";
+                                    + "s_vs_" + activeExpectedDur + "s";
                                 active.syncTracker.lastRejectionReason = rej;
                                 devLogStructured("candidate_rejected", "WARNING", rej, active,
                                     System.nanoTime(), null, 0.0, 0L, null);
                                 return "reject:duration_too_short";
+                            }
+                            if (activeExpectedDur >= 120
+                                && ("movie_version".equals(versionKind) || "music_video".equals(versionKind))
+                                && candDecoded.durationMs() > activeExpectedDur * 1250L
+                                && verifierRejections[0] < 2) {
+                                verifierRejections[0]++;
+                                String rej = link + " -> music_video_longer_than_studio:"
+                                    + (candDecoded.durationMs() / 1000) + "s_vs_" + activeExpectedDur + "s";
+                                active.syncTracker.lastRejectionReason = rej;
+                                devLogStructured("candidate_rejected", "WARNING", rej, active,
+                                    System.nanoTime(), null, 0.0, 0L, null);
+                                return "reject:music_video_longer_than_studio";
                             }
                             Matcher candMatcher = new Matcher(candDecoded.matching);
                             double rawAlignedHint = verOffsetHint;
