@@ -519,14 +519,31 @@ final class MultiHypothesisTracker {
         return created;
     }
 
+    private static final int[] CHROMA_BITREV = new int[CHROMA_FFT_SIZE];
+    private static final double[] CHROMA_COS = new double[CHROMA_FFT_SIZE / 2];
+    private static final double[] CHROMA_SIN = new double[CHROMA_FFT_SIZE / 2];
+
+    static {
+        for (int i = 0; i < CHROMA_FFT_SIZE; i++) {
+            int rev = 0;
+            int x = i;
+            for (int b = 0; b < 10; b++) {
+                rev = (rev << 1) | (x & 1);
+                x >>= 1;
+            }
+            CHROMA_BITREV[i] = rev;
+        }
+        for (int k = 0; k < CHROMA_FFT_SIZE / 2; k++) {
+            double ang = -2.0 * Math.PI * k / CHROMA_FFT_SIZE;
+            CHROMA_COS[k] = Math.cos(ang);
+            CHROMA_SIN[k] = Math.sin(ang);
+        }
+    }
+
     private static void fft1024(double[] re, double[] im) {
         int n = CHROMA_FFT_SIZE;
-        for (int i = 1, j = 0; i < n; i++) {
-            int bit = n >> 1;
-            for (; (j & bit) != 0; bit >>= 1) {
-                j ^= bit;
-            }
-            j ^= bit;
+        for (int i = 0; i < n; i++) {
+            int j = CHROMA_BITREV[i];
             if (i < j) {
                 double tr = re[i];
                 double ti = im[i];
@@ -537,25 +554,21 @@ final class MultiHypothesisTracker {
             }
         }
         for (int len = 2; len <= n; len <<= 1) {
-            double ang = -2.0 * Math.PI / len;
-            double wStepRe = Math.cos(ang);
-            double wStepIm = Math.sin(ang);
             int half = len >> 1;
+            int step = n / len;
             for (int i = 0; i < n; i += len) {
-                double wRe = 1.0;
-                double wIm = 0.0;
                 for (int j = 0; j < half; j++) {
                     int u = i + j;
                     int v = u + half;
+                    int tw = j * step;
+                    double wRe = CHROMA_COS[tw];
+                    double wIm = CHROMA_SIN[tw];
                     double tRe = re[v] * wRe - im[v] * wIm;
                     double tIm = re[v] * wIm + im[v] * wRe;
                     re[v] = re[u] - tRe;
                     im[v] = im[u] - tIm;
                     re[u] += tRe;
                     im[u] += tIm;
-                    double nextWRe = wRe * wStepRe - wIm * wStepIm;
-                    wIm = wRe * wStepIm + wIm * wStepRe;
-                    wRe = nextWRe;
                 }
             }
         }

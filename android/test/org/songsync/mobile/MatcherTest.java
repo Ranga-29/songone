@@ -61,6 +61,21 @@ public final class MatcherTest {
             throw new AssertionError("Concert tempo fallback failed on +3% live clip, got "
                 + (hit == null ? null : hit.start));
         }
+
+        // Also simulate a subtle +1.5% analog tape/remaster drift inside a local Chroma window.
+        float[] tapeDrift = new float[liveLen];
+        for (int i = 0; i < liveLen; i++) {
+            double srcPos = startSample + i * 1.015;
+            int idx = Math.min(studio.length - 2, (int) Math.floor(srcPos));
+            double frac = srcPos - idx;
+            tapeDrift[i] = (float) (studio[idx] + (studio[idx + 1] - studio[idx]) * frac);
+        }
+        Matcher.Hit localDriftHit = matcher.trackTempoWarpedRange(
+            tapeDrift, startSample - 3 * rate, startSample + 3 * rate, "chroma_tempo", 0.21);
+        if (localDriftHit == null || Math.abs(localDriftHit.start - startSample) > rate / 2) {
+            throw new AssertionError("Local tempo-warped fallback failed on +1.5% analog drift, got "
+                + (localDriftHit == null ? null : localDriftHit.start));
+        }
     }
 
     private static void testVersionVerificationAndRepeatedChorusV15() {

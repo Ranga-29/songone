@@ -443,10 +443,16 @@ final class Matcher {
         double[] coarseScores0 = correlateCoarsePhase(query, 0);
         double[] coarseScores1 = null;
         Hit coarseHit = null;
+        double maxCoarse0 = 0.0;
         if (coarseScores0 != null) {
-            coarseScores1 = correlateCoarsePhase(query, 1);
-            coarseHit = evaluateCoarseScores(
-                coarseScores0, coarseScores1, query.length, 0.22, 1.20, "fft");
+            for (double s : coarseScores0) {
+                if (s > maxCoarse0) maxCoarse0 = s;
+            }
+            if (maxCoarse0 >= 0.11) {
+                coarseScores1 = correlateCoarsePhase(query, 1);
+                coarseHit = evaluateCoarseScores(
+                    coarseScores0, coarseScores1, query.length, 0.22, 1.20, "fft");
+            }
         }
         if (coarseHit != null) {
             Hit refined = alignLocal(centered, energy, coarseHit.start, RATE / 2, "fft");
@@ -454,13 +460,13 @@ final class Matcher {
         }
 
         // Tier 3: Sub-excerpt fallback (4 quarter slices) when noise or cuts interrupt the clip.
-        if (query.length >= 6 * RATE) {
+        if (query.length >= 6 * RATE && maxCoarse0 >= 0.12) {
             Hit excerptHit = locateBySubExcerpts(query);
             if (excerptHit != null) return excerptHit;
         }
 
         // Tier 4: Low-volume / low-SNR distinct-peak FFT fallback (reuse coarse scores from Tier 2).
-        if (coarseScores0 != null) {
+        if (coarseScores0 != null && maxCoarse0 >= 0.11) {
             Hit lowVolCoarse = evaluateCoarseScores(
                 coarseScores0, coarseScores1, query.length, 0.15, 1.28, "fft_lowvol");
             if (lowVolCoarse != null) {
@@ -1103,8 +1109,8 @@ final class Matcher {
     }
 
     /**
-     * Live concert / DJ tempo tolerance fallback: when a live performance plays slightly faster
-     * or slower (+/-2..4%) than the studio master, probe short warped slices near expected/whole-track
+     * Live concert / analog tape / DJ tempo tolerance fallback: when playback runs slightly faster
+     * or slower (+/-1.5..5%) than the downloaded master, probe warped slices near expected/whole-track
      * and map the match end-sample back to unwarped query length.
      */
     Hit locateWithConcertTempoTolerance(float[] query, int expectedSample) {
@@ -1115,18 +1121,18 @@ final class Matcher {
             ? query
             : Arrays.copyOfRange(query, query.length - sliceLen, query.length);
         Hit best = null;
-        for (double liveTempo : new double[]{0.97, 1.03, 0.95, 1.05}) {
+        for (double liveTempo : new double[]{0.985, 1.015, 0.97, 1.03, 0.95, 1.05}) {
             float[] warped = resampleLinear(slice, 1.0 / liveTempo);
             if (warped.length < 2 * RATE || reference.length < warped.length) continue;
             Hit h = null;
             if (expectedSample >= 0) {
                 int center = Math.max(0, Math.min(reference.length - warped.length,
                     expectedSample + (query.length - sliceLen)));
-                h = trackRange(warped, center - 6 * RATE, center + 6 * RATE, "concert_tempo");
+                h = trackRange(warped, center - 6 * RATE, center + 6 * RATE, "concert_tempo", 0.25, 1.12);
             }
             if (h == null) {
                 Hit[] cands = locateCandidates(warped, 1, false);
-                if (cands.length > 0 && cands[0].score >= 0.34) {
+                if (cands.length > 0 && cands[0].score >= 0.28) {
                     h = new Hit(cands[0].start, cands[0].score, "concert_tempo");
                 }
             }
@@ -1134,6 +1140,31 @@ final class Matcher {
                 int endInRef = Math.min(reference.length, h.start + warped.length);
                 int equivalentStart = Math.max(0, endInRef - query.length);
                 best = new Hit(equivalentStart, h.score, "concert_tempo");
+            }
+        }
+        return best;
+    }
+
+    Hit trackTempoWarpedRange(
+        float[] query, int minSample, int maxSample, String method, double minScore
+    ) {
+        ensureIndex();
+        if (query == null || query.length < 2 * RATE || reference.length < 3 * RATE) return null;
+        int sliceLen = Math.min(query.length, 4 * RATE);
+        float[] slice = sliceLen == query.length
+            ? query
+            : Arrays.copyOfRange(query, query.length - sliceLen, query.length);
+        int adj = query.length - sliceLen;
+        Hit best = null;
+        for (double liveTempo : new double[]{0.985, 1.015, 0.97, 1.03}) {
+            float[] warped = resampleLinear(slice, 1.0 / liveTempo);
+            if (warped.length < 2 * RATE || reference.length < warped.length) continue;
+            Hit h = trackRange(warped, minSample + adj - 2 * RATE, maxSample + adj + 2 * RATE,
+                method, minScore, 1.10);
+            if (h != null && (best == null || h.score > best.score)) {
+                int endInRef = Math.min(reference.length, h.start + warped.length);
+                int equivalentStart = Math.max(0, endInRef - query.length);
+                best = new Hit(equivalentStart, h.score, method);
             }
         }
         return best;
@@ -1173,8 +1204,23 @@ final class Matcher {
                 int hintSample = (int) Math.round(shazamOffsetSec * RATE);
                 Hit nearA = trackRange(partA, hintSample - 12 * RATE, hintSample + 40 * RATE, "ver_a", 0.20, 1.15);
                 Hit nearB = trackRange(partB, hintSample + half - 12 * RATE, hintSample + half + 40 * RATE, "ver_b", 0.20, 1.15);
-                candsA = nearA != null ? new Hit[]{nearA} : locateCandidates(partA, 6, allowCoarseFallback);
-                candsB = nearB != null ? new Hit[]{nearB} : locateCandidates(partB, 6, allowCoarseFallback);
+                int maxHintDiff = (140 * RATE) / 1000;
+                if (nearA != null && nearB != null
+                    && Math.abs((nearB.start - nearA.start) - half) <= maxHintDiff) {
+                    candsA = new Hit[]{nearA};
+                    candsB = new Hit[]{nearB};
+                } else {
+                    candsA = locateCandidates(partA, 6, allowCoarseFallback);
+                    candsB = locateCandidates(partB, 6, allowCoarseFallback);
+                    if (nearA != null) {
+                        candsA = Arrays.copyOf(candsA, candsA.length + 1);
+                        candsA[candsA.length - 1] = nearA;
+                    }
+                    if (nearB != null) {
+                        candsB = Arrays.copyOf(candsB, candsB.length + 1);
+                        candsB[candsB.length - 1] = nearB;
+                    }
+                }
             } else {
                 candsA = locateCandidates(partA, 6, allowCoarseFallback);
                 candsB = locateCandidates(partB, 6, allowCoarseFallback);
@@ -1369,11 +1415,13 @@ final class Matcher {
 
         double[] scores0 = correlateCoarsePhase(query, 0);
         if (scores0 == null) return null;
-        double[] scores1 = correlateCoarsePhase(query, 1);
-        double maxCoarse = 0.0;
+        double maxCoarse0 = 0.0;
         for (int k = 0; k < scores0.length; k++) {
-            if (scores0[k] > maxCoarse) maxCoarse = scores0[k];
+            if (scores0[k] > maxCoarse0) maxCoarse0 = scores0[k];
         }
+        if (maxCoarse0 < 0.115) return null;
+        double[] scores1 = correlateCoarsePhase(query, 1);
+        double maxCoarse = maxCoarse0;
         if (scores1 != null) {
             for (int k = 1; k < scores1.length; k++) {
                 if (scores1[k] > maxCoarse) maxCoarse = scores1[k];
@@ -1511,8 +1559,109 @@ final class Matcher {
         }
     }
 
+    private static final class FftPlan {
+        final int n;
+        final int[] bitrev;
+        final double[] cos;
+        final double[] sin;
+
+        FftPlan(int n) {
+            this.n = n;
+            this.bitrev = new int[n];
+            int bits = Integer.numberOfTrailingZeros(n);
+            for (int i = 0; i < n; i++) {
+                int rev = 0;
+                int x = i;
+                for (int b = 0; b < bits; b++) {
+                    rev = (rev << 1) | (x & 1);
+                    x >>= 1;
+                }
+                bitrev[i] = rev;
+            }
+            int half = n >> 1;
+            this.cos = new double[half];
+            this.sin = new double[half];
+            for (int k = 0; k < half; k++) {
+                double ang = -2.0 * Math.PI * k / n;
+                cos[k] = Math.cos(ang);
+                sin[k] = Math.sin(ang);
+            }
+        }
+    }
+
+    private static final FftPlan[] FFT_PLANS = new FftPlan[21];
+
+    private static FftPlan fftPlanFor(int n) {
+        if (n < 2 || (n & (n - 1)) != 0) return null;
+        int shift = Integer.numberOfTrailingZeros(n);
+        if (shift >= FFT_PLANS.length) return null;
+        FftPlan existing = FFT_PLANS[shift];
+        if (existing != null) return existing;
+        synchronized (FFT_PLANS) {
+            if (FFT_PLANS[shift] == null) {
+                FFT_PLANS[shift] = new FftPlan(n);
+            }
+            return FFT_PLANS[shift];
+        }
+    }
+
     static void fft(float[] re, float[] im, boolean inverse) {
         int n = re.length;
+        FftPlan plan = fftPlanFor(n);
+        if (plan != null) {
+            int[] bitrev = plan.bitrev;
+            for (int i = 0; i < n; i++) {
+                int j = bitrev[i];
+                if (i < j) {
+                    float t = re[i];
+                    re[i] = re[j];
+                    re[j] = t;
+                    t = im[i];
+                    im[i] = im[j];
+                    im[j] = t;
+                }
+            }
+            double[] cos = plan.cos;
+            double[] sin = plan.sin;
+            for (int len = 2; len <= n; len <<= 1) {
+                int half = len >> 1;
+                int step = n / len;
+                if (inverse) {
+                    for (int start = 0; start < n; start += len) {
+                        for (int k = 0; k < half; k++) {
+                            int i = start + k;
+                            int j = i + half;
+                            int tw = k * step;
+                            double wRe = cos[tw];
+                            double wIm = -sin[tw];
+                            float x = (float) (re[j] * wRe - im[j] * wIm);
+                            float y = (float) (re[j] * wIm + im[j] * wRe);
+                            re[j] = re[i] - x;
+                            im[j] = im[i] - y;
+                            re[i] += x;
+                            im[i] += y;
+                        }
+                    }
+                } else {
+                    for (int start = 0; start < n; start += len) {
+                        for (int k = 0; k < half; k++) {
+                            int i = start + k;
+                            int j = i + half;
+                            int tw = k * step;
+                            double wRe = cos[tw];
+                            double wIm = sin[tw];
+                            float x = (float) (re[j] * wRe - im[j] * wIm);
+                            float y = (float) (re[j] * wIm + im[j] * wRe);
+                            re[j] = re[i] - x;
+                            im[j] = im[i] - y;
+                            re[i] += x;
+                            im[i] += y;
+                        }
+                    }
+                }
+            }
+            return;
+        }
         for (int i = 1, j = 0; i < n; i++) {
             int bit = n >> 1;
             while ((j & bit) != 0) {

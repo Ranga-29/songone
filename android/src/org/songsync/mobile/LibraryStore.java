@@ -174,6 +174,26 @@ final class LibraryStore {
         return changed;
     }
 
+    synchronized boolean updateDuration(String keyOrTitle, int durationMs) {
+        if (keyOrTitle == null || keyOrTitle.isEmpty() || durationMs <= 0) return false;
+        List<QueueModel.TrackEntry> list = load();
+        boolean changed = false;
+        for (int i = 0; i < list.size(); i++) {
+            QueueModel.TrackEntry e = list.get(i);
+            boolean match = keyOrTitle.equals(e.key) || keyOrTitle.equalsIgnoreCase(e.title);
+            if (match && e.durationMs <= 0) {
+                list.set(i, new QueueModel.TrackEntry(
+                    e.key, e.title, e.artist, e.album, e.released,
+                    e.fileName, e.artworkUri, e.videoUrl, durationMs, e.savedAtMs, e.introShiftMs));
+                changed = true;
+            }
+        }
+        if (changed) {
+            saveList(list);
+        }
+        return changed;
+    }
+
     synchronized List<QueueModel.TrackEntry> remove(QueueModel.TrackEntry entry) {
         List<QueueModel.TrackEntry> list = load();
         if (entry == null) return list;

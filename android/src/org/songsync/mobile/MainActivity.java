@@ -334,6 +334,9 @@ public final class MainActivity extends Activity {
         volatile boolean liveLinkOpened;
         volatile Matcher.Hit[] chorusCandidates;
         volatile long chorusCapturedAtNs;
+        volatile int pendingChromaSample = -1;
+        volatile long pendingChromaAtNs;
+        volatile double pendingChromaCosine;
         volatile String lastLoggedDevKey = "";
         volatile int initialMisses;
         volatile boolean devWasSynced;
@@ -3581,15 +3584,8 @@ public final class MainActivity extends Activity {
                                 micSnap.query, alignedHint, versionKind);
                             boolean longTrack = candDecoded.matching.length > 420 * Matcher.RATE;
                             double minSectionScore = longTrack ? 0.65 : 0.55;
-                            double micSq = 0.0;
-                            for (float s : micSnap.query) micSq += s * s;
-                            double micRms = Math.sqrt(micSq / Math.max(1, micSnap.query.length));
                             boolean provableMismatch = ("MISMATCH_TEMPO".equals(verdict.status) && verdict.score >= 0.40)
-                                || ("MISMATCH_SECTION".equals(verdict.status) && verdict.score >= minSectionScore)
-                                || ("MISMATCH_AUDIO".equals(verdict.status)
-                                    && verifierRejections[0] < 2
-                                    && micSnap.query.length >= 6 * Matcher.RATE
-                                    && micRms >= 0.002);
+                                || ("MISMATCH_SECTION".equals(verdict.status) && verdict.score >= minSectionScore);
                             if (!verdict.compatible && provableMismatch && verifierRejections[0] < 3) {
                                 verifierRejections[0]++;
                                 String rej = link + " -> " + verdict.status + ":" + verdict.reason;
@@ -4762,6 +4758,26 @@ public final class MainActivity extends Activity {
                     if (PlaybackTiming.isShortTrack(decoded.durationMs())) {
                         active.shortTrack = true;
                     }
+                    if (active.downloadedAudio && decoded.durationMs() > 0 && libraryStore != null
+                        && cachedDownloadedFile != null && active.file != null
+                        && active.file.equals(Uri.fromFile(cachedDownloadedFile))) {
+                        OnlineService.Track durTrack = active.discoveredTrack != null
+                            ? active.discoveredTrack : cachedDownloadedTrack;
+                        if (durTrack != null) {
+                            String keyOrTitle = (durTrack.key != null && !durTrack.key.isEmpty())
+                                ? durTrack.key : durTrack.title;
+                            int decodedDurMs = decoded.durationMs();
+                            logWriter.execute(() -> {
+                                if (libraryStore.updateDuration(keyOrTitle, decodedDurMs)) {
+                                    List<QueueModel.TrackEntry> refreshed = libraryStore.load();
+                                    ui.post(() -> {
+                                        libraryEntries = refreshed;
+                                        refreshLibraryUi();
+                                    });
+                                }
+                            });
+                        }
+                    }
                     preparedMatcher.set(built);
                     active.readyAtNs = System.nanoTime();
                     built.warmupLandmarksAsync();
@@ -5239,6 +5255,10 @@ public final class MainActivity extends Activity {
                     }
                     if (hit == null) {
                         at = queryAt;
+                        boolean shazamHintFresh = Double.isFinite(active.shazamOffsetSec)
+                            && active.shazamOffsetSec >= -15.0
+                            && active.shazamClipStartNs > 0L
+                            && Math.abs(queryAt - active.shazamClipStartNs) <= 35_000_000_000L;
                         if (snap.query.length < querySamples) {
                             Matcher.Hit earlyHit = matcher.locateLandmarksOnly(snap.query);
                             if (earlyHit != null && earlyHit.score >= 0.30) {
@@ -5246,12 +5266,23 @@ public final class MainActivity extends Activity {
                             }
                         } else {
                             hit = matcher.locate(snap.query);
+                            if (hit != null && hit.score < 0.28
+                                && ("landmarks".equals(hit.method) || "fft_lowvol".equals(hit.method))
+                                && active.chorusCandidates == null) {
+                                Matcher.Hit[] ambigCands = matcher.locateCandidates(snap.query, 5, false);
+                                if (ambigCands.length >= 2 || (active.initialMisses < 2 && hit.score < 0.26)) {
+                                    active.chorusCandidates = ambigCands.length >= 2
+                                        ? ambigCands : new Matcher.Hit[]{hit};
+                                    active.chorusCapturedAtNs = queryAt;
+                                    active.syncTracker.transition(
+                                        PlaybackTiming.SyncState.MATCH_CANDIDATE, now,
+                                        "repeated_chorus_disambiguating", active.trackLabel, active.liveLinkOpened);
+                                    hit = null;
+                                }
+                            }
                         }
                         if (hit == null && snap.query.length >= EARLY_QUERY_SAMPLES) {
-                            boolean hasShazamHint = Double.isFinite(active.shazamOffsetSec)
-                                && active.shazamOffsetSec >= -15.0
-                                && active.shazamClipStartNs > 0L;
-                            if (active.chorusCandidates == null && !hasShazamHint) {
+                            if (active.chorusCandidates == null && !shazamHintFresh) {
                                 Matcher.Hit[] chorusCands = matcher.locateCandidates(snap.query, 5, false);
                                 if (chorusCands.length >= 2) {
                                     active.chorusCandidates = chorusCands;
@@ -5263,7 +5294,7 @@ public final class MainActivity extends Activity {
                             }
                             int initMissLimit = fast ? 1 : (active.chorusCandidates != null ? 2 : 1);
                             boolean runBestEffort = active.initialMisses >= initMissLimit
-                                && (durationMs <= 180_000 || (active.initialMisses % 2 == 1));
+                                && (durationMs <= 240_000 || (active.initialMisses % 2 == 1) || fast);
                             if (runBestEffort) {
                                 int hintSample = -1;
                                 if (Double.isFinite(active.shazamOffsetSec)
@@ -5274,6 +5305,14 @@ public final class MainActivity extends Activity {
                                 }
                                 // Recover even when repeated hooks keep producing >=2 chorus candidates.
                                 hit = matcher.locateBestEffort(snap.query, hintSample);
+                                if (hit != null && hit.score < 0.27
+                                    && "loop_landmarks".equals(hit.method)
+                                    && active.chorusCandidates == null
+                                    && active.initialMisses < 3) {
+                                    active.chorusCandidates = new Matcher.Hit[]{hit};
+                                    active.chorusCapturedAtNs = queryAt;
+                                    hit = null;
+                                }
                                 if (hit == null && snap.query.length >= EARLY_QUERY_SAMPLES) {
                                     MultiHypothesisTracker.ChromaIndex chroma = ensureChromaIndex(active);
                                     if (chroma != null && chroma.numFrames > 0) {
@@ -5285,16 +5324,54 @@ public final class MainActivity extends Activity {
                                                 Math.max(0, ch.startSample - 2 * Matcher.RATE),
                                                 ch.startSample + 2 * Matcher.RATE,
                                                 "chroma_init",
-                                                fast ? 0.18 : 0.21,
+                                                fast ? 0.18 : 0.20,
                                                 1.10);
+                                            if (narrowed == null) {
+                                                narrowed = matcher.trackTempoWarpedRange(
+                                                    snap.query,
+                                                    Math.max(0, ch.startSample - 3 * Matcher.RATE),
+                                                    ch.startSample + 3 * Matcher.RATE,
+                                                    "chroma_tempo",
+                                                    fast ? 0.19 : 0.21);
+                                            }
                                             if (narrowed != null
                                                 && (hit == null || narrowed.score > hit.score)) {
                                                 hit = narrowed;
                                             }
                                         }
+                                        if (hit == null && active.initialMisses >= 2 && cHits.length > 0) {
+                                            MultiHypothesisTracker.ChromaHit topCh = cHits[0];
+                                            boolean strongDistinctChroma = topCh.cosine >= 0.72
+                                                && (cHits.length == 1 || topCh.cosine >= 1.06 * cHits[1].cosine);
+                                            if (strongDistinctChroma) {
+                                                long chromaAgeNs = active.pendingChromaAtNs > 0L
+                                                    ? (queryAt - active.pendingChromaAtNs) : -1L;
+                                                if (active.pendingChromaSample >= 0
+                                                    && chromaAgeNs >= 200_000_000L
+                                                    && chromaAgeNs <= 10_000_000_000L) {
+                                                    double projected = active.pendingChromaSample
+                                                        + chromaAgeNs * (double) Matcher.RATE / 1_000_000_000.0;
+                                                    if (Math.abs(projected - topCh.startSample) <= (750.0 * Matcher.RATE) / 1000.0) {
+                                                        hit = new Matcher.Hit(
+                                                            topCh.startSample,
+                                                            Math.min(0.60, topCh.cosine * 0.55),
+                                                            "chroma_consensus");
+                                                        active.pendingChromaSample = -1;
+                                                    } else {
+                                                        active.pendingChromaSample = topCh.startSample;
+                                                        active.pendingChromaAtNs = queryAt;
+                                                        active.pendingChromaCosine = topCh.cosine;
+                                                    }
+                                                } else {
+                                                    active.pendingChromaSample = topCh.startSample;
+                                                    active.pendingChromaAtNs = queryAt;
+                                                    active.pendingChromaCosine = topCh.cosine;
+                                                }
+                                            }
+                                        }
                                     }
                                 }
-                                if (hit == null && fast) {
+                                if (hit == null && (fast || (active.initialMisses >= 2 && (active.initialMisses % 2 == 0)))) {
                                     hit = matcher.locateWithConcertTempoTolerance(snap.query, hintSample);
                                 }
                             }

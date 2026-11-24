@@ -115,20 +115,37 @@ final class AudioInput {
                 double x = sum / count;
                 sum = 0;
                 count = 0;
-
-                double y1 = HP1_B0 * x + hp1z;
-                hp1z = HP1_B1 * x - HP1_A1 * y1;
-
-                double y2 = HP2_B0 * y1 + hp2z1;
-                hp2z1 = HP2_B1 * y1 - HP2_A1 * y2 + hp2z2;
-                hp2z2 = HP2_B2 * y1 - HP2_A2 * y2;
-
-                double y3 = LP2_B0 * y2 + lp2z1;
-                lp2z1 = LP2_B1 * y2 - LP2_A1 * y3 + lp2z2;
-                lp2z2 = LP2_B2 * y2 - LP2_A2 * y3;
-
-                sink.write((float) y3);
+                sink.write(filterSample(x));
             }
+        }
+
+        void feedReference(float sample, Reference ref) throws IOException {
+            aaState += aaAlpha * (sample - aaState);
+            sum += aaState;
+            count++;
+            phase += Matcher.RATE;
+            if (phase >= inputRate) {
+                phase -= inputRate;
+                double x = sum / count;
+                sum = 0;
+                count = 0;
+                ref.addSample(filterSample(x));
+            }
+        }
+
+        private float filterSample(double x) {
+            double y1 = HP1_B0 * x + hp1z;
+            hp1z = HP1_B1 * x - HP1_A1 * y1;
+
+            double y2 = HP2_B0 * y1 + hp2z1;
+            hp2z1 = HP2_B1 * y1 - HP2_A1 * y2 + hp2z2;
+            hp2z2 = HP2_B2 * y1 - HP2_A2 * y2;
+
+            double y3 = LP2_B0 * y2 + lp2z1;
+            lp2z1 = LP2_B1 * y2 - LP2_A1 * y3 + lp2z2;
+            lp2z2 = LP2_B2 * y2 - LP2_A2 * y3;
+
+            return (float) y3;
         }
     }
 
@@ -159,6 +176,49 @@ final class AudioInput {
             totalFrames++;
         }
 
+        void addMono16(short[] src, int frameCount) {
+            int idx = 0;
+            while (idx < frameCount) {
+                if (chunkFrames == Decoded.CHUNK_FRAMES) {
+                    chunks.add(current);
+                    current = new short[Decoded.CHUNK_FRAMES * channels];
+                    chunkFrames = 0;
+                }
+                int space = Decoded.CHUNK_FRAMES - chunkFrames;
+                int batch = Math.min(space, frameCount - idx);
+                if (channels == 1) {
+                    System.arraycopy(src, idx, current, chunkFrames, batch);
+                } else {
+                    int dst = chunkFrames * 2;
+                    for (int i = 0; i < batch; i++) {
+                        short s = src[idx + i];
+                        current[dst++] = s;
+                        current[dst++] = s;
+                    }
+                }
+                idx += batch;
+                chunkFrames += batch;
+                totalFrames += batch;
+            }
+        }
+
+        void addStereo16(short[] src, int frameCount) {
+            int idx = 0;
+            while (idx < frameCount) {
+                if (chunkFrames == Decoded.CHUNK_FRAMES) {
+                    chunks.add(current);
+                    current = new short[Decoded.CHUNK_FRAMES * channels];
+                    chunkFrames = 0;
+                }
+                int space = Decoded.CHUNK_FRAMES - chunkFrames;
+                int batch = Math.min(space, frameCount - idx);
+                System.arraycopy(src, idx * 2, current, chunkFrames * 2, batch * 2);
+                idx += batch;
+                chunkFrames += batch;
+                totalFrames += batch;
+            }
+        }
+
         short[][] finish() {
             if (chunkFrames > 0) {
                 chunks.add(Arrays.copyOf(current, chunkFrames * channels));
@@ -173,6 +233,10 @@ final class AudioInput {
 
         @Override
         public void write(float sample) throws IOException {
+            addSample(sample);
+        }
+
+        void addSample(float sample) throws IOException {
             if (size == Matcher.MAX_SAMPLES) {
                 throw new IOException("Choose an audio file no longer than 12 minutes.");
             }
@@ -239,11 +303,16 @@ final class AudioInput {
         PcmAccumulator pcm = new PcmAccumulator(sampleRate, channels == 2 ? 2 : 1);
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         boolean inputDone = false;
+        boolean outputDone = false;
         long lastOutput = System.nanoTime();
-        while (active.getAsBoolean()) {
+        short[] shortBuf = new short[4096];
+        float[] floatBuf = new float[4096];
+        while (active.getAsBoolean() && !outputDone) {
+            boolean queuedAny = false;
             while (!inputDone) {
                 int inIdx = codec.dequeueInputBuffer(0);
                 if (inIdx < 0) break;
+                queuedAny = true;
                 ByteBuffer input = codec.getInputBuffer(inIdx);
                 if (input == null) throw new IOException("Audio decoder input is unavailable.");
                 int bytes = extractor.readSampleData(input, 0);
@@ -255,24 +324,35 @@ final class AudioInput {
                     extractor.advance();
                 }
             }
-            int index = codec.dequeueOutputBuffer(info, 2000);
-            if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                MediaFormat output = codec.getOutputFormat();
-                sampleRate = output.getInteger(MediaFormat.KEY_SAMPLE_RATE);
-                channels = output.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
-                if (channels < 1) throw new IOException("This audio file has no channels.");
-                if (output.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
-                    encoding = output.getInteger(MediaFormat.KEY_PCM_ENCODING);
+            boolean drainedAny = false;
+            while (active.getAsBoolean()) {
+                long timeoutUs = (!queuedAny && !drainedAny) ? 2000L : 0L;
+                int index = codec.dequeueOutputBuffer(info, timeoutUs);
+                if (index == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                    break;
                 }
-                if (encoding != AudioFormat.ENCODING_PCM_16BIT
-                    && encoding != AudioFormat.ENCODING_PCM_FLOAT) {
-                    throw new IOException("This audio format uses an unsupported PCM encoding.");
+                if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    MediaFormat output = codec.getOutputFormat();
+                    sampleRate = output.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                    channels = output.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                    if (channels < 1) throw new IOException("This audio file has no channels.");
+                    if (output.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                        encoding = output.getInteger(MediaFormat.KEY_PCM_ENCODING);
+                    }
+                    if (encoding != AudioFormat.ENCODING_PCM_16BIT
+                        && encoding != AudioFormat.ENCODING_PCM_FLOAT) {
+                        throw new IOException("This audio format uses an unsupported PCM encoding.");
+                    }
+                    if (pcm.totalFrames == 0 && reference.size == 0) {
+                        rate = new Downsampler(sampleRate);
+                        pcm = new PcmAccumulator(sampleRate, channels == 2 ? 2 : 1);
+                    }
+                    continue;
                 }
-                if (pcm.totalFrames == 0 && reference.size == 0) {
-                    rate = new Downsampler(sampleRate);
-                    pcm = new PcmAccumulator(sampleRate, channels == 2 ? 2 : 1);
+                if (index < 0) {
+                    continue;
                 }
-            } else if (index >= 0) {
+                drainedAny = true;
                 lastOutput = System.nanoTime();
                 ByteBuffer output = codec.getOutputBuffer(index);
                 if (output != null && info.size > 0
@@ -281,55 +361,76 @@ final class AudioInput {
                     output.position(info.offset);
                     output.limit(info.offset + info.size);
                     boolean floating = encoding == AudioFormat.ENCODING_PCM_FLOAT;
-                    int frameBytes = channels * (floating ? Float.BYTES : Short.BYTES);
-                    while (output.remaining() >= frameBytes) {
-                        if (floating) {
+                    if (floating) {
+                        java.nio.FloatBuffer fb = output.asFloatBuffer();
+                        int maxBatch = (floatBuf.length / channels) * channels;
+                        while (fb.remaining() >= channels) {
+                            int batch = (Math.min(fb.remaining(), maxBatch) / channels) * channels;
+                            if (batch <= 0) break;
+                            fb.get(floatBuf, 0, batch);
                             if (channels == 1) {
-                                float f = output.getFloat();
-                                short s = toShort(f);
-                                pcm.addFrame(s, s);
-                                rate.feed(f, reference);
-                            } else if (channels == 2) {
-                                float l = output.getFloat();
-                                float r = output.getFloat();
-                                pcm.addFrame(toShort(l), toShort(r));
-                                rate.feed((l + r) * 0.5f, reference);
-                            } else {
-                                double sum = 0;
-                                for (int channel = 0; channel < channels; channel++) {
-                                    sum += output.getFloat();
+                                for (int i = 0; i < batch; i++) {
+                                    float f = floatBuf[i];
+                                    short s = toShort(f);
+                                    pcm.addFrame(s, s);
+                                    rate.feedReference(f, reference);
                                 }
-                                float mono = (float) (sum / channels);
-                                short s = toShort(mono);
-                                pcm.addFrame(s, s);
-                                rate.feed(mono, reference);
+                            } else if (channels == 2) {
+                                for (int i = 0; i < batch; i += 2) {
+                                    float l = floatBuf[i];
+                                    float r = floatBuf[i + 1];
+                                    pcm.addFrame(toShort(l), toShort(r));
+                                    rate.feedReference((l + r) * 0.5f, reference);
+                                }
+                            } else {
+                                for (int i = 0; i < batch; i += channels) {
+                                    double sum = 0;
+                                    for (int c = 0; c < channels; c++) sum += floatBuf[i + c];
+                                    float mono = (float) (sum / channels);
+                                    short s = toShort(mono);
+                                    pcm.addFrame(s, s);
+                                    rate.feedReference(mono, reference);
+                                }
                             }
-                        } else {
+                        }
+                    } else {
+                        java.nio.ShortBuffer sb = output.asShortBuffer();
+                        int maxBatch = (shortBuf.length / channels) * channels;
+                        while (sb.remaining() >= channels) {
+                            int batch = (Math.min(sb.remaining(), maxBatch) / channels) * channels;
+                            if (batch <= 0) break;
+                            sb.get(shortBuf, 0, batch);
                             if (channels == 1) {
-                                short s = output.getShort();
-                                pcm.addFrame(s, s);
-                                rate.feed(s / 32768f, reference);
-                            } else if (channels == 2) {
-                                short l = output.getShort();
-                                short r = output.getShort();
-                                pcm.addFrame(l, r);
-                                rate.feed((l + r) / 65536f, reference);
-                            } else {
-                                double sum = 0;
-                                for (int channel = 0; channel < channels; channel++) {
-                                    sum += output.getShort() / 32768f;
+                                pcm.addMono16(shortBuf, batch);
+                                for (int i = 0; i < batch; i++) {
+                                    rate.feedReference(shortBuf[i] * (1.0f / 32768f), reference);
                                 }
-                                float mono = (float) (sum / channels);
-                                short s = toShort(mono);
-                                pcm.addFrame(s, s);
-                                rate.feed(mono, reference);
+                            } else if (channels == 2) {
+                                int frames = batch >> 1;
+                                pcm.addStereo16(shortBuf, frames);
+                                for (int i = 0; i < batch; i += 2) {
+                                    rate.feedReference((shortBuf[i] + shortBuf[i + 1]) * (1.0f / 65536f), reference);
+                                }
+                            } else {
+                                for (int i = 0; i < batch; i += channels) {
+                                    int sum = 0;
+                                    for (int c = 0; c < channels; c++) sum += shortBuf[i + c];
+                                    float mono = sum / (32768f * channels);
+                                    short s = toShort(mono);
+                                    pcm.addFrame(s, s);
+                                    rate.feedReference(mono, reference);
+                                }
                             }
                         }
                     }
                 }
                 codec.releaseOutputBuffer(index, false);
-                if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break;
-            } else if (System.nanoTime() - lastOutput > 5_000_000_000L) {
+                if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                    outputDone = true;
+                    break;
+                }
+            }
+            if (!outputDone && !drainedAny && System.nanoTime() - lastOutput > 5_000_000_000L) {
                 throw new IOException("Audio decoding stalled.");
             }
         }
