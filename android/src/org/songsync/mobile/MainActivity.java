@@ -1317,7 +1317,7 @@ public final class MainActivity extends Activity {
         mobile.append(diagnostics, devPanel, 10);
         mobile.append(content, diagnostics, 8);
 
-        mobile.append(content, mobile.caption("Song Sync · v21 (" + versionName + ")", 12, MobileUi.MUTED), 14);
+        mobile.append(content, mobile.caption("Song Sync · v22 (" + versionName + ")", 12, MobileUi.MUTED), 14);
         status.addTextChangedListener(textWatcher(this::refreshUiStatus));
     }
 
@@ -1332,7 +1332,7 @@ public final class MainActivity extends Activity {
             ((android.view.ViewGroup) settingsPopupScroll.getParent()).removeView(settingsPopupScroll);
         }
         settingsDialog = new AlertDialog.Builder(this)
-            .setTitle("Settings · v21")
+            .setTitle("Settings · v22")
             .setView(settingsPopupScroll)
             .setPositiveButton("Done", null)
             .create();
