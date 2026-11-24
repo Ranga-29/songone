@@ -60,12 +60,12 @@ public final class DeviceCalibrationTest {
         if (btReloaded.isUsable() || btReloaded.activeOffsetMs() != 0) {
             throw new AssertionError("Reset must clear learned calibration.");
         }
-        if (btReloaded.effectiveOffsetMs() != DeviceCalibration.OutputDeviceType.BLUETOOTH_A2DP.defaultOffsetMs) {
-            throw new AssertionError("Uncalibrated BT profile should fall back to default headphone offset.");
+        if (btReloaded.effectiveOffsetMs() != 0) {
+            throw new AssertionError("Uncalibrated BT profile should default to 0ms.");
         }
         DeviceCalibration.Profile wired = reloaded.getOrCreate("wired_headphones", 48000, true, "Normal");
-        if (wired.effectiveOffsetMs() != DeviceCalibration.OutputDeviceType.WIRED_HEADPHONES.defaultOffsetMs) {
-            throw new AssertionError("Uncalibrated wired headphones should fall back to default offset.");
+        if (wired.effectiveOffsetMs() != 0) {
+            throw new AssertionError("Uncalibrated wired headphones should default to 0ms.");
         }
     }
 }

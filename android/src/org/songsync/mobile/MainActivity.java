@@ -6582,6 +6582,8 @@ public final class MainActivity extends Activity {
                 this.routedOutputDevice = routedDeviceLabel(initialRouted);
                 activeOutputRouteLabel = this.routedOutputDevice;
                 refreshSpeakerOffset();
+                final String initRoute = this.routedOutputDevice;
+                ui.post(() -> loadRouteAdvanceMs(initRoute));
             }
             Observation initial = active.sync;
             this.anchorMs = initial != null ? initial.millisecondsAt(now) + advanceMs + activeSpeakerOffsetMs : 0;
@@ -6759,7 +6761,10 @@ public final class MainActivity extends Activity {
                             active.syncTracker.transition(
                                 PlaybackTiming.SyncState.VERIFYING, System.nanoTime(),
                                 "output_route_changed:" + label, active.trackLabel, active.liveLinkOpened);
-                            ui.post(MainActivity.this::refreshOutputDeviceStatus);
+                            ui.post(() -> {
+                                loadRouteAdvanceMs(label);
+                                refreshOutputDeviceStatus();
+                            });
                         }
                     }
                     refreshSpeakerOffset();
@@ -7022,7 +7027,13 @@ public final class MainActivity extends Activity {
         return "type_" + type;
     }
 
-    private void setAdvance(int requested) {
+    private void loadRouteAdvanceMs(String routeLabel) {
+        if (routeLabel == null || routeLabel.isEmpty() || timing == null) return;
+        int saved = prefs().getInt("route_advance_ms:" + routeLabel, 0);
+        applyAdvanceUi(saved);
+    }
+
+    private void applyAdvanceUi(int requested) {
         advanceMs = Math.max(-1500, Math.min(1500, requested));
         if (advanceMs == 0) {
             timing.setText("Timing offset: 0 ms");
@@ -7036,6 +7047,14 @@ public final class MainActivity extends Activity {
             advanceMs == 0 ? View.IMPORTANT_FOR_ACCESSIBILITY_NO : View.IMPORTANT_FOR_ACCESSIBILITY_YES);
         playerOffset.setContentDescription(
             advanceMs == 0 ? "" : String.format(Locale.getDefault(), "Timing offset %+d milliseconds", advanceMs));
+    }
+
+    private void setAdvance(int requested) {
+        applyAdvanceUi(requested);
+        String route = activeOutputRouteLabel;
+        if (route != null && !route.isEmpty()) {
+            prefs().edit().putInt("route_advance_ms:" + route, advanceMs).apply();
+        }
         Session active = session;
         if (active != null) {
             if (("sampling".equals(active.speakerProbeState)
@@ -7825,7 +7844,14 @@ public final class MainActivity extends Activity {
             .setPositiveButton("Reset", (dialog, which) -> {
                 deviceCalibration.resetAll();
                 clearSpeakerCalibration();
-                prefs().edit().remove("device_cal_profiles_v1").remove("device_cal_profiles_v2").apply();
+                android.content.SharedPreferences.Editor ed = prefs().edit()
+                    .remove("device_cal_profiles_v1")
+                    .remove("device_cal_profiles_v2");
+                for (String key : prefs().getAll().keySet()) {
+                    if (key.startsWith("route_advance_ms:")) ed.remove(key);
+                }
+                ed.apply();
+                applyAdvanceUi(0);
                 PcmPlayer p = pcmPlayer;
                 if (p != null) p.calibrationLoaded = false;
                 refreshOutputDeviceStatus();

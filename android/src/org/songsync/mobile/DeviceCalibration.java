@@ -12,9 +12,9 @@ import java.util.Map;
 final class DeviceCalibration {
     enum OutputDeviceType {
         BUILT_IN_SPEAKER("built_in_speaker", "Built-in speaker", 0),
-        WIRED_HEADPHONES("wired_headphones", "Wired headphones", 20),
-        BLUETOOTH_A2DP("bluetooth_a2dp", "Bluetooth audio", 50),
-        USB_AUDIO("usb_audio", "USB audio", 20),
+        WIRED_HEADPHONES("wired_headphones", "Wired headphones", 0),
+        BLUETOOTH_A2DP("bluetooth_a2dp", "Bluetooth audio", 0),
+        USB_AUDIO("usb_audio", "USB audio", 0),
         EXTERNAL_SPEAKER("external_speaker", "External speaker", 0),
         UNKNOWN("unknown", "Unknown output", 0);
 
