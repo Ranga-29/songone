@@ -55,7 +55,7 @@ final class MobileUi {
     private static final DecelerateInterpolator EASE_OUT = new DecelerateInterpolator(1.5f);
 
     enum Tab {
-        IDENTIFY("Home"), PLAYER("Player"), LIBRARY("Library"), SETTINGS("Settings");
+        IDENTIFY("Home"), PLAYER("Player"), LIBRARY("Library");
 
         final String label;
 
@@ -68,7 +68,7 @@ final class MobileUi {
         PLAY, PAUSE, STOP, PREV, NEXT, RETRY, IDENTIFY, SEARCH, CLEAR, LYRICS, OUTPUT, TIMING, MORE, FOLDER, LINK, COLLAPSE
     }
 
-    private static final List<Tab> NAVIGATION_TABS = Arrays.asList(Tab.IDENTIFY, Tab.LIBRARY, Tab.SETTINGS);
+    private static final List<Tab> NAVIGATION_TABS = Arrays.asList(Tab.IDENTIFY, Tab.LIBRARY);
 
     private final Activity activity;
     private final FrameLayout root;
@@ -86,6 +86,7 @@ final class MobileUi {
     private final View navigationDivider;
     private TextView homeBrand;
     private TextView homeTitle;
+    private Button homeSettingsButton;
     private boolean compactKeyboard;
     private final EnumMap<Tab, ScrollView> screens = new EnumMap<>(Tab.class);
     private final EnumMap<Tab, LinearLayout> tabs = new EnumMap<>(Tab.class);
@@ -98,6 +99,7 @@ final class MobileUi {
     private Bitmap currentCover;
     private Tab current = Tab.IDENTIFY;
     Runnable onLeaveHome;
+    Runnable onHomeSettings;
     private boolean miniAvailable;
     private boolean playerOpen;
     private boolean visualizerActive;
@@ -210,6 +212,7 @@ final class MobileUi {
             miniPlayer.setVisibility(!compact && miniAvailable ? View.VISIBLE : View.GONE);
             if (homeBrand != null) homeBrand.setVisibility(visibility);
             if (homeTitle != null) homeTitle.setVisibility(visibility);
+            if (homeSettingsButton != null) homeSettingsButton.setVisibility(visibility);
         }
         base.setPadding(left, top, right, bottom);
         playerSheet.setPadding(left, top, right, bottom);
@@ -227,12 +230,6 @@ final class MobileUi {
         int width = activity.getResources().getConfiguration().screenWidthDp;
         center.addView(content, new FrameLayout.LayoutParams(width > 620 ? dp(620) : -1, -2,
             Gravity.TOP | Gravity.CENTER_HORIZONTAL));
-        if (tab == Tab.IDENTIFY) {
-            TextView brand = caption("Song Sync", 15, ACCENT);
-            brand.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-            homeBrand = brand;
-            append(content, brand, 0);
-        }
         if (tab == Tab.PLAYER) {
             playerScroll = scroll;
             playerSheet.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -242,8 +239,29 @@ final class MobileUi {
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         title.setLetterSpacing(-0.035f);
         if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
-        if (tab == Tab.IDENTIFY) homeTitle = title;
-        append(content, title, 2);
+        if (tab == Tab.IDENTIFY) {
+            LinearLayout headerRow = row();
+            headerRow.setGravity(Gravity.TOP);
+            LinearLayout titleCol = column();
+            TextView brand = caption("Song Sync · v21", 15, ACCENT);
+            brand.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            homeBrand = brand;
+            homeTitle = title;
+            append(titleCol, brand, 0);
+            append(titleCol, title, 0);
+            headerRow.addView(titleCol, new LinearLayout.LayoutParams(0, -2, 1));
+
+            homeSettingsButton = actionButton("Settings", Action.MORE, 22, false, () -> {
+                if (onHomeSettings != null) onHomeSettings.run();
+            });
+            homeSettingsButton.setBackground(ripple(PANEL, BORDER, 24));
+            LinearLayout.LayoutParams btnParams = new LinearLayout.LayoutParams(dp(44), dp(44));
+            btnParams.topMargin = dp(2);
+            headerRow.addView(homeSettingsButton, btnParams);
+            append(content, headerRow, 4);
+        } else {
+            append(content, title, 2);
+        }
         pages.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
         screens.put(tab, scroll);
 
@@ -1429,15 +1447,6 @@ final class MobileUi {
                     canvas.rotate(-15, 17, 12);
                     canvas.drawRoundRect(16, 5, 19, 19, 1, 1, paint);
                     canvas.restore();
-                    break;
-                case SETTINGS:
-                    canvas.drawLine(4, 6, 20, 6, paint);
-                    canvas.drawLine(4, 12, 20, 12, paint);
-                    canvas.drawLine(4, 18, 20, 18, paint);
-                    paint.setStyle(Paint.Style.FILL);
-                    canvas.drawCircle(9, 6, 2.5f, paint);
-                    canvas.drawCircle(15, 12, 2.5f, paint);
-                    canvas.drawCircle(9, 18, 2.5f, paint);
                     break;
             }
             canvas.restore();

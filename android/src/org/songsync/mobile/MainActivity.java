@@ -144,9 +144,8 @@ public final class MainActivity extends Activity {
     private HomeSongSearch songSearch;
     private TextView identifyStatus;
     private TextView settingsStatus;
-    private TextView libraryRecording;
-    private Button openPlayer;
-    private Button viewLookup;
+    private AlertDialog settingsDialog;
+    private ScrollView settingsPopupScroll;
     private Button playerLookup;
     private MobileUi.ActionButton playerIdentify;
     private volatile String trackLabel = NO_RECORDING;
@@ -187,7 +186,16 @@ public final class MainActivity extends Activity {
     private HistoryStore historyStore;
     private volatile List<HistoryEntry> historyEntries = new ArrayList<>();
     private Runnable onHistoryUpdatedHook;
-    private TextView libraryModeBadge;
+    private UploadLibrary uploadLibrary;
+    private volatile UploadLibrary.Data uploadData = new UploadLibrary.Data(
+        Collections.emptyList(), Collections.emptyList());
+    private EditText librarySearchBox;
+    private String librarySearchQuery = "";
+    private boolean pastSongsAllEvents;
+    private LinearLayout libraryPlaylistsContainer;
+    private LinearLayout libraryUploadsContainer;
+    private LinearLayout libraryHistoryContainer;
+    private Button historyModeToggleBtn;
     private final DeviceCalibration.Manager deviceCalibration = new DeviceCalibration.Manager();
     private AudioDeviceCallback deviceCallback;
     private volatile String activeOutputRouteLabel = "";
@@ -673,6 +681,9 @@ public final class MainActivity extends Activity {
             prefs().getString("output_channel_mode", ChannelRouting.Mode.STEREO.name()));
         historyStore = new HistoryStore(getFilesDir());
         historyEntries = historyStore.load();
+        uploadLibrary = new UploadLibrary(getFilesDir());
+        uploadData = uploadLibrary.load();
+        onHistoryUpdatedHook = this::refreshLibraryScreen;
         logWriter.execute(() -> deleteLegacyLibraryDir(new File(getFilesDir(), "library")));
         deviceCalibration.loadJsonString(prefs().getString("device_cal_profiles_v2", ""));
         PlaybackKeepAliveService.setStopCallback(() -> ui.post(() -> {
@@ -680,17 +691,25 @@ public final class MainActivity extends Activity {
         }));
 
         mobile = new MobileUi(this, this::toggleSync);
+        mobile.onHomeSettings = this::showSettingsPopup;
         buildHomeScreen();
         buildPlayerScreen();
         buildLibraryScreen();
-        buildSettingsScreen();
+        buildSettingsPopupContent();
+        refreshLibraryScreen();
         refreshCalibrateButton();
         refreshDevUi();
         refreshUiStatus();
         registerOutputRouteListener();
         refreshOutputDeviceStatus();
-        Tab initial = savedInstanceState == null ? Tab.IDENTIFY
-            : Tab.valueOf(savedInstanceState.getString(UI_TAB, Tab.IDENTIFY.name()));
+        Tab initial = Tab.IDENTIFY;
+        if (savedInstanceState != null) {
+            try {
+                Tab restored = Tab.valueOf(savedInstanceState.getString(UI_TAB, Tab.IDENTIFY.name()));
+                if (restored == Tab.IDENTIFY || restored == Tab.LIBRARY) initial = restored;
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
         mobile.show(initial);
         if (initial == Tab.IDENTIFY && savedInstanceState != null && savedInstanceState.containsKey("home_search")) {
             songSearch.restore(savedInstanceState.getString("home_search", ""),
@@ -714,23 +733,18 @@ public final class MainActivity extends Activity {
         headline.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         mobile.append(introductionText, headline, 0);
         mobile.append(introductionText, mobile.caption(
-            "Match a song playing nearby and sync it to your phone.", 14, MobileUi.MUTED), 4);
+            "Match music playing nearby and sync live lyrics.", 14, MobileUi.MUTED), 4);
         introduction.addView(introductionText, new LinearLayout.LayoutParams(0, -2, 1));
         identifyArtwork = mobile.new Artwork();
-        LinearLayout.LayoutParams artwork = new LinearLayout.LayoutParams(mobile.dp(86), mobile.dp(86));
+        LinearLayout.LayoutParams artwork = new LinearLayout.LayoutParams(mobile.dp(80), mobile.dp(80));
         artwork.setMarginStart(mobile.dp(8));
         introduction.addView(identifyArtwork, artwork);
         mobile.append(hero, introduction, 0);
         online = mobile.button("Identify & sync", true, this::toggleOnline);
         mobile.append(hero, online, 12);
         fastModeHomeButton = mobile.toggleSwitch("Fast mode (concerts & rapid songs)", fastModeEnabled, this::setFastMode);
-        mobile.append(hero, fastModeHomeButton, 10);
-        mobile.append(hero, mobile.caption(
-            "Fast mode targets 20–30s startup (15–20s for <2:20 tracks), live concerts, and continuous song-change detection.",
-            12, MobileUi.MUTED), 4);
-        mobile.append(hero, mobile.caption("Online identification sends an audio fingerprint to Shazam.",
-            12, MobileUi.MUTED), 6);
-        mobile.append(homeDetails, hero, 16);
+        mobile.append(hero, fastModeHomeButton, 8);
+        mobile.append(homeDetails, hero, 14);
 
         homeActivity = mobile.panel();
         identifyStatus = mobile.caption("", 14, MobileUi.MUTED);
@@ -745,16 +759,9 @@ public final class MainActivity extends Activity {
         mobile.append(homeDetails, homeActivity, 10);
         homeActivity.setVisibility(View.GONE);
 
-        mobile.section(homeDetails, "Quick actions", 22);
-        homeFile = mobile.shortcut(Action.FOLDER, "Choose audio file", "Sync a recording from your phone",
+        homeFile = mobile.shortcut(Action.FOLDER, "Upload audio file", "Add a file to Library & sync",
             this::pickAudio);
-        View audioSetup = mobile.shortcut(Action.OUTPUT, "Audio setup", "Output, audio quality and calibration",
-            () -> mobile.show(Tab.SETTINGS));
-        View historyShortcut = mobile.shortcut(Action.LYRICS, "History", "Recognized, synced and played songs",
-            this::showHistoryDialog);
-        mobile.append(homeDetails, homeFile, 8);
-        mobile.append(homeDetails, historyShortcut, 8);
-        mobile.append(homeDetails, audioSetup, 8);
+        mobile.append(homeDetails, homeFile, 4);
     }
 
     private void buildPlayerScreen() {
@@ -941,7 +948,7 @@ public final class MainActivity extends Activity {
             .setTitle("Audio output")
             .setMessage(outputDeviceStatus.getText())
             .setView(controls)
-            .setNeutralButton("Audio settings", (dialog, which) -> mobile.show(Tab.SETTINGS))
+            .setNeutralButton("Audio settings", (dialog, which) -> showSettingsPopup())
             .setPositiveButton("Done", null)
             .show();
     }
@@ -952,16 +959,14 @@ public final class MainActivity extends Activity {
         menu.getMenu().add(0, 3, 1, "Mark sync issue").setEnabled(markIssue.isEnabled());
         menu.getMenu().add(0, 2, 2, "Open Home");
         menu.getMenu().add(0, 4, 3, "Open Library");
-        menu.getMenu().add(0, 6, 4, "History");
-        menu.getMenu().add(0, 5, 5, "Open Settings");
+        menu.getMenu().add(0, 5, 4, "Open Settings");
         menu.setOnMenuItemClickListener(item -> {
             switch (item.getItemId()) {
                 case 1: showTrackDetails(); break;
                 case 2: mobile.show(Tab.IDENTIFY); break;
                 case 3: markSyncIssue(); break;
                 case 4: mobile.show(Tab.LIBRARY); break;
-                case 5: mobile.show(Tab.SETTINGS); break;
-                case 6: showHistoryDialog(); break;
+                case 5: showSettingsPopup(); break;
                 default: return false;
             }
             return true;
@@ -1063,35 +1068,106 @@ public final class MainActivity extends Activity {
 
     private void buildLibraryScreen() {
         LinearLayout content = mobile.screen(Tab.LIBRARY, "Library");
-        mobile.section(content, "Current recording", 16);
-        LinearLayout recording = mobile.panel();
-        libraryRecording = mobile.caption(NO_RECORDING, 16, Color.WHITE);
-        mobile.append(recording, libraryRecording, 0);
-        libraryModeBadge = mobile.caption("Mode: Idle", 13, MobileUi.MUTED);
-        mobile.append(recording, libraryModeBadge, 4);
-        openPlayer = mobile.button("Open in Player", false, () -> {
-            if (session == null) restoreSelectedRecording();
-            mobile.show(Tab.PLAYER);
-        });
-        openPlayer.setVisibility(View.GONE);
-        mobile.append(recording, openPlayer, 10);
-        mobile.append(content, recording, 8);
 
-        mobile.section(content, "Add audio", 20);
-        choose = mobile.button("Choose audio file", true, this::pickAudio);
-        mobile.append(content, choose, 8);
-        audioLink = mobile.button("Search a song", false, songSearch::openFromLibrary);
-        mobile.append(content, audioLink, 8);
-        viewLookup = mobile.button("View online activity", false, () -> mobile.show(Tab.IDENTIFY));
-        viewLookup.setVisibility(View.GONE);
-        mobile.append(content, viewLookup, 8);
-        mobile.append(content, mobile.caption("For offline sync, choose the same recording that's playing nearby.",
-            14, MobileUi.MUTED), 12);
+        librarySearchBox = new EditText(this);
+        librarySearchBox.setHint("Search past songs, uploads, playlists…");
+        librarySearchBox.setTextColor(Color.WHITE);
+        librarySearchBox.setHintTextColor(MobileUi.MUTED);
+        librarySearchBox.setTextSize(15);
+        librarySearchBox.setSingleLine(true);
+        librarySearchBox.setBackground(mobile.surface(MobileUi.PANEL, MobileUi.BORDER, 14));
+        librarySearchBox.setPadding(mobile.dp(14), mobile.dp(12), mobile.dp(14), mobile.dp(12));
+        librarySearchBox.setCompoundDrawablesRelativeWithIntrinsicBounds(
+            new MobileUi.ActionDrawable(Action.SEARCH, mobile.dp(18)), null, null, null);
+        librarySearchBox.setCompoundDrawablePadding(mobile.dp(10));
+        librarySearchBox.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                librarySearchQuery = s == null ? "" : s.toString();
+                refreshLibraryScreen();
+            }
+            @Override public void afterTextChanged(Editable s) {}
+        });
+        mobile.append(content, librarySearchBox, 14);
+
+        LinearLayout playlistsHeader = mobile.row();
+        playlistsHeader.setGravity(Gravity.CENTER_VERTICAL);
+        TextView playlistsHeading = mobile.caption("Playlists", 18, Color.WHITE);
+        playlistsHeading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        playlistsHeader.addView(playlistsHeading, new LinearLayout.LayoutParams(0, -2, 1));
+        Button newPlaylistBtn = mobile.button("+ New playlist", true, this::promptCreatePlaylist);
+        newPlaylistBtn.setTextSize(12);
+        newPlaylistBtn.setMinimumHeight(mobile.dp(36));
+        newPlaylistBtn.setPadding(mobile.dp(12), mobile.dp(4), mobile.dp(12), mobile.dp(4));
+        playlistsHeader.addView(newPlaylistBtn, new LinearLayout.LayoutParams(-2, -2));
+        mobile.append(content, playlistsHeader, 16);
+
+        LinearLayout playlistsPanel = mobile.panel();
+        libraryPlaylistsContainer = mobile.column();
+        mobile.append(playlistsPanel, libraryPlaylistsContainer, 0);
+        mobile.append(content, playlistsPanel, 8);
+
+        LinearLayout uploadsHeader = mobile.row();
+        uploadsHeader.setGravity(Gravity.CENTER_VERTICAL);
+        TextView uploadsHeading = mobile.caption("Uploaded songs", 18, Color.WHITE);
+        uploadsHeading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        uploadsHeader.addView(uploadsHeading, new LinearLayout.LayoutParams(0, -2, 1));
+        choose = mobile.button("+ Upload audio", true, this::pickAudio);
+        choose.setTextSize(12);
+        choose.setMinimumHeight(mobile.dp(36));
+        choose.setPadding(mobile.dp(12), mobile.dp(4), mobile.dp(12), mobile.dp(4));
+        uploadsHeader.addView(choose, new LinearLayout.LayoutParams(-2, -2));
+        mobile.append(content, uploadsHeader, 18);
+
+        LinearLayout uploadsPanel = mobile.panel();
+        libraryUploadsContainer = mobile.column();
+        mobile.append(uploadsPanel, libraryUploadsContainer, 0);
+        audioLink = mobile.button("Search online", false, songSearch::openFromLibrary);
+        audioLink.setTextSize(12);
+        mobile.append(uploadsPanel, audioLink, 10);
+        mobile.append(content, uploadsPanel, 8);
+
+        LinearLayout historyHeader = mobile.row();
+        historyHeader.setGravity(Gravity.CENTER_VERTICAL);
+        TextView historyHeading = mobile.caption("Past songs played", 18, Color.WHITE);
+        historyHeading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        historyHeader.addView(historyHeading, new LinearLayout.LayoutParams(0, -2, 1));
+        historyModeToggleBtn = mobile.button("Distinct", false, () -> {
+            pastSongsAllEvents = !pastSongsAllEvents;
+            refreshLibraryScreen();
+        });
+        historyModeToggleBtn.setTextSize(12);
+        historyModeToggleBtn.setMinimumHeight(mobile.dp(34));
+        historyModeToggleBtn.setPadding(mobile.dp(10), mobile.dp(4), mobile.dp(10), mobile.dp(4));
+        historyHeader.addView(historyModeToggleBtn, new LinearLayout.LayoutParams(-2, -2));
+        mobile.append(content, historyHeader, 18);
+
+        LinearLayout historyPanel = mobile.panel();
+        libraryHistoryContainer = mobile.column();
+        mobile.append(historyPanel, libraryHistoryContainer, 0);
+        LinearLayout historyActions = mobile.row();
+        Button exportHistoryBtn = mobile.button("Export JSONL", false, this::pickHistoryExportDestination);
+        Button clearHistoryBtn = mobile.button("Clear", false, this::confirmClearHistory);
+        for (Button b : new Button[] {exportHistoryBtn, clearHistoryBtn}) {
+            b.setTextSize(12);
+            b.setMinimumHeight(mobile.dp(36));
+        }
+        LinearLayout.LayoutParams exLp = new LinearLayout.LayoutParams(0, -2, 1);
+        exLp.setMarginEnd(mobile.dp(8));
+        historyActions.addView(exportHistoryBtn, exLp);
+        historyActions.addView(clearHistoryBtn, new LinearLayout.LayoutParams(0, -2, 1));
+        mobile.append(historyPanel, historyActions, 10);
+        mobile.append(content, historyPanel, 8);
     }
 
-    private void buildSettingsScreen() {
-        LinearLayout content = mobile.screen(Tab.SETTINGS, "Settings");
-        mobile.section(content, "Audio output", 16);
+    private void buildSettingsPopupContent() {
+        settingsPopupScroll = new ScrollView(this);
+        settingsPopupScroll.setBackgroundColor(MobileUi.BACKGROUND);
+        LinearLayout content = mobile.column();
+        content.setPadding(mobile.dp(18), mobile.dp(12), mobile.dp(18), mobile.dp(16));
+        settingsPopupScroll.addView(content, new ScrollView.LayoutParams(-1, -2));
+
+        mobile.section(content, "Audio output", 6);
         LinearLayout audio = mobile.panel();
         outputDeviceStatus = mobile.caption("Output: detecting route…", 14, MobileUi.MUTED);
         mobile.append(audio, outputDeviceStatus, 0);
@@ -1116,7 +1192,7 @@ public final class MainActivity extends Activity {
         mobile.append(audio, fastHint, 4);
         mobile.append(content, audio, 8);
 
-        mobile.section(content, "Calibration", 20);
+        mobile.section(content, "Calibration", 16);
         LinearLayout calibration = mobile.panel();
         mobile.append(calibration, mobile.caption("Calibrate in a quiet room when using the phone's built-in speaker.",
             14, MobileUi.MUTED), 0);
@@ -1130,15 +1206,13 @@ public final class MainActivity extends Activity {
         mobile.append(calibration, settingsStatus, 8);
         mobile.append(content, calibration, 8);
 
-        mobile.section(content, "Diagnostics", 20);
+        mobile.section(content, "Diagnostics", 16);
         LinearLayout diagnostics = mobile.panel();
         exportLog = mobile.button("Export sync log", false, this::pickLogDestination);
         exportLog.setEnabled(hasExportableLogs());
-        Button historyBtn = mobile.button("View recognition history", false, this::showHistoryDialog);
         devToggle = mobile.toggleSwitch("Developer mode", devMode, this::setDevMode);
         devClear = mobile.button("Clear logs", false, this::clearDevLogs);
         mobile.append(diagnostics, exportLog, 0);
-        mobile.append(diagnostics, historyBtn, 8);
         mobile.append(diagnostics, devToggle, 8);
         mobile.append(diagnostics, devClear, 8);
         settingsLogStatus = mobile.caption("", 14, MobileUi.MUTED);
@@ -1150,7 +1224,26 @@ public final class MainActivity extends Activity {
         mobile.append(diagnostics, devPanel, 10);
         mobile.append(content, diagnostics, 8);
 
+        mobile.append(content, mobile.caption("Song Sync · v21 (" + versionName + ")", 12, MobileUi.MUTED), 14);
         status.addTextChangedListener(textWatcher(this::refreshUiStatus));
+    }
+
+    private void showSettingsPopup() {
+        if (isDestroyed() || isFinishing()) return;
+        refreshOutputDeviceStatus();
+        refreshCalibrateButton();
+        refreshDevUi();
+        if (exportLog != null) exportLog.setEnabled(session == null && hasExportableLogs());
+        if (settingsDialog != null && settingsDialog.isShowing()) return;
+        if (settingsPopupScroll.getParent() instanceof android.view.ViewGroup) {
+            ((android.view.ViewGroup) settingsPopupScroll.getParent()).removeView(settingsPopupScroll);
+        }
+        settingsDialog = new AlertDialog.Builder(this)
+            .setTitle("Settings · v21")
+            .setView(settingsPopupScroll)
+            .setPositiveButton("Done", null)
+            .create();
+        settingsDialog.show();
     }
 
     private static TextWatcher textWatcher(Runnable onChange) {
@@ -1189,15 +1282,7 @@ public final class MainActivity extends Activity {
         homeFile.setEnabled(active == null);
         songSearch.setEnabled(!calibrating);
         if (calibrating) showCalibrationStatus(message);
-        setTextIfChanged(libraryRecording, selectedRecordingName);
-        if (libraryModeBadge != null) {
-            String modeText = active != null && active.file != null
-                ? "Mode: Live synced playback"
-                : "Mode: Idle";
-            setTextIfChanged(libraryModeBadge, modeText);
-        }
         boolean lookingUp = active != null && active.file == null && !calibrating;
-        openPlayer.setVisibility(selected != null && !lookingUp ? View.VISIBLE : View.GONE);
         boolean canAdjustTiming = selected != null && !lookingUp && !calibrating;
         earlier.setEnabled(canAdjustTiming);
         later.setEnabled(canAdjustTiming);
@@ -1210,7 +1295,6 @@ public final class MainActivity extends Activity {
         } else {
             listen.setAction("Listen", Action.PLAY);
         }
-        viewLookup.setVisibility(lookingUp ? View.VISIBLE : View.GONE);
         playerLookup.setVisibility(lookingUp && active.discoveredTrack != null ? View.VISIBLE : View.GONE);
         String identifyAction = lookingUp ? online.getText().toString()
             : (active != null && active.file != null ? "Identify another song" : "Identify & sync");
@@ -2790,22 +2874,88 @@ public final class MainActivity extends Activity {
         }
         if (request != AUDIO_PICKER) return;
         clearDownload();
-        String name = "Selected recording";
+        String pickedName = "Selected recording";
         try (Cursor cursor = getContentResolver().query(
             file, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
             if (cursor != null && cursor.moveToFirst() && !cursor.isNull(0)) {
-                name = cursor.getString(0);
+                pickedName = cursor.getString(0);
             }
         } catch (RuntimeException ignored) {
             // The display name is optional for providers that can still stream audio.
         }
-        showRecording(file, name);
-        status.setText("Play this recording nearby, then tap Listen.");
-        progress.setProgress(0);
-        resetDisplayedTime();
-        listen.setEnabled(true);
-        mobile.show(Tab.PLAYER);
-        fetchLyricsForLocalUri(file, name);
+        final String displayName = pickedName;
+        status.setText("Saving uploaded song…");
+        logWriter.execute(() -> {
+            File staged = null;
+            UploadLibrary.UploadedSong savedSong = null;
+            try {
+                staged = File.createTempFile("upload-stage-", ".tmp", getCacheDir());
+                try (java.io.InputStream in = getContentResolver().openInputStream(file);
+                     OutputStream out = new java.io.FileOutputStream(staged)) {
+                    if (in == null) throw new IOException("Unable to open picked audio.");
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        out.write(buf, 0, n);
+                    }
+                    out.flush();
+                }
+                String metaTitle = "";
+                String metaArtist = "";
+                String metaAlbum = "";
+                int metaDurMs = 0;
+                MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+                try {
+                    mmr.setDataSource(staged.getAbsolutePath());
+                    String t = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE);
+                    String a = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST);
+                    String al = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM);
+                    String d = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+                    if (t != null) metaTitle = t.trim();
+                    if (a != null) metaArtist = a.trim();
+                    if (al != null) metaAlbum = al.trim();
+                    if (d != null && !d.trim().isEmpty()) {
+                        try {
+                            metaDurMs = Integer.parseInt(d.trim());
+                        } catch (NumberFormatException ignored) {
+                        }
+                    }
+                } catch (RuntimeException ignored) {
+                } finally {
+                    try {
+                        mmr.release();
+                    } catch (IOException | RuntimeException ignored) {
+                    }
+                }
+                if (uploadLibrary != null) {
+                    savedSong = uploadLibrary.addUpload(
+                        staged, displayName, metaTitle, metaArtist, metaAlbum, metaDurMs);
+                    if (savedSong != null) {
+                        uploadData = uploadLibrary.load();
+                    }
+                }
+            } catch (IOException | RuntimeException ignored) {
+            } finally {
+                if (staged != null && staged.exists()) staged.delete();
+            }
+            final UploadLibrary.UploadedSong uploaded = savedSong;
+            final File persisted = uploaded != null && uploadLibrary != null
+                ? uploadLibrary.audioFile(uploaded) : null;
+            ui.post(() -> {
+                refreshLibraryScreen();
+                if (uploaded != null && persisted != null && persisted.isFile()) {
+                    loadUploadedIntoPlayer(uploaded, persisted, false);
+                } else {
+                    showRecording(file, displayName);
+                    status.setText("Play this recording nearby, then tap Listen.");
+                    progress.setProgress(0);
+                    resetDisplayedTime();
+                    listen.setEnabled(true);
+                    mobile.show(Tab.PLAYER);
+                    fetchLyricsForLocalUri(file, displayName);
+                }
+            });
+        });
     }
 
     private void toggleListening() {
@@ -7298,146 +7448,405 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void showHistoryDialog() {
-        final String[] searchQuery = {""};
-        final HistoryEntry.EventType[] filterType = {null};
-        final HistoryFilter.SortOrder[] sortOrder = {HistoryFilter.SortOrder.NEWEST};
-        final boolean[] groupedMode = {false};
+    private void refreshLibraryScreen() {
+        if (libraryPlaylistsContainer == null || libraryUploadsContainer == null
+            || libraryHistoryContainer == null) {
+            return;
+        }
+        UploadLibrary.Data data = uploadData;
+        java.util.Map<String, UploadLibrary.UploadedSong> songById = data.songMap();
+        renderPlaylistsSection(UploadLibrary.filterPlaylists(data.playlists, songById, librarySearchQuery));
+        renderUploadsSection(UploadLibrary.filterSongs(data.songs, librarySearchQuery));
+        renderPastSongsSection();
+    }
+
+    private void renderPlaylistsSection(List<UploadLibrary.Playlist> playlists) {
+        libraryPlaylistsContainer.removeAllViews();
+        if (playlists.isEmpty()) {
+            libraryPlaylistsContainer.addView(mobile.caption(
+                uploadData.playlists.isEmpty()
+                    ? "Create playlists from your uploaded audio files."
+                    : "No playlists match your search.",
+                13, MobileUi.MUTED));
+            return;
+        }
+        for (UploadLibrary.Playlist playlist : playlists) {
+            LinearLayout row = mobile.row();
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(0, mobile.dp(6), 0, mobile.dp(6));
+            LinearLayout info = mobile.column();
+            TextView title = mobile.caption(playlist.name, 15, Color.WHITE);
+            title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            int count = playlist.songIds.size();
+            TextView sub = mobile.caption(count == 1 ? "1 uploaded song" : count + " uploaded songs",
+                12, MobileUi.MUTED);
+            mobile.append(info, title, 0);
+            mobile.append(info, sub, 1);
+            row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+
+            Button openBtn = mobile.button("Open", true, () -> openPlaylistDialog(playlist.id));
+            openBtn.setTextSize(12);
+            openBtn.setMinimumHeight(mobile.dp(34));
+            openBtn.setPadding(mobile.dp(12), mobile.dp(4), mobile.dp(12), mobile.dp(4));
+            row.addView(openBtn, new LinearLayout.LayoutParams(-2, -2));
+            row.setOnClickListener(v -> openPlaylistDialog(playlist.id));
+            libraryPlaylistsContainer.addView(row);
+        }
+    }
+
+    private void renderUploadsSection(List<UploadLibrary.UploadedSong> songs) {
+        libraryUploadsContainer.removeAllViews();
+        if (songs.isEmpty()) {
+            libraryUploadsContainer.addView(mobile.caption(
+                uploadData.songs.isEmpty()
+                    ? "No uploaded songs yet. Tap + Upload audio to add files from your phone."
+                    : "No uploaded songs match your search.",
+                13, MobileUi.MUTED));
+            return;
+        }
+        for (UploadLibrary.UploadedSong song : songs) {
+            LinearLayout row = mobile.row();
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(0, mobile.dp(6), 0, mobile.dp(6));
+            LinearLayout info = mobile.column();
+            TextView title = mobile.caption(song.title, 15, Color.WHITE);
+            title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            title.setMaxLines(1);
+            title.setEllipsize(TextUtils.TruncateAt.END);
+            StringBuilder subText = new StringBuilder();
+            if (!song.artist.isEmpty()) subText.append(song.artist);
+            if (song.durationMs > 0) {
+                if (subText.length() > 0) subText.append(" · ");
+                subText.append(clock(song.durationMs));
+            }
+            mobile.append(info, title, 0);
+            if (subText.length() > 0) {
+                TextView sub = mobile.caption(subText.toString(), 12, MobileUi.MUTED);
+                sub.setMaxLines(1);
+                sub.setEllipsize(TextUtils.TruncateAt.END);
+                mobile.append(info, sub, 1);
+            }
+            row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+
+            Button syncBtn = mobile.button("Sync", true, () -> syncUploadedSong(song));
+            Button addBtn = mobile.button("+List", false, () -> promptAddSongToPlaylist(song));
+            Button delBtn = mobile.button("Del", false, () -> deleteUploadedSong(song));
+            for (Button b : new Button[] {syncBtn, addBtn, delBtn}) {
+                b.setTextSize(12);
+                b.setMinimumHeight(mobile.dp(34));
+                b.setPadding(mobile.dp(9), mobile.dp(4), mobile.dp(9), mobile.dp(4));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+                lp.setMarginStart(mobile.dp(5));
+                row.addView(b, lp);
+            }
+            libraryUploadsContainer.addView(row);
+        }
+    }
+
+    private void renderPastSongsSection() {
+        if (historyModeToggleBtn != null) {
+            historyModeToggleBtn.setText(pastSongsAllEvents ? "All events" : "Distinct");
+        }
+        libraryHistoryContainer.removeAllViews();
+        List<HistoryEntry> base = pastSongsAllEvents
+            ? historyEntries
+            : HistoryFilter.groupByRecording(historyEntries);
+        List<HistoryEntry> shown = HistoryFilter.filter(
+            base, librarySearchQuery, null, HistoryFilter.SortOrder.NEWEST);
+        if (shown.isEmpty()) {
+            libraryHistoryContainer.addView(mobile.caption(
+                historyEntries.isEmpty()
+                    ? "Past songs played and synced will appear here with details."
+                    : "No past songs match your search.",
+                13, MobileUi.MUTED));
+            return;
+        }
+        SimpleDateFormat fmt = new SimpleDateFormat("MMM d · HH:mm", Locale.getDefault());
+        int cap = Math.min(shown.size(), 100);
+        for (int i = 0; i < cap; i++) {
+            HistoryEntry entry = shown.get(i);
+            LinearLayout row = mobile.column();
+            row.setPadding(0, mobile.dp(7), 0, mobile.dp(7));
+            TextView head = mobile.caption(entry.displayTitle(), 15, Color.WHITE);
+            head.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            head.setMaxLines(1);
+            head.setEllipsize(TextUtils.TruncateAt.END);
+            row.addView(head);
+            StringBuilder meta = new StringBuilder();
+            meta.append(entry.type.label).append(" · ").append(fmt.format(new Date(entry.timestampMs)));
+            if (!entry.album.isEmpty()) meta.append(" · ").append(entry.album);
+            if (!entry.released.isEmpty()) meta.append(" (").append(entry.released).append(')');
+            if (Double.isFinite(entry.confidence)) {
+                meta.append(String.format(Locale.ROOT, " · %.0f%%", entry.confidence * 100.0));
+            } else if (!entry.outcome.isEmpty()) {
+                meta.append(" · ").append(entry.outcome);
+            }
+            TextView sub = mobile.caption(meta.toString(), 12, MobileUi.MUTED);
+            sub.setMaxLines(2);
+            sub.setEllipsize(TextUtils.TruncateAt.END);
+            row.addView(sub);
+            row.setOnClickListener(v -> showHistoryEntryDetails(entry));
+            libraryHistoryContainer.addView(row);
+        }
+    }
+
+    private void syncUploadedSong(UploadLibrary.UploadedSong song) {
+        if (song == null || uploadLibrary == null) return;
+        File file = uploadLibrary.audioFile(song);
+        if (file == null || !file.isFile() || file.length() <= 0L) {
+            status.setText("Uploaded audio file is missing.");
+            deleteUploadedSong(song);
+            return;
+        }
+        loadUploadedIntoPlayer(song, file, true);
+    }
+
+    private void loadUploadedIntoPlayer(UploadLibrary.UploadedSong song, File file, boolean autoStart) {
+        if (session != null) finishSession("Switching song…");
+        clearDownload();
+        OnlineService.Track localTrack = new OnlineService.Track(
+            song.title, song.artist, "", null, "", null, song.album, "");
+        foundTrack = localTrack;
+        showTrack(localTrack);
+        showRecording(Uri.fromFile(file), song.displayTitle());
+        selectedTitle = song.title;
+        selectedArtist = song.artist;
+        selectedAlbum = song.album;
+        selectedDurationMs = song.durationMs;
+        status.setText(autoStart
+            ? "Starting sync…"
+            : "Uploaded to Library · play nearby and tap Listen.");
+        progress.setProgress(0);
+        resetDisplayedTime();
+        listen.setEnabled(true);
+        mobile.show(Tab.PLAYER);
+        fetchLyricsAsync(
+            "upload:" + song.id + ":" + song.title,
+            song.title, song.artist, song.album,
+            song.durationMs > 0 ? Math.round(song.durationMs / 1000.0f) : 0, "");
+        if (autoStart) startWithMic(false);
+    }
+
+    private void deleteUploadedSong(UploadLibrary.UploadedSong song) {
+        if (song == null || uploadLibrary == null) return;
+        logWriter.execute(() -> {
+            UploadLibrary.Data next = uploadLibrary.removeUpload(song.id);
+            ui.post(() -> {
+                uploadData = next;
+                refreshLibraryScreen();
+            });
+        });
+    }
+
+    private void promptCreatePlaylist() {
+        promptCreatePlaylistAndOptionallyAdd(null);
+    }
+
+    private void promptCreatePlaylistAndOptionallyAdd(UploadLibrary.UploadedSong songToAdd) {
+        EditText input = new EditText(this);
+        input.setHint("Playlist name");
+        input.setSingleLine(true);
+        new AlertDialog.Builder(this)
+            .setTitle("New playlist")
+            .setView(input)
+            .setPositiveButton("Create", (d, w) -> {
+                String name = input.getText() == null ? "" : input.getText().toString().trim();
+                if (name.isEmpty() || uploadLibrary == null) return;
+                logWriter.execute(() -> {
+                    UploadLibrary.Playlist created = uploadLibrary.createPlaylist(name);
+                    if (created != null && songToAdd != null) {
+                        uploadLibrary.addSongToPlaylist(created.id, songToAdd.id);
+                    }
+                    UploadLibrary.Data next = uploadLibrary.load();
+                    ui.post(() -> {
+                        uploadData = next;
+                        refreshLibraryScreen();
+                    });
+                });
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+
+    private void promptAddSongToPlaylist(UploadLibrary.UploadedSong song) {
+        if (song == null) return;
+        List<UploadLibrary.Playlist> playlists = uploadData.playlists;
+        if (playlists.isEmpty()) {
+            promptCreatePlaylistAndOptionallyAdd(song);
+            return;
+        }
+        String[] labels = new String[playlists.size() + 1];
+        for (int i = 0; i < playlists.size(); i++) {
+            labels[i] = playlists.get(i).name + " (" + playlists.get(i).songIds.size() + ")";
+        }
+        labels[playlists.size()] = "+ Create new playlist";
+        new AlertDialog.Builder(this)
+            .setTitle("Add “" + song.title + "” to playlist")
+            .setItems(labels, (d, which) -> {
+                if (which == playlists.size()) {
+                    promptCreatePlaylistAndOptionallyAdd(song);
+                } else {
+                    String pid = playlists.get(which).id;
+                    logWriter.execute(() -> {
+                        UploadLibrary.Data next = uploadLibrary.addSongToPlaylist(pid, song.id);
+                        ui.post(() -> {
+                            uploadData = next;
+                            refreshLibraryScreen();
+                        });
+                    });
+                }
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+
+    private void openPlaylistDialog(String playlistId) {
+        if (playlistId == null || uploadLibrary == null) return;
+        UploadLibrary.Data data = uploadData;
+        UploadLibrary.Playlist found = null;
+        for (UploadLibrary.Playlist p : data.playlists) {
+            if (p.id.equals(playlistId)) {
+                found = p;
+                break;
+            }
+        }
+        if (found == null) return;
+        final UploadLibrary.Playlist playlist = found;
+        java.util.Map<String, UploadLibrary.UploadedSong> songById = data.songMap();
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(MobileUi.BACKGROUND);
         root.setPadding(mobile.dp(18), mobile.dp(12), mobile.dp(18), mobile.dp(8));
-
-        EditText searchBox = new EditText(this);
-        searchBox.setHint("Search title, artist, album, outcome…");
-        searchBox.setSingleLine(true);
-        searchBox.setTextSize(14);
-        searchBox.setPadding(mobile.dp(10), mobile.dp(8), mobile.dp(10), mobile.dp(8));
-        root.addView(searchBox, new LinearLayout.LayoutParams(-1, -2));
-
-        LinearLayout controls = new LinearLayout(this);
-        controls.setOrientation(LinearLayout.HORIZONTAL);
-        controls.setPadding(0, mobile.dp(8), 0, mobile.dp(8));
-        Button typeBtn = new Button(this);
-        Button sortBtn = new Button(this);
-        Button groupBtn = new Button(this);
-        for (Button b : new Button[] {typeBtn, sortBtn, groupBtn}) {
-            b.setAllCaps(false);
-            b.setTextSize(12);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1f);
-            lp.setMarginEnd(mobile.dp(4));
-            controls.addView(b, lp);
-        }
-        root.addView(controls, new LinearLayout.LayoutParams(-1, -2));
 
         ScrollView scroll = new ScrollView(this) {
             @Override
             protected void onMeasure(int widthSpec, int heightSpec) {
-                int maxH = mobile.dp(340);
-                super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST));
+                super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(mobile.dp(320), MeasureSpec.AT_MOST));
             }
         };
-        LinearLayout listContainer = new LinearLayout(this);
-        listContainer.setOrientation(LinearLayout.VERTICAL);
-        scroll.addView(listContainer);
+        LinearLayout rows = mobile.column();
+        scroll.addView(rows);
         root.addView(scroll, new LinearLayout.LayoutParams(-1, -2));
 
-        final SimpleDateFormat fmt = new SimpleDateFormat("MMM d · HH:mm", Locale.getDefault());
-        final Runnable render = () -> {
-            typeBtn.setText(filterType[0] == null ? "All types" : filterType[0].label);
-            sortBtn.setText(sortOrder[0].label);
-            groupBtn.setText(groupedMode[0] ? "Grouped" : "Events");
-            listContainer.removeAllViews();
-            List<HistoryEntry> base = groupedMode[0]
-                ? HistoryFilter.groupByRecording(historyEntries)
-                : historyEntries;
-            List<HistoryEntry> shown = HistoryFilter.filter(
-                base, searchQuery[0], filterType[0], sortOrder[0]);
-            if (shown.isEmpty()) {
-                TextView empty = new TextView(this);
-                empty.setText(historyEntries.isEmpty()
-                    ? "No recognition or sync history recorded yet."
-                    : "No matching history entries.");
-                empty.setTextSize(14);
-                empty.setPadding(0, mobile.dp(12), 0, mobile.dp(12));
-                listContainer.addView(empty);
-                return;
-            }
-            for (HistoryEntry entry : shown) {
-                LinearLayout row = new LinearLayout(this);
-                row.setOrientation(LinearLayout.VERTICAL);
-                row.setPadding(mobile.dp(6), mobile.dp(8), mobile.dp(6), mobile.dp(8));
-                TextView head = new TextView(this);
-                head.setText(entry.displayTitle());
-                head.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-                head.setTextSize(14);
-                row.addView(head);
-                String meta = entry.type.label + " · " + fmt.format(new Date(entry.timestampMs));
-                if (!entry.album.isEmpty()) meta += " · " + entry.album;
-                if (Double.isFinite(entry.confidence)) {
-                    meta += String.format(Locale.ROOT, " · %.0f%%", entry.confidence * 100.0);
-                } else if (!entry.outcome.isEmpty()) {
-                    meta += " · " + entry.outcome;
-                }
-                TextView sub = new TextView(this);
-                sub.setText(meta);
-                sub.setTextSize(12);
-                row.addView(sub);
-                row.setOnClickListener(v -> showHistoryEntryDetails(entry));
-                listContainer.addView(row);
-            }
-        };
+        final AlertDialog[] holder = new AlertDialog[1];
+        if (playlist.songIds.isEmpty()) {
+            mobile.append(rows, mobile.caption(
+                "This playlist has no uploaded songs yet. Tap Add song below.",
+                14, MobileUi.MUTED), 8);
+        } else {
+            for (String sid : playlist.songIds) {
+                UploadLibrary.UploadedSong song = songById.get(sid);
+                if (song == null) continue;
+                LinearLayout row = mobile.row();
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(0, mobile.dp(6), 0, mobile.dp(6));
+                TextView label = mobile.caption(song.displayTitle(), 14, Color.WHITE);
+                label.setMaxLines(1);
+                label.setEllipsize(TextUtils.TruncateAt.END);
+                row.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
 
-        searchBox.addTextChangedListener(new TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
-                searchQuery[0] = s == null ? "" : s.toString();
-                render.run();
-            }
-            @Override public void afterTextChanged(Editable s) {}
-        });
-        typeBtn.setOnClickListener(v -> {
-            HistoryEntry.EventType[] vals = HistoryEntry.EventType.values();
-            if (filterType[0] == null) filterType[0] = vals[0];
-            else {
-                int nextIdx = filterType[0].ordinal() + 1;
-                filterType[0] = nextIdx < vals.length ? vals[nextIdx] : null;
-            }
-            render.run();
-        });
-        sortBtn.setOnClickListener(v -> {
-            HistoryFilter.SortOrder[] vals = HistoryFilter.SortOrder.values();
-            sortOrder[0] = vals[(sortOrder[0].ordinal() + 1) % vals.length];
-            render.run();
-        });
-        groupBtn.setOnClickListener(v -> {
-            groupedMode[0] = !groupedMode[0];
-            render.run();
-        });
-        render.run();
-
-        new AlertDialog.Builder(this)
-            .setTitle("History (" + historyEntries.size() + ")")
-            .setView(root)
-            .setPositiveButton("Close", null)
-            .setNeutralButton("Export JSONL", (d, w) -> pickHistoryExportDestination())
-            .setNegativeButton("Clear all", (d, w) -> new AlertDialog.Builder(this)
-                .setTitle("Clear all history?")
-                .setMessage("This removes all saved recognition and playback history on this device.")
-                .setPositiveButton("Clear", (d2, w2) -> {
-                    if (historyStore == null) return;
+                Button playBtn = mobile.button("Sync", true, () -> {
+                    if (holder[0] != null) holder[0].dismiss();
+                    syncUploadedSong(song);
+                });
+                Button rmBtn = mobile.button("×", false, () -> {
                     logWriter.execute(() -> {
-                        historyStore.clear();
+                        UploadLibrary.Data next = uploadLibrary.removeSongFromPlaylist(playlist.id, song.id);
                         ui.post(() -> {
-                            historyEntries = new ArrayList<>();
-                            Runnable hook = onHistoryUpdatedHook;
-                            if (hook != null) hook.run();
-                            status.setText("History cleared.");
+                            uploadData = next;
+                            refreshLibraryScreen();
+                            if (holder[0] != null) holder[0].dismiss();
+                            openPlaylistDialog(playlist.id);
                         });
                     });
-                })
+                });
+                for (Button b : new Button[] {playBtn, rmBtn}) {
+                    b.setTextSize(12);
+                    b.setMinimumHeight(mobile.dp(34));
+                    b.setPadding(mobile.dp(10), mobile.dp(4), mobile.dp(10), mobile.dp(4));
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+                    lp.setMarginStart(mobile.dp(6));
+                    row.addView(b, lp);
+                }
+                rows.addView(row);
+            }
+        }
+
+        holder[0] = new AlertDialog.Builder(this)
+            .setTitle(playlist.name)
+            .setView(root)
+            .setPositiveButton("Close", null)
+            .setNeutralButton("+ Add song", (d, w) -> promptPickSongForPlaylist(playlist))
+            .setNegativeButton("Delete list", (d, w) -> new AlertDialog.Builder(this)
+                .setTitle("Delete playlist “" + playlist.name + "”?")
+                .setMessage("Uploaded audio files will remain in your Uploaded songs list.")
+                .setPositiveButton("Delete", (d2, w2) -> logWriter.execute(() -> {
+                    UploadLibrary.Data next = uploadLibrary.deletePlaylist(playlist.id);
+                    ui.post(() -> {
+                        uploadData = next;
+                        refreshLibraryScreen();
+                    });
+                }))
                 .setNegativeButton("Cancel", null)
                 .show())
+            .show();
+    }
+
+    private void promptPickSongForPlaylist(UploadLibrary.Playlist playlist) {
+        List<UploadLibrary.UploadedSong> all = uploadData.songs;
+        List<UploadLibrary.UploadedSong> available = new ArrayList<>();
+        for (UploadLibrary.UploadedSong s : all) {
+            if (!playlist.songIds.contains(s.id)) available.add(s);
+        }
+        if (available.isEmpty()) {
+            new AlertDialog.Builder(this)
+                .setTitle(playlist.name)
+                .setMessage(all.isEmpty()
+                    ? "Upload an audio file first using + Upload audio."
+                    : "All uploaded songs are already in this playlist.")
+                .setPositiveButton("Upload audio", (d, w) -> pickAudio())
+                .setNegativeButton("Close", null)
+                .show();
+            return;
+        }
+        String[] labels = new String[available.size()];
+        for (int i = 0; i < available.size(); i++) {
+            labels[i] = available.get(i).displayTitle();
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("Add song to “" + playlist.name + "”")
+            .setItems(labels, (d, which) -> {
+                String sid = available.get(which).id;
+                logWriter.execute(() -> {
+                    UploadLibrary.Data next = uploadLibrary.addSongToPlaylist(playlist.id, sid);
+                    ui.post(() -> {
+                        uploadData = next;
+                        refreshLibraryScreen();
+                        openPlaylistDialog(playlist.id);
+                    });
+                });
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+
+    private void confirmClearHistory() {
+        new AlertDialog.Builder(this)
+            .setTitle("Clear past songs?")
+            .setMessage("This removes all saved recognition and playback history on this device.")
+            .setPositiveButton("Clear", (d, w) -> {
+                if (historyStore == null) return;
+                logWriter.execute(() -> {
+                    historyStore.clear();
+                    ui.post(() -> {
+                        historyEntries = new ArrayList<>();
+                        refreshLibraryScreen();
+                        status.setText("Past songs cleared.");
+                    });
+                });
+            })
+            .setNegativeButton("Cancel", null)
             .show();
     }
 
@@ -7445,7 +7854,7 @@ public final class MainActivity extends Activity {
         if (entry == null) return;
         SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault());
         StringBuilder msg = new StringBuilder();
-        msg.append("Event: ").append(entry.type.label).append('\n');
+        msg.append("Latest: ").append(entry.type.label).append('\n');
         msg.append("When: ").append(fmt.format(new Date(entry.timestampMs))).append('\n');
         if (!entry.artist.isEmpty()) msg.append("Artist: ").append(entry.artist).append('\n');
         if (!entry.album.isEmpty()) msg.append("Album: ").append(entry.album).append('\n');
@@ -7455,6 +7864,28 @@ public final class MainActivity extends Activity {
         if (!entry.outcome.isEmpty()) msg.append("Outcome: ").append(entry.outcome).append('\n');
         if (Double.isFinite(entry.confidence)) {
             msg.append(String.format(Locale.ROOT, "Confidence: %.0f%%\n", entry.confidence * 100.0));
+        }
+        String gk = entry.stableGroupKey();
+        List<HistoryEntry> related = new ArrayList<>();
+        for (HistoryEntry h : historyEntries) {
+            if (h != null && h.stableGroupKey().equals(gk)) {
+                related.add(h);
+            }
+        }
+        if (related.size() > 1) {
+            msg.append("\nActivity log (").append(related.size()).append("):\n");
+            int start = Math.max(0, related.size() - 6);
+            for (int i = related.size() - 1; i >= start; i--) {
+                HistoryEntry h = related.get(i);
+                msg.append("• ").append(fmt.format(new Date(h.timestampMs)))
+                    .append(" · ").append(h.type.label);
+                if (Double.isFinite(h.confidence)) {
+                    msg.append(String.format(Locale.ROOT, " (%.0f%%)", h.confidence * 100.0));
+                } else if (!h.outcome.isEmpty()) {
+                    msg.append(" (").append(h.outcome).append(')');
+                }
+                msg.append('\n');
+            }
         }
         AlertDialog.Builder b = new AlertDialog.Builder(this)
             .setTitle(entry.displayTitle())
