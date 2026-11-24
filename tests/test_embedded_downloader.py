@@ -1416,3 +1416,34 @@ def test_primary_options_prefers_android_vr_and_ipv4(tmp_path, monkeypatch):
     assert opts["source_address"] == "0.0.0.0"
     assert opts["extractor_args"]["youtube"]["player_client"][0] == "android_vr"
     assert ed.FAST_FETCH_BUDGET_S >= 18.0
+
+
+def test_live_title_allows_official_live_video_and_performance(monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    live_title = "Kasih Sayang Kepada Orang Tua (Live Version)"
+    live_words = set(ed.normalized(live_title).split())
+    live_text = ed.normalized(live_title)
+    assert not ed._has_forbidden_alternate(
+        ed.normalized("Mawang - Kasih Sayang Kepada Orang Tua (Official Live Video)"),
+        live_words,
+        live_text,
+    )
+    assert not ed._has_forbidden_alternate(
+        ed.normalized("Mawang - Kasih Sayang Kepada Orang Tua (Live Performance)"),
+        live_words,
+        live_text,
+    )
+
+    studio_title = "Dreams"
+    studio_words = set(ed.normalized(studio_title).split())
+    studio_text = ed.normalized(studio_title)
+    assert ed._has_forbidden_alternate(
+        ed.normalized("Fleetwood Mac - Dreams (Official Live Video)"),
+        studio_words,
+        studio_text,
+    )
+    assert ed._has_forbidden_alternate(
+        ed.normalized("Fleetwood Mac - Dreams (Live Performance)"),
+        studio_words,
+        studio_text,
+    )

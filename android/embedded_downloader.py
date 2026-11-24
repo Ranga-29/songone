@@ -421,9 +421,10 @@ def _has_forbidden_alternate(extra, expected_words, expected_text=""):
     for word in ALTERNATE_CONDITIONAL:
         if word not in expected_words and re.search(rf"\b{word}\b", extra):
             return True
-    for match in LIVE_PHRASE_RE.finditer(extra):
-        if match.group(0) not in expected_text:
-            return True
+    if "live" not in expected_words and "concert" not in expected_words:
+        for match in LIVE_PHRASE_RE.finditer(extra):
+            if match.group(0) not in expected_text:
+                return True
     return False
 
 
@@ -967,7 +968,7 @@ def fetch(
             or info.get("channel_is_verified") is True
             or any(compact_channel.startswith(lbl) for lbl in LABEL_CHANNELS)
         )
-        if not is_official:
+        if not is_official and "live" not in expected_words and "concert" not in expected_words:
             desc = normalized((info.get("description") or "")[:500])
             for match in LIVE_DESCRIPTION_RE.finditer(desc):
                 if match.group(0) not in expected_text:
