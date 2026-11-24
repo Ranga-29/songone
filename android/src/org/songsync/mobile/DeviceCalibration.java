@@ -11,19 +11,21 @@ import java.util.Map;
  */
 final class DeviceCalibration {
     enum OutputDeviceType {
-        BUILT_IN_SPEAKER("built_in_speaker", "Built-in speaker"),
-        WIRED_HEADPHONES("wired_headphones", "Wired headphones"),
-        BLUETOOTH_A2DP("bluetooth_a2dp", "Bluetooth audio"),
-        USB_AUDIO("usb_audio", "USB audio"),
-        EXTERNAL_SPEAKER("external_speaker", "External speaker"),
-        UNKNOWN("unknown", "Unknown output");
+        BUILT_IN_SPEAKER("built_in_speaker", "Built-in speaker", 0),
+        WIRED_HEADPHONES("wired_headphones", "Wired headphones", 20),
+        BLUETOOTH_A2DP("bluetooth_a2dp", "Bluetooth audio", 50),
+        USB_AUDIO("usb_audio", "USB audio", 20),
+        EXTERNAL_SPEAKER("external_speaker", "External speaker", 0),
+        UNKNOWN("unknown", "Unknown output", 0);
 
         final String id;
         final String displayName;
+        final int defaultOffsetMs;
 
-        OutputDeviceType(String id, String displayName) {
+        OutputDeviceType(String id, String displayName, int defaultOffsetMs) {
             this.id = id;
             this.displayName = displayName;
+            this.defaultOffsetMs = defaultOffsetMs;
         }
 
         static OutputDeviceType fromRouteLabel(String routeLabel) {
@@ -71,6 +73,10 @@ final class DeviceCalibration {
 
         int activeOffsetMs() {
             return isUsable() ? (int) Math.round(learnedOffsetMs) : 0;
+        }
+
+        int effectiveOffsetMs() {
+            return isUsable() ? (int) Math.round(learnedOffsetMs) : deviceType.defaultOffsetMs;
         }
 
         boolean recordMeasurement(

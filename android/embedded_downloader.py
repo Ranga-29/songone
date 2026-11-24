@@ -32,7 +32,9 @@ EXPLICIT_VERSION_RE = re.compile(r"\b(?:explicit|dirty|uncensored|nsfw|parental 
 CLEAN_VERSION_RE = re.compile(
     r"\b(?:clean(?:\s+(?:version|edit|mix|audio))?|radio\s+(?:edit|version)|censored|edited\s+version)\b"
 )
-ALTERNATE_CONDITIONAL_PHRASES = re.compile(r"\b(?:sped up|slowed|bass boosted)\b")
+ALTERNATE_CONDITIONAL_PHRASES = re.compile(
+    r"\b(?:sped up|slowed|bass boosted|lo fi|fan made|all heroes|status video)\b"
+)
 ALTERNATE_CONDITIONAL = (
     "live",
     "concert",
@@ -49,6 +51,15 @@ ALTERNATE_CONDITIONAL = (
     "karaoke",
     "instrumental",
     "acoustic",
+    "lofi",
+    "flip",
+    "reverb",
+    "8d",
+    "status",
+    "whatsapp",
+    "fanmade",
+    "shorts",
+    "bgm",
     "coachella",
     "glastonbury",
     "wembley",
@@ -427,7 +438,14 @@ def _has_clean_tag(text):
     return bool(CLEAN_VERSION_RE.search(text))
 
 
-def ranked_videos(title, artist, entries, clean_only=False, require_clean_tag=False):
+def ranked_videos(
+    title,
+    artist,
+    entries,
+    clean_only=False,
+    require_clean_tag=False,
+    expected_duration_s=0,
+):
     title_variants, album = _title_variants(title)
     names = {
         normalized(artist),
@@ -443,6 +461,13 @@ def ranked_videos(title, artist, entries, clean_only=False, require_clean_tag=Fa
     if not title_variants:
         return []
     compact = {name.replace(" ", "") for name in names}
+    for name in names:
+        parts = name.split()
+        if len(parts) >= 2:
+            for j in range(2, len(parts) + 1):
+                joined = "".join(parts[:j])
+                if len(joined) >= 7:
+                    compact.add(joined)
     shortened = set()
     for name in names:
         parts = name.split()
@@ -473,7 +498,14 @@ def ranked_videos(title, artist, entries, clean_only=False, require_clean_tag=Fa
         duration = entry.get("duration")
         if isinstance(duration, (int, float)) and duration > MAX_DURATION_S:
             continue
+        if (
+            expected_duration_s >= 120
+            and isinstance(duration, (int, float))
+            and 0 < duration < expected_duration_s * 0.55
+        ):
+            continue
         name = f" {normalized(entry.get('title') or '')} "
+        compact_name = name.replace(" ", "")
         channel = normalized(entry.get("channel") or entry.get("uploader") or "")
         compact_channel = channel.replace(" ", "")
         artist_channel = compact_channel in artist_channels or any(
@@ -486,6 +518,7 @@ def ranked_videos(title, artist, entries, clean_only=False, require_clean_tag=Fa
         exact_credit = any(
             f" {credit} " in name
             or (len(credit) >= 4 and f" {romanized_fold(credit)} " in f" {romanized_fold(name)} ")
+            or (len(credit) >= 7 and credit in compact_name)
             for credit in (names | compact)
         )
         short_credit = any(f" {credit} " in name for credit in shortened)
@@ -544,6 +577,17 @@ def ranked_videos(title, artist, entries, clean_only=False, require_clean_tag=Fa
                 and " lyrics " not in extra
             )
         )
+        dur_score = 0
+        if isinstance(duration, (int, float)) and duration > 0:
+            if expected_duration_s >= 120:
+                if abs(duration - expected_duration_s) <= 15:
+                    dur_score = 5
+                elif duration < expected_duration_s * 0.80 or duration > expected_duration_s * 1.45:
+                    dur_score = -10
+            elif duration < 95:
+                dur_score = -8
+            elif duration < 130:
+                dur_score = -4
         score = (
             4 * artist_channel
             + 3 * exact_credit
@@ -557,6 +601,7 @@ def ranked_videos(title, artist, entries, clean_only=False, require_clean_tag=Fa
             - (3 if music_video and not official_audio else 0)
             - (4 if video_remaster and not official_audio else 0)
             + lang_score
+            + dur_score
         )
         ranked.append((score, ident))
     ranked.sort(key=lambda item: item[0], reverse=True)
@@ -596,6 +641,7 @@ def _iter_search(
     fast_mode=False,
     short_track=False,
     err_sink=None,
+    expected_duration_s=0,
 ):
     title_without_album, album = song_source(title)
     base_title = strip_edition_suffixes(title_without_album) or title_without_album
@@ -671,9 +717,10 @@ def _iter_search(
                     entries,
                     clean_only=clean_only,
                     require_clean_tag=require_clean_tag,
+                    expected_duration_s=expected_duration_s,
                 )
                 if clean_only
-                else ranked_videos(title, artist, entries)
+                else ranked_videos(title, artist, entries, expected_duration_s=expected_duration_s)
             )
             for link in ranked:
                 if link not in seen:
@@ -782,6 +829,7 @@ def fetch(
     track_is_explicit=False,
     fast_mode=False,
     short_track=False,
+    expected_duration_s=0,
 ):
     if not active.isActive():
         return None
@@ -892,13 +940,21 @@ def fetch(
                 if match.group(0) not in expected_text:
                     record_error("Skipping live performance video.")
                     return "Skipping live performance video."
+        if (
+            expected_duration_s >= 120
+            and isinstance(dur, (int, float))
+            and 0 < dur < expected_duration_s * 0.55
+        ):
+            record_error("Skipping truncated or partial clip.")
+            return "Skipping truncated or partial clip."
         if _language_penalty(set(video_title.split()), expected_langs) is None:
             record_error("Skipping mismatched language version.")
             return "Skipping mismatched language version."
         # Tighten fetch deadline only after a short candidate (< 140s) clears all rejection filters,
-        # so rejected teasers/clips never poison the budget of longer songs like Free Bird.
+        # and never when expected_duration_s already confirms the song is full-length.
         if (
             not high_quality
+            and expected_duration_s < SHORT_DURATION_S
             and isinstance(dur, (int, float))
             and 0 < dur < SHORT_DURATION_S
             and not short_state["active"]
@@ -1069,8 +1125,11 @@ def fetch(
                     "fast_mode": fast_mode,
                     "short_track": short_state["active"],
                 }
-                if "err_sink" in inspect.signature(_iter_search).parameters:
+                search_params = inspect.signature(_iter_search).parameters
+                if "err_sink" in search_params:
                     search_kwargs["err_sink"] = record_error
+                if "expected_duration_s" in search_params and expected_duration_s > 0:
+                    search_kwargs["expected_duration_s"] = expected_duration_s
                 candidates = (
                     search(title, artist, is_active=still_running)
                     if search is not _DEFAULT_SEARCH

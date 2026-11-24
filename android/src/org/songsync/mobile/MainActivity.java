@@ -238,7 +238,6 @@ public final class MainActivity extends Activity {
     private String lastLoggedLyricReqKey = "";
     private int lyricBackwardJumps;
     private String lastLyricBackwardDesc = "";
-    private Button lyricsAltToggle;
     private Button lyricsDiagToggle;
     private ScrollView lyricsDiagScroll;
     private TextView lyricsDiagView;
@@ -686,7 +685,7 @@ public final class MainActivity extends Activity {
         libraryEntries = libraryStore.load();
         historyStore = new HistoryStore(getFilesDir());
         historyEntries = historyStore.load();
-        deviceCalibration.loadJsonString(prefs().getString("device_cal_profiles_v1", ""));
+        deviceCalibration.loadJsonString(prefs().getString("device_cal_profiles_v2", ""));
         PlaybackKeepAliveService.setStopCallback(() -> ui.post(() -> {
             if (!isDestroyed() && session != null) finishSession("Stopped.");
         }));
@@ -1017,18 +1016,14 @@ public final class MainActivity extends Activity {
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
         lyricsHeader = mobile.caption("Lyrics", 13, MobileUi.ACCENT);
         lyricsHeader.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        lyricsHeader.setOnClickListener(v -> toggleLyricsDiag());
+        lyricsHeader.setOnClickListener(v -> {
+            if (devMode) toggleLyricsDiag();
+        });
         headerRow.addView(lyricsHeader, new LinearLayout.LayoutParams(0, -2, 1));
-        lyricsAltToggle = mobile.button("Ver 1/1", false, this::cycleLyricsAlternate);
-        lyricsAltToggle.setTextSize(11);
-        lyricsAltToggle.setPadding(mobile.dp(8), mobile.dp(4), mobile.dp(8), mobile.dp(4));
-        lyricsAltToggle.setVisibility(View.GONE);
-        LinearLayout.LayoutParams altLp = new LinearLayout.LayoutParams(-2, -2);
-        altLp.setMarginEnd(mobile.dp(6));
-        headerRow.addView(lyricsAltToggle, altLp);
         lyricsDiagToggle = mobile.button("Diag", false, this::toggleLyricsDiag);
         lyricsDiagToggle.setTextSize(11);
         lyricsDiagToggle.setPadding(mobile.dp(8), mobile.dp(4), mobile.dp(8), mobile.dp(4));
+        lyricsDiagToggle.setVisibility(devMode ? View.VISIBLE : View.GONE);
         LinearLayout.LayoutParams diagLp = new LinearLayout.LayoutParams(-2, -2);
         diagLp.setMarginEnd(mobile.dp(6));
         headerRow.addView(lyricsDiagToggle, diagLp);
@@ -1067,22 +1062,24 @@ public final class MainActivity extends Activity {
         mobile.append(lyricsCard, lyricsDiagScroll, 6);
 
         lyricRows = mobile.column();
-        mobile.append(lyricsCard, lyricRows, 8);
-        lyricsPrev = mobile.caption("", 24, 0xb8ffffff);
+        mobile.append(lyricsCard, lyricRows, 10);
+        lyricsPrev = mobile.caption("", 16, 0x66ffffff);
         lyricsCurrent = new LyricSweepView(this);
         lyricsCurrent.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        lyricsSubtitle = mobile.caption("", 18, 0xffe5dfe6);
+        lyricsSubtitle = mobile.caption("", 15, 0xccd8d0dc);
         lyricsSubtitle.setTypeface(Typeface.DEFAULT, Typeface.NORMAL);
-        lyricsNext1 = mobile.caption("", 27, 0xccffffff);
-        lyricsNext2 = mobile.caption("", 25, 0xa8ffffff);
+        lyricsNext1 = mobile.caption("", 18, 0x8cffffff);
+        lyricsNext2 = mobile.caption("", 16, 0x55ffffff);
         for (TextView line : new TextView[] {lyricsPrev, lyricsCurrent, lyricsSubtitle, lyricsNext1, lyricsNext2}) {
             if (line != lyricsCurrent) {
-                if (line != lyricsSubtitle) line.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-                line.setMaxLines(line == lyricsSubtitle ? 6 : 5);
+                if (line == lyricsNext1) line.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+                int maxLines = line == lyricsSubtitle ? 4 : (line == lyricsNext1 ? 3 : 2);
+                line.setMaxLines(maxLines);
                 line.setEllipsize(TextUtils.TruncateAt.END);
             }
             line.setVisibility(View.GONE);
-            mobile.append(lyricRows, line, line == lyricsSubtitle ? 2 : 12);
+            int topGap = line == lyricsPrev ? 0 : (line == lyricsSubtitle ? 4 : (line == lyricsNext2 ? 8 : 14));
+            mobile.append(lyricRows, line, topGap);
         }
         lyricsPlain = mobile.caption("", 19, Color.WHITE);
         lyricsPlainScroll = new ScrollView(this) {
@@ -2243,83 +2240,12 @@ public final class MainActivity extends Activity {
     }
 
     private void toggleLyricsDiag() {
+        if (!devMode) {
+            lyricsDiagOpen = false;
+            return;
+        }
         lyricsDiagOpen = !lyricsDiagOpen;
         renderLyricsNow();
-    }
-
-    private void cycleLyricsAlternate() {
-        LyricsService.Lyrics cur = activeLyrics;
-        if (cur == null || cur.alternates.size() <= 1) return;
-        int nextIdx = (activeLyricsAltIndex + 1) % cur.alternates.size();
-        LyricsService.Lyrics rawPicked = cur.alternates.get(nextIdx).withAlternates(cur.alternates);
-        final String reqKey = lyricsRequestKey;
-        final Session active = session;
-        activeLyricsAltIndex = nextIdx;
-        activeLyrics = rawPicked;
-        activeLyricsTranslation = null;
-        displayedLyrics = null;
-        displayedTranslation = null;
-        displayedLyricIndex = Integer.MIN_VALUE;
-        lyricsAutoShiftSessionId = -1L;
-        lyricsAutoShiftTarget = null;
-        lyricsAutoShiftMs = 0;
-        lastLoggedLyricIdx = Integer.MIN_VALUE;
-        lastLoggedLyricEffPosMs = Integer.MIN_VALUE;
-        JSONObject evt = new JSONObject();
-        try {
-            evt.put("event", "lyrics_alt_selected");
-            evt.put("at_unix_ms", System.currentTimeMillis());
-            if (active != null) evt.put("session_id", active.sessionId);
-            evt.put("alt_index", nextIdx);
-            evt.put("alt_count", cur.alternates.size());
-            evt.put("lrc_duration_sec", rawPicked.durationSec);
-            evt.put("lrc_title", rawPicked.title);
-            logWriter.execute(() -> {
-                try {
-                    syncLog.mark(evt);
-                } catch (IOException ignored) {
-                }
-            });
-        } catch (JSONException ignored) {
-        }
-        recordLyricsDiagEntry(active, pcmPlayer, rawPicked);
-        renderLyricsNow();
-        if (active != null && !rawPicked.instrumental) {
-            Thread t = new Thread(() -> {
-                LyricAligner.VocalFeatures feat = ensureVocalFeatures(active);
-                if (feat == null || feat.numFrames < 10) return;
-                boolean fast = fastModeEnabled || active.fastMode || active.shortTrack;
-                LyricsService.Lyrics aligned = fast
-                    ? LyricAligner.alignSingleFast(rawPicked, feat, computeShazamAudioHintMs(active))
-                    : LyricAligner.alignSingle(rawPicked, feat, computeShazamAudioHintMs(active));
-                if (aligned == null || !reqKey.equals(lyricsRequestKey) || activeLyricsAltIndex != nextIdx) return;
-                ui.post(() -> {
-                    if (!reqKey.equals(lyricsRequestKey) || activeLyricsAltIndex != nextIdx) return;
-                    activeLyrics = aligned;
-                    displayedLyrics = null;
-                    lastLoggedLyricEffPosMs = Integer.MIN_VALUE;
-                    lastLoggedLyricAtNs = 0L;
-                    recordLyricsDiagEntry(session, pcmPlayer, aligned);
-                    renderLyricsNow();
-                });
-                if (LyricsService.shouldOfferEnglishSubtitles(aligned) && reqKey.equals(lyricsRequestKey)) {
-                    try {
-                        LyricsService.Translation translated = LyricsService.translateToEnglish(
-                            aligned, () -> reqKey.equals(lyricsRequestKey) && activeLyrics == aligned);
-                        if (translated != null) {
-                            ui.post(() -> {
-                                if (!reqKey.equals(lyricsRequestKey) || activeLyrics != aligned) return;
-                                activeLyricsTranslation = translated;
-                                renderLyricsNow();
-                            });
-                        }
-                    } catch (IOException | RuntimeException ignored) {
-                    }
-                }
-            }, "song-sync alt align");
-            t.setDaemon(true);
-            t.start();
-        }
     }
 
     private void updateLyricsAltAndDiagVisibility(
@@ -2332,17 +2258,9 @@ public final class MainActivity extends Activity {
         int effectivePosMs,
         int audioDurMs
     ) {
-        if (lyricsAltToggle != null) {
-            int altCount = lyrics != null ? lyrics.alternates.size() : 0;
-            if (altCount > 1) {
-                setTextIfChanged(lyricsAltToggle, "Ver " + (activeLyricsAltIndex + 1) + "/" + altCount);
-                lyricsAltToggle.setVisibility(View.VISIBLE);
-            } else {
-                lyricsAltToggle.setVisibility(View.GONE);
-            }
-        }
-        boolean showDiag = lyricsDiagOpen || devMode;
+        boolean showDiag = devMode && lyricsDiagOpen;
         if (lyricsDiagToggle != null) {
+            lyricsDiagToggle.setVisibility(devMode ? View.VISIBLE : View.GONE);
             setTextIfChanged(lyricsDiagToggle, showDiag ? "Diag ▾" : "Diag");
         }
         if (lyricsDiagView == null || lyricsDiagScroll == null) return;
@@ -2818,6 +2736,7 @@ public final class MainActivity extends Activity {
         int vis = devMode ? View.VISIBLE : View.GONE;
         devClear.setVisibility(vis);
         devPanel.setVisibility(vis);
+        if (lyricsDiagToggle != null) lyricsDiagToggle.setVisibility(vis);
         if (devMode) {
             Session active = session;
             StringBuilder header = new StringBuilder();
@@ -3608,6 +3527,9 @@ public final class MainActivity extends Activity {
                 final java.util.Map<String, Integer> verifiedIntroShiftByLink =
                     new java.util.concurrent.ConcurrentHashMap<>();
                 downloadRecording(active, discovered.displayName(), ".audio", file -> {
+                    LyricsService.Lyrics preLyrics = rawFetchedLyrics;
+                    final int expectedDurationSec = preLyrics != null && preLyrics.durationSec > 0
+                        ? preLyrics.durationSec : 0;
                     EmbeddedDownloader.CandidateVerifier audioVerifier = (candFile, link, versionKind, candTitle) -> {
                         if (session != active || verifierPre == null) return "ok";
                         Snapshot micSnap = verifierPre.window.snapshotInitial(
@@ -3618,6 +3540,17 @@ public final class MainActivity extends Activity {
                                 this, Uri.fromFile(candFile), () -> session == active);
                             if (candDecoded.matching.length < MIN_RECORDING_SAMPLES) {
                                 return "reject:too_short";
+                            }
+                            if (expectedDurationSec >= 120
+                                && candDecoded.durationMs() < expectedDurationSec * 580L
+                                && verifierRejections[0] < 3) {
+                                verifierRejections[0]++;
+                                String rej = link + " -> duration_too_short:" + (candDecoded.durationMs() / 1000)
+                                    + "s_vs_" + expectedDurationSec + "s";
+                                active.syncTracker.lastRejectionReason = rej;
+                                devLogStructured("candidate_rejected", "WARNING", rej, active,
+                                    System.nanoTime(), null, 0.0, 0L, null);
+                                return "reject:duration_too_short";
                             }
                             Matcher candMatcher = new Matcher(candDecoded.matching);
                             double rawAlignedHint = verOffsetHint;
@@ -3633,8 +3566,15 @@ public final class MainActivity extends Activity {
                                 micSnap.query, alignedHint, versionKind);
                             boolean longTrack = candDecoded.matching.length > 420 * Matcher.RATE;
                             double minSectionScore = longTrack ? 0.65 : 0.55;
+                            double micSq = 0.0;
+                            for (float s : micSnap.query) micSq += s * s;
+                            double micRms = Math.sqrt(micSq / Math.max(1, micSnap.query.length));
                             boolean provableMismatch = ("MISMATCH_TEMPO".equals(verdict.status) && verdict.score >= 0.40)
-                                || ("MISMATCH_SECTION".equals(verdict.status) && verdict.score >= minSectionScore);
+                                || ("MISMATCH_SECTION".equals(verdict.status) && verdict.score >= minSectionScore)
+                                || ("MISMATCH_AUDIO".equals(verdict.status)
+                                    && verifierRejections[0] < 2
+                                    && micSnap.query.length >= 6 * Matcher.RATE
+                                    && micRms >= 0.002);
                             if (!verdict.compatible && provableMismatch && verifierRejections[0] < 3) {
                                 verifierRejections[0]++;
                                 String rej = link + " -> " + verdict.status + ":" + verdict.reason;
@@ -3673,6 +3613,8 @@ public final class MainActivity extends Activity {
                     active.cleanMode = cleanOnly;
                     active.trackIsExplicit = trackIsExplicit;
                     LyricsService.Lyrics hintedLyrics = rawFetchedLyrics;
+                    int resolvedExpectedDur = hintedLyrics != null && hintedLyrics.durationSec > 0
+                        ? hintedLyrics.durationSec : expectedDurationSec;
                     boolean shortTrackHint = active.shortTrack
                         || (hintedLyrics != null && hintedLyrics.durationSec > 0
                             && PlaybackTiming.isShortTrack(hintedLyrics.durationSec * 1000));
@@ -3692,7 +3634,7 @@ public final class MainActivity extends Activity {
                                 });
                             }
                             return found;
-                        }, audioVerifier, cleanOnly, trackIsExplicit, fast, shortTrackHint);
+                        }, audioVerifier, cleanOnly, trackIsExplicit, fast, shortTrackHint, resolvedExpectedDur);
                     if (video != null && session == active && isSameLockedRecording(active, dlTrack)) {
                         active.hqVideoUrl = video;
                         active.preDecoded = verifiedDecodedByLink.get(video);
@@ -4033,10 +3975,13 @@ public final class MainActivity extends Activity {
                 || OnlineService.isTrackExplicitLookup(picked.title, picked.artist));
             active.cleanMode = cleanOnly;
             active.trackIsExplicit = trackIsExplicit;
+            LyricsService.Lyrics hintedLyrics = rawFetchedLyrics;
+            int expectedDur = searchDurSec > 0 ? searchDurSec
+                : (hintedLyrics != null && hintedLyrics.durationSec > 0 ? hintedLyrics.durationSec : 0);
             String video = EmbeddedDownloader.fetch(
                 this, picked, file, () -> session == active,
                 stage -> update(active, () -> status.setText(stage)),
-                null, null, cleanOnly, trackIsExplicit, active.fastMode, active.shortTrack);
+                null, null, cleanOnly, trackIsExplicit, active.fastMode, active.shortTrack, expectedDur);
             if (video != null) {
                 active.hqVideoUrl = video;
                 active.discoveredTrack = picked.withVideo(video);
@@ -5840,6 +5785,7 @@ public final class MainActivity extends Activity {
                     sigQuality.usable,
                     postJumpPending);
                 if (started && curPlayer != null && !active.liveLinkOpened
+                    && SpeakerSync.isBuiltInSpeakerLabel(curPlayer.routedOutputDevice)
                     && active.syncTracker.state == PlaybackTiming.SyncState.SYNCED
                     && active.syncTracker.verification == PlaybackTiming.VerificationStatus.VERIFIED_SYNCED
                     && obsErr != null && !curPlayer.hasCalibratedOffset) {
@@ -5849,7 +5795,7 @@ public final class MainActivity extends Activity {
                     double residualWithZeroOffset = obsErr.doubleValue() - curPlayer.activeSpeakerOffsetMs;
                     if (devProf.recordMeasurement(residualWithZeroOffset, true,
                         observation.score, idConf, sigQuality.usable, System.currentTimeMillis())) {
-                        prefs().edit().putString("device_cal_profiles_v1", deviceCalibration.toJsonString()).apply();
+                        prefs().edit().putString("device_cal_profiles_v2", deviceCalibration.toJsonString()).apply();
                         ui.post(this::refreshOutputDeviceStatus);
                     }
                 }
@@ -6677,7 +6623,7 @@ public final class MainActivity extends Activity {
                 calibratedSpeakerOffsetMs = 0;
                 DeviceCalibration.Profile devProf = deviceCalibration.getOrCreate(
                     routedOutputDevice, outputSampleRate, lowLatency, activeAudioMode.label);
-                activeSpeakerOffsetMs = devProf.activeOffsetMs();
+                activeSpeakerOffsetMs = devProf.effectiveOffsetMs();
                 calibrationLoaded = true;
                 return;
             }
@@ -7195,6 +7141,30 @@ public final class MainActivity extends Activity {
                 }
             }
             recordLyricsDiagEntry(previous, previousPlayer, activeLyrics);
+            if (previous.downloadedAudio && !previous.manualMode && previous.discoveredTrack != null
+                && libraryStore != null && previous.totalChecks >= 15
+                && previous.matchedChecks <= 2 && previous.noMatchChecks >= 12) {
+                final OnlineService.Track badTrack = previous.discoveredTrack;
+                if (cachedDownloadedTrack != null && badTrack.sameSong(cachedDownloadedTrack)) {
+                    clearDownload();
+                    cachedDecoded = null;
+                    cachedMatcher = null;
+                    cachedHasIntroShift = false;
+                    cachedIntroShiftMs = 0;
+                }
+                logWriter.execute(() -> {
+                    QueueModel.TrackEntry entry = libraryStore.findEntry(badTrack);
+                    if (entry != null) {
+                        File audioFile = libraryStore.audioFile(entry);
+                        if (audioFile != null && audioFile.isFile()) audioFile.delete();
+                        List<QueueModel.TrackEntry> updated = libraryStore.remove(entry);
+                        ui.post(() -> {
+                            libraryEntries = updated;
+                            refreshLibraryUi();
+                        });
+                    }
+                });
+            }
             previous.decoded = null;
         }
         if (previousPlayer != null) {
@@ -7855,7 +7825,7 @@ public final class MainActivity extends Activity {
             .setPositiveButton("Reset", (dialog, which) -> {
                 deviceCalibration.resetAll();
                 clearSpeakerCalibration();
-                prefs().edit().remove("device_cal_profiles_v1").apply();
+                prefs().edit().remove("device_cal_profiles_v1").remove("device_cal_profiles_v2").apply();
                 PcmPlayer p = pcmPlayer;
                 if (p != null) p.calibrationLoaded = false;
                 refreshOutputDeviceStatus();
@@ -7916,9 +7886,13 @@ public final class MainActivity extends Activity {
             label, rate, lowLat, activeAudioMode.label);
         String calText;
         if (devMode) {
-            calText = prof.isUsable()
-                ? String.format(Locale.ROOT, " (%+d ms · %.0f%%)", prof.activeOffsetMs(), prof.confidence * 100.0)
-                : " (uncalibrated)";
+            if (prof.isUsable()) {
+                calText = String.format(Locale.ROOT, " (%+d ms · %.0f%%)", prof.activeOffsetMs(), prof.confidence * 100.0);
+            } else if (prof.effectiveOffsetMs() != 0) {
+                calText = String.format(Locale.ROOT, " (%+d ms default)", prof.effectiveOffsetMs());
+            } else {
+                calText = " (uncalibrated)";
+            }
         } else {
             calText = prof.isUsable() ? " (calibrated)" : "";
         }

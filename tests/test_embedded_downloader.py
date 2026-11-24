@@ -1069,3 +1069,35 @@ def test_run_search_surfaces_exception_message(tmp_path, monkeypatch):
     )
     payload = json.loads(raw)
     assert "search socket timed out" in payload["error"]
+
+
+def test_ranked_videos_rejects_lofi_flip_and_short_fan_edits_by_duration(monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    entries = [
+        {
+            "id": "QXljJFu4nJk",
+            "title": "Idhu Varai (Lofi Flip)",
+            "channel": "Yuvan Shankar Raja - Topic",
+            "duration": 129,
+        },
+        {
+            "id": "-H_ETm5RbYY",
+            "title": "Idhu Varai song all Heroes version | Goa | Yuvan Shankar Raja",
+            "channel": "Iwin Talkies",
+            "duration": 121,
+        },
+        {
+            "id": "_-pdljs3KJA",
+            "title": "Yuvanshankar Raja | Goa - Idhu Varai Video",
+            "channel": "SonyMusicSouthVEVO",
+            "channel_is_verified": True,
+            "duration": 290,
+        },
+    ]
+    ranked = ed.ranked_videos(
+        'Idhu Varai (From "Goa")',
+        "Yuvan Shankar Raja, Ajesh Ashok & Andrea Jeremiah",
+        entries,
+        expected_duration_s=284,
+    )
+    assert ranked == ["https://www.youtube.com/watch?v=_-pdljs3KJA"]

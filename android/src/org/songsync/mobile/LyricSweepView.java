@@ -40,11 +40,11 @@ final class LyricSweepView extends TextView {
 
     LyricSweepView(Context context) {
         super(context);
-        setTextSize(32);
+        setTextSize(28);
         setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         setTextColor(Color.WHITE);
         setGravity(Gravity.TOP | Gravity.START);
-        setLineSpacing(0, 1.06f);
+        setLineSpacing(0, 1.12f);
         feather = 6 * getResources().getDisplayMetrics().density;
         forward = new LinearGradient(-feather, 0, feather, 0, Color.WHITE, 0x00ffffff, Shader.TileMode.CLAMP);
         backward = new LinearGradient(-feather, 0, feather, 0, 0x00ffffff, Color.WHITE, Shader.TileMode.CLAMP);
