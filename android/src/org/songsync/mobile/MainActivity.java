@@ -90,7 +90,6 @@ public final class MainActivity extends Activity {
     private static final int AUDIO_PICKER = 1;
     private static final int MIC_PERMISSION = 2;
     private static final int EXPORT_LOG = 3;
-    private static final int EXPORT_HISTORY = 5;
     private static final int MIC_RATE = 16000;
     private static final int[] ONLINE_CHECK_SECONDS = {2, 3, 5, 8, 12, 16, 20, 25, 30};
     private static final int[] FAST_ONLINE_CHECK_SECONDS = {2, 3, 4, 5, 7, 9, 12, 15, 18};
@@ -191,11 +190,9 @@ public final class MainActivity extends Activity {
         Collections.emptyList(), Collections.emptyList());
     private EditText librarySearchBox;
     private String librarySearchQuery = "";
-    private boolean pastSongsAllEvents;
     private LinearLayout libraryPlaylistsContainer;
     private LinearLayout libraryUploadsContainer;
     private LinearLayout libraryHistoryContainer;
-    private Button historyModeToggleBtn;
     private final DeviceCalibration.Manager deviceCalibration = new DeviceCalibration.Manager();
     private AudioDeviceCallback deviceCallback;
     private volatile String activeOutputRouteLabel = "";
@@ -1132,31 +1129,16 @@ public final class MainActivity extends Activity {
         TextView historyHeading = mobile.caption("Past songs played", 18, Color.WHITE);
         historyHeading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         historyHeader.addView(historyHeading, new LinearLayout.LayoutParams(0, -2, 1));
-        historyModeToggleBtn = mobile.button("Distinct", false, () -> {
-            pastSongsAllEvents = !pastSongsAllEvents;
-            refreshLibraryScreen();
-        });
-        historyModeToggleBtn.setTextSize(12);
-        historyModeToggleBtn.setMinimumHeight(mobile.dp(34));
-        historyModeToggleBtn.setPadding(mobile.dp(10), mobile.dp(4), mobile.dp(10), mobile.dp(4));
-        historyHeader.addView(historyModeToggleBtn, new LinearLayout.LayoutParams(-2, -2));
+        Button clearHistoryBtn = mobile.button("Clear", false, this::confirmClearHistory);
+        clearHistoryBtn.setTextSize(12);
+        clearHistoryBtn.setMinimumHeight(mobile.dp(36));
+        clearHistoryBtn.setPadding(mobile.dp(12), mobile.dp(4), mobile.dp(12), mobile.dp(4));
+        historyHeader.addView(clearHistoryBtn, new LinearLayout.LayoutParams(-2, -2));
         mobile.append(content, historyHeader, 18);
 
         LinearLayout historyPanel = mobile.panel();
         libraryHistoryContainer = mobile.column();
         mobile.append(historyPanel, libraryHistoryContainer, 0);
-        LinearLayout historyActions = mobile.row();
-        Button exportHistoryBtn = mobile.button("Export JSONL", false, this::pickHistoryExportDestination);
-        Button clearHistoryBtn = mobile.button("Clear", false, this::confirmClearHistory);
-        for (Button b : new Button[] {exportHistoryBtn, clearHistoryBtn}) {
-            b.setTextSize(12);
-            b.setMinimumHeight(mobile.dp(36));
-        }
-        LinearLayout.LayoutParams exLp = new LinearLayout.LayoutParams(0, -2, 1);
-        exLp.setMarginEnd(mobile.dp(8));
-        historyActions.addView(exportHistoryBtn, exLp);
-        historyActions.addView(clearHistoryBtn, new LinearLayout.LayoutParams(0, -2, 1));
-        mobile.append(historyPanel, historyActions, 10);
         mobile.append(content, historyPanel, 8);
     }
 
@@ -2866,10 +2848,6 @@ public final class MainActivity extends Activity {
         if (file == null) return;
         if (request == EXPORT_LOG) {
             exportSyncLog(file);
-            return;
-        }
-        if (request == EXPORT_HISTORY) {
-            exportHistoryLog(file);
             return;
         }
         if (request != AUDIO_PICKER) return;
@@ -7422,32 +7400,6 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void pickHistoryExportDestination() {
-        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
-        intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("application/octet-stream");
-        String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
-        intent.putExtra(Intent.EXTRA_TITLE, "song-sync-history-" + stamp + ".jsonl");
-        try {
-            startActivityForResult(intent, EXPORT_HISTORY);
-        } catch (ActivityNotFoundException error) {
-            status.setText("No file picker is available on this device.");
-        }
-    }
-
-    private void exportHistoryLog(Uri destination) {
-        if (historyStore == null) return;
-        logWriter.execute(() -> {
-            try (OutputStream output = getContentResolver().openOutputStream(destination)) {
-                if (output == null) throw new IOException("No output stream");
-                historyStore.export(output);
-                ui.post(() -> status.setText("History exported."));
-            } catch (IOException | RuntimeException error) {
-                ui.post(() -> status.setText("Couldn’t export history."));
-            }
-        });
-    }
-
     private void refreshLibraryScreen() {
         if (libraryPlaylistsContainer == null || libraryUploadsContainer == null
             || libraryHistoryContainer == null) {
@@ -7544,45 +7496,35 @@ public final class MainActivity extends Activity {
     }
 
     private void renderPastSongsSection() {
-        if (historyModeToggleBtn != null) {
-            historyModeToggleBtn.setText(pastSongsAllEvents ? "All events" : "Distinct");
-        }
         libraryHistoryContainer.removeAllViews();
-        List<HistoryEntry> base = pastSongsAllEvents
-            ? historyEntries
-            : HistoryFilter.groupByRecording(historyEntries);
+        List<HistoryEntry> distinct = HistoryFilter.recentDistinctSongs(historyEntries, 100);
         List<HistoryEntry> shown = HistoryFilter.filter(
-            base, librarySearchQuery, null, HistoryFilter.SortOrder.NEWEST);
+            distinct, librarySearchQuery, null, HistoryFilter.SortOrder.NEWEST);
         if (shown.isEmpty()) {
             libraryHistoryContainer.addView(mobile.caption(
-                historyEntries.isEmpty()
-                    ? "Past songs played and synced will appear here with details."
+                distinct.isEmpty()
+                    ? "No past songs yet."
                     : "No past songs match your search.",
                 13, MobileUi.MUTED));
             return;
         }
         SimpleDateFormat fmt = new SimpleDateFormat("MMM d · HH:mm", Locale.getDefault());
-        int cap = Math.min(shown.size(), 100);
-        for (int i = 0; i < cap; i++) {
-            HistoryEntry entry = shown.get(i);
+        for (HistoryEntry entry : shown) {
             LinearLayout row = mobile.column();
             row.setPadding(0, mobile.dp(7), 0, mobile.dp(7));
-            TextView head = mobile.caption(entry.displayTitle(), 15, Color.WHITE);
+            TextView head = mobile.caption(
+                entry.title.isEmpty() ? entry.displayTitle() : entry.title,
+                15,
+                Color.WHITE);
             head.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
             head.setMaxLines(1);
             head.setEllipsize(TextUtils.TruncateAt.END);
             row.addView(head);
             StringBuilder meta = new StringBuilder();
-            meta.append(entry.type.label).append(" · ").append(fmt.format(new Date(entry.timestampMs)));
-            if (!entry.album.isEmpty()) meta.append(" · ").append(entry.album);
-            if (!entry.released.isEmpty()) meta.append(" (").append(entry.released).append(')');
-            if (Double.isFinite(entry.confidence)) {
-                meta.append(String.format(Locale.ROOT, " · %.0f%%", entry.confidence * 100.0));
-            } else if (!entry.outcome.isEmpty()) {
-                meta.append(" · ").append(entry.outcome);
-            }
+            if (!entry.artist.isEmpty()) meta.append(entry.artist).append(" · ");
+            meta.append(fmt.format(new Date(entry.timestampMs)));
             TextView sub = mobile.caption(meta.toString(), 12, MobileUi.MUTED);
-            sub.setMaxLines(2);
+            sub.setMaxLines(1);
             sub.setEllipsize(TextUtils.TruncateAt.END);
             row.addView(sub);
             row.setOnClickListener(v -> showHistoryEntryDetails(entry));
@@ -7852,43 +7794,14 @@ public final class MainActivity extends Activity {
 
     private void showHistoryEntryDetails(HistoryEntry entry) {
         if (entry == null) return;
-        SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault());
+        SimpleDateFormat fmt = new SimpleDateFormat("MMM d, yyyy · HH:mm", Locale.getDefault());
         StringBuilder msg = new StringBuilder();
-        msg.append("Latest: ").append(entry.type.label).append('\n');
-        msg.append("When: ").append(fmt.format(new Date(entry.timestampMs))).append('\n');
         if (!entry.artist.isEmpty()) msg.append("Artist: ").append(entry.artist).append('\n');
         if (!entry.album.isEmpty()) msg.append("Album: ").append(entry.album).append('\n');
         if (!entry.released.isEmpty()) msg.append("Year: ").append(entry.released).append('\n');
-        if (!entry.recordingKey.isEmpty()) msg.append("Recording ID: ").append(entry.recordingKey).append('\n');
-        if (!entry.source.isEmpty()) msg.append("Source: ").append(entry.source).append('\n');
-        if (!entry.outcome.isEmpty()) msg.append("Outcome: ").append(entry.outcome).append('\n');
-        if (Double.isFinite(entry.confidence)) {
-            msg.append(String.format(Locale.ROOT, "Confidence: %.0f%%\n", entry.confidence * 100.0));
-        }
-        String gk = entry.stableGroupKey();
-        List<HistoryEntry> related = new ArrayList<>();
-        for (HistoryEntry h : historyEntries) {
-            if (h != null && h.stableGroupKey().equals(gk)) {
-                related.add(h);
-            }
-        }
-        if (related.size() > 1) {
-            msg.append("\nActivity log (").append(related.size()).append("):\n");
-            int start = Math.max(0, related.size() - 6);
-            for (int i = related.size() - 1; i >= start; i--) {
-                HistoryEntry h = related.get(i);
-                msg.append("• ").append(fmt.format(new Date(h.timestampMs)))
-                    .append(" · ").append(h.type.label);
-                if (Double.isFinite(h.confidence)) {
-                    msg.append(String.format(Locale.ROOT, " (%.0f%%)", h.confidence * 100.0));
-                } else if (!h.outcome.isEmpty()) {
-                    msg.append(" (").append(h.outcome).append(')');
-                }
-                msg.append('\n');
-            }
-        }
+        msg.append("Last played: ").append(fmt.format(new Date(entry.timestampMs)));
         AlertDialog.Builder b = new AlertDialog.Builder(this)
-            .setTitle(entry.displayTitle())
+            .setTitle(entry.title.isEmpty() ? entry.displayTitle() : entry.title)
             .setMessage(msg.toString().trim())
             .setNegativeButton("Close", null);
         if (!entry.title.isEmpty()) {
