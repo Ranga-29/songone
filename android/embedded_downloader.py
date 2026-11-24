@@ -30,7 +30,7 @@ SHORT_DURATION_S = 140
 SHORT_FETCH_BUDGET_S = 10.0
 EXPLICIT_VERSION_RE = re.compile(r"\b(?:explicit|dirty|uncensored|nsfw|parental advisory)\b")
 CLEAN_VERSION_RE = re.compile(
-    r"\b(?:clean(?:\s+(?:version|edit|mix|audio))?|radio\s+(?:edit|version)|censored|edited\s+version)\b"
+    r"\b(?:clean(?:\s+(?:version|edit|mix|audio|lyrics|video))?|radio\s+(?:edit|version|mix)|censored|edited\s+version|sfw|no\s+swear(?:ing)?)\b"
 )
 ALTERNATE_CONDITIONAL_PHRASES = re.compile(
     r"\b(?:sped up|slowed|bass boosted|lo fi|fan made|all heroes|status video)\b"
@@ -107,12 +107,12 @@ LANGUAGE_TAGS = frozenset(
 )
 SOURCE_CREDIT = re.compile(r'\s*\(from\s+["“]([^"”]+)["”]\)\s*$', re.IGNORECASE)
 EDITION_SUFFIX = re.compile(
-    r"\s*(?:\([^)]*(?:remaster(?:ed)?|version|mix|edit|mono|stereo|feat\.?|ft\.?|with\s+[^)]+|explicit|clean|\b\d{4}\b)[^)]*\)"
-    r"|\[[^\]]*(?:remaster(?:ed)?|version|mix|edit|audio|video|explicit|clean|\b\d{4}\b)[^\]]*\]"
+    r"\s*(?:\([^)]*(?:remaster(?:ed)?|version|mix|mixed|remix|edit|mono|stereo|feat\.?|ft\.?|with\s+[^)]+|audio|video|official|explicit|clean|deluxe|\b\d{4}\b)[^)]*\)"
+    r"|\[[^\]]*(?:remaster(?:ed)?|version|mix|mixed|remix|edit|mono|stereo|feat\.?|ft\.?|with\s+[^\]]+|audio|video|official|explicit|clean|deluxe|\b\d{4}\b)[^\]]*\]"
     r"|-\s*(?:(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?|(?:single|album|mono|stereo|original|soundtrack|radio)\s*(?:version|mix|edit)?|mono|stereo|\d{4}))\s*$",
     re.IGNORECASE,
 )
-TRAILING_PARENS = re.compile(r"\s*\([^)]+\)\s*$")
+TRAILING_PARENS = re.compile(r"\s*(?:\([^)]+\)|\[[^\]]+\])\s*$")
 CREDIT_SEPARATOR = re.compile(
     r"\s*,\s*|\s+&\s+|\s+(?:feat\.?|ft\.?|with)\s+|\s+×\s+", re.IGNORECASE
 )
@@ -130,6 +130,7 @@ PLAYABLE = (
     "bestaudio[filesize<=?48M]/worst[ext=mp4][height<=480]/best[filesize<=?48M]"
 )
 FAST_PLAYABLE = (
+    "bestaudio[ext=m4a][abr<=52][protocol^=http][protocol!*=m3u8][protocol!*=dash][filesize<=?20M]/"
     "bestaudio[ext=m4a][abr<=64][protocol^=http][protocol!*=m3u8][protocol!*=dash][filesize<=?24M]/"
     "bestaudio[ext=m4a][abr<=96][protocol^=http][protocol!*=m3u8][protocol!*=dash][filesize<=?24M]/"
     "bestaudio[ext=webm][abr<=72][protocol^=http][protocol!*=m3u8][protocol!*=dash][filesize<=?24M]/"
@@ -374,10 +375,20 @@ def strip_edition_suffixes(title):
 
 def _title_variants(raw_title):
     without_album, album = song_source(raw_title)
-    base = strip_edition_suffixes(without_album)
-    stripped_parens = TRAILING_PARENS.sub("", base).strip()
+    candidates = [without_album]
+    cur = without_album.strip()
+    while True:
+        updated = EDITION_SUFFIX.sub("", cur).strip()
+        if updated == cur or not updated:
+            break
+        candidates.append(updated)
+        cur = updated
+    stripped_parens = TRAILING_PARENS.sub("", cur).strip()
+    if stripped_parens:
+        candidates.append(stripped_parens)
+    candidates.append(raw_title)
     variants = []
-    for candidate in (without_album, base, stripped_parens, raw_title):
+    for candidate in candidates:
         norm = normalized(candidate)
         if norm and norm not in variants and (candidate != stripped_parens or len(norm) >= 4):
             variants.append(norm)
@@ -614,8 +625,8 @@ def ranked_videos(
     return [f"https://www.youtube.com/watch?v={ident}" for _, ident in ranked]
 
 
-def _run_search(query_text, fast_mode=False, err_sink=None):
-    limit = 3 if fast_mode else 8
+def _run_search(query_text, fast_mode=False, clean_only=False, err_sink=None):
+    limit = 6 if clean_only else (4 if fast_mode else 8)
     try:
         with YoutubeDL(
             {
@@ -651,32 +662,36 @@ def _iter_search(
 ):
     title_without_album, album = song_source(title)
     base_title = strip_edition_suffixes(title_without_album) or title_without_album
+    core_title = TRAILING_PARENS.sub("", base_title).strip() or base_title
     if not normalized(base_title):
         return
     lead_credit = CREDIT_SEPARATOR.split(artist or "", 1)[0].strip()
 
     seen = []
     if clean_only:
+        queries = []
+        if base_title != core_title:
+            queries.append(" ".join(part for part in (base_title, lead_credit, "clean") if part))
         if lead_credit:
-            queries = [
-                " ".join(part for part in (base_title, lead_credit, "clean version") if part),
-                " ".join(part for part in (base_title, lead_credit, "clean") if part),
-                " ".join(part for part in (base_title, lead_credit, "radio edit") if part),
-            ]
+            queries.extend([
+                " ".join(part for part in (core_title, lead_credit, "clean version") if part),
+                " ".join(part for part in (core_title, lead_credit, "clean") if part),
+                " ".join(part for part in (core_title, lead_credit, "radio edit") if part),
+            ])
             if not require_clean_tag:
                 queries.append(
                     " ".join(
-                        part for part in (base_title, album, lead_credit, "official audio") if part
+                        part for part in (core_title, album, lead_credit, "official audio") if part
                     )
                 )
         else:
-            queries = [
-                " ".join(part for part in (base_title, "clean version") if part),
-                " ".join(part for part in (base_title, "radio edit") if part),
-            ]
+            queries.extend([
+                " ".join(part for part in (core_title, "clean version") if part),
+                " ".join(part for part in (core_title, "radio edit") if part),
+            ])
             if not require_clean_tag:
                 queries.append(
-                    " ".join(part for part in (base_title, album, "official audio") if part)
+                    " ".join(part for part in (core_title, album, "official audio") if part)
                 )
     elif lead_credit:
         queries = [
@@ -695,6 +710,8 @@ def _iter_search(
     run_params = inspect.signature(_run_search).parameters
     if (fast_mode or short_track) and "fast_mode" in run_params:
         run_kwargs["fast_mode"] = True
+    if clean_only and "clean_only" in run_params:
+        run_kwargs["clean_only"] = True
     if err_sink is not None and "err_sink" in run_params:
         run_kwargs["err_sink"] = err_sink
     if (fast_mode or short_track) and len(queries) >= 2:
@@ -709,7 +726,7 @@ def _iter_search(
         for index, query in enumerate(queries):
             if is_active is not None and not is_active():
                 break
-            if index == 2 and (fast_mode or short_track or len(seen) >= 2):
+            if index == 2 and not clean_only and (fast_mode or short_track or len(seen) >= 2):
                 break
             entries = (
                 parallel_futures[index].result()
@@ -862,6 +879,7 @@ def fetch(
     phase_state = threading.local()
     attempted = set()
     skip_direct = bool(clean_only and track_is_explicit)
+    strict_clean_state = {"active": bool(clean_only and track_is_explicit)}
     remaining = [1 if skip_direct else 2]
     start_time = time.monotonic()
     short_state = {"active": bool(short_track and not high_quality)}
@@ -928,12 +946,19 @@ def fetch(
             if isinstance(age_limit, (int, float)) and age_limit >= 18:
                 record_error("Skipping age-restricted video in Clean mode.")
                 return "Skipping age-restricted video in Clean mode."
-            if _has_explicit_tag(f"{video_title} {channel}", expected_text):
+            tags_text = f" {normalized(' '.join(str(t) for t in (info.get('tags') or ())[:10]))} "
+            if _has_explicit_tag(f"{video_title} {channel}", expected_text) or _has_explicit_tag(
+                tags_text, expected_text
+            ):
                 record_error("Skipping explicit version in Clean mode.")
                 return "Skipping explicit version in Clean mode."
-            tags_text = f" {normalized(' '.join(str(t) for t in (info.get('tags') or ())[:10]))} "
             is_clean_cand = _has_clean_tag(video_title) or _has_clean_tag(tags_text)
-            if track_is_explicit and not is_clean_cand:
+            if not is_clean_cand:
+                desc_norm = f" {normalized((info.get('description') or '')[:600])} "
+                if _has_explicit_tag(desc_norm, expected_text):
+                    record_error("Skipping explicit description in Clean mode.")
+                    return "Skipping explicit description in Clean mode."
+            if strict_clean_state["active"] and not is_clean_cand:
                 record_error("Skipping untagged explicit track in Clean mode.")
                 return "Skipping untagged explicit track in Clean mode."
         is_official = (
@@ -956,6 +981,7 @@ def fetch(
             return "Skipping truncated or partial clip."
         if (
             not high_quality
+            and not fast_mode
             and getattr(phase_state, "worker", None) == "direct"
             and not search_done.is_set()
         ):
@@ -1180,6 +1206,22 @@ def fetch(
                             return
                 if tried and still_running():
                     download(tried[0], force_retry=True)
+                if clean_only and strict_clean_state["active"] and not winner_event.is_set() and still_running():
+                    strict_clean_state["active"] = False
+                    fallback_kwargs = dict(search_kwargs)
+                    fallback_kwargs["require_clean_tag"] = False
+                    fallback_candidates = (
+                        search(title, artist, is_active=still_running)
+                        if search is not _DEFAULT_SEARCH
+                        else _iter_search(title, artist, **fallback_kwargs)
+                    )
+                    for link in fallback_candidates:
+                        if not still_running():
+                            break
+                        if download(link):
+                            return
+                    if url and CANONICAL_VIDEO.fullmatch(url) and still_running():
+                        download(url)
         finally:
             search_done.set()
             set_phase(None)

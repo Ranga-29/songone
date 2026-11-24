@@ -93,7 +93,7 @@ public final class MainActivity extends Activity {
     private static final int EXPORT_LOG = 3;
     private static final int MIC_RATE = 16000;
     private static final int[] ONLINE_CHECK_SECONDS = {2, 3, 5, 8, 12, 16, 20, 25, 30};
-    private static final int[] FAST_ONLINE_CHECK_SECONDS = {2, 3, 4, 5, 7, 9, 12, 15, 18};
+    private static final int[] FAST_ONLINE_CHECK_SECONDS = {2, 4, 6, 9, 13, 17};
     private static final int ONLINE_SAMPLES = 12 * MIC_RATE;
     private static final int MAX_LOOKUP_SAMPLES = 30 * MIC_RATE;
     private static final int IDENTITY_CHECK_SAMPLES = 8 * MIC_RATE;
@@ -165,8 +165,8 @@ public final class MainActivity extends Activity {
     private TextView position;
     private TextView remaining;
     private Button timing;
-    private MobileUi.ActionButton timingToggle;
-    private LinearLayout timingPanel;
+    private LinearLayout timingPopupContent;
+    private AlertDialog timingDialog;
     private TextView playerOffset;
     private Button playerMore;
     private Button earlier;
@@ -177,11 +177,11 @@ public final class MainActivity extends Activity {
     private Button pause;
     private Button retryActionButton;
     private volatile Runnable lastDownloadRetry;
-    private MobileUi.ActionButton lyricsToggle;
     private Button audioModeButton;
     private Button channelModeButton;
     private Switch hqModeButton;
     private Switch cleanModeButton;
+    private Switch cacheRecentSongsButton;
     private Switch fastModeHomeButton;
     private Switch fastModeSettingsButton;
     private Button resetDeviceCalButton;
@@ -190,8 +190,10 @@ public final class MainActivity extends Activity {
     private volatile ChannelRouting.Mode activeChannelRouting = ChannelRouting.Mode.STEREO;
     private volatile boolean hqModeEnabled = true;
     private volatile boolean cleanModeEnabled;
+    private volatile boolean cacheRecentSongsEnabled = true;
     private volatile boolean fastModeEnabled;
     private volatile boolean cachedCleanMode;
+    private RecentAudioCache recentAudioCache;
     private HistoryStore historyStore;
     private volatile List<HistoryEntry> historyEntries = new ArrayList<>();
     private Runnable onHistoryUpdatedHook;
@@ -676,7 +678,9 @@ public final class MainActivity extends Activity {
         devMode = prefs().getBoolean("dev_mode_logs", false);
         hqModeEnabled = prefs().getBoolean("hq_mode_enabled", true);
         cleanModeEnabled = prefs().getBoolean("clean_mode_enabled", false);
+        cacheRecentSongsEnabled = prefs().getBoolean("cache_recent_songs_enabled", true);
         fastModeEnabled = prefs().getBoolean("fast_mode_enabled", false);
+        EmbeddedDownloader.warmUp(getApplicationContext());
         try {
             activeAudioMode = AudioEffects.AudioMode.valueOf(
                 prefs().getString("audio_mode", AudioEffects.AudioMode.NORMAL.name()));
@@ -689,8 +693,13 @@ public final class MainActivity extends Activity {
         historyEntries = historyStore.load();
         uploadLibrary = new UploadLibrary(getFilesDir());
         uploadData = uploadLibrary.load();
+        recentAudioCache = new RecentAudioCache(new File(getCacheDir(), "recent_sync_cache"));
         onHistoryUpdatedHook = this::refreshLibraryScreen;
-        logWriter.execute(() -> deleteLegacyLibraryDir(new File(getFilesDir(), "library")));
+        logWriter.execute(() -> {
+            deleteLegacyLibraryDir(new File(getFilesDir(), "library"));
+            cleanupStaleTempAudio(getCacheDir());
+            if (!cacheRecentSongsEnabled) recentAudioCache.clear();
+        });
         deviceCalibration.loadJsonString(prefs().getString("device_cal_profiles_v2", ""));
         PlaybackKeepAliveService.setStopCallback(() -> ui.post(() -> {
             if (!isDestroyed() && session != null) finishSession("Stopped.");
@@ -745,13 +754,17 @@ public final class MainActivity extends Activity {
             "Match music playing nearby and sync live lyrics.", 14, MobileUi.MUTED), 4);
         introduction.addView(introductionText, new LinearLayout.LayoutParams(0, -2, 1));
         identifyArtwork = mobile.new Artwork();
+        identifyArtwork.setClickable(true);
+        identifyArtwork.setFocusable(true);
+        identifyArtwork.setContentDescription("Identify and sync");
+        identifyArtwork.setOnClickListener(v -> toggleOnline());
         LinearLayout.LayoutParams artwork = new LinearLayout.LayoutParams(mobile.dp(80), mobile.dp(80));
         artwork.setMarginStart(mobile.dp(8));
         introduction.addView(identifyArtwork, artwork);
         mobile.append(hero, introduction, 0);
         online = mobile.button("Identify & sync", true, this::toggleOnline);
         mobile.append(hero, online, 12);
-        fastModeHomeButton = mobile.toggleSwitch("Fast mode (concerts & rapid songs)", fastModeEnabled, this::setFastMode);
+        fastModeHomeButton = mobile.toggleSwitch("Fast mode · 15s concert & rapid sync", fastModeEnabled, this::setFastMode);
         mobile.append(hero, fastModeHomeButton, 8);
         mobile.append(homeDetails, hero, 14);
 
@@ -785,7 +798,7 @@ public final class MainActivity extends Activity {
         playerArtSpace = playerArtCard;
         int height = getResources().getConfiguration().screenHeightDp;
         float fontScale = getResources().getConfiguration().fontScale;
-        int artworkHeight = Math.min(320, Math.max(116, height - 510
+        int artworkHeight = Math.min(350, Math.max(130, height - 455
             - Math.round(70 * Math.max(0f, fontScale - 1f))));
         media.addView(playerArtSpace, new FrameLayout.LayoutParams(-1, mobile.dp(artworkHeight)));
         buildLyricsPanel(media);
@@ -813,9 +826,9 @@ public final class MainActivity extends Activity {
         mobile.append(trackLabels, playerAlbum, 2);
         track.addView(trackLabels, new LinearLayout.LayoutParams(0, -2, 1));
 
-        playerMore = mobile.actionButton("More options", Action.ELLIPSIS, 20, false, this::showPlayerMenu);
+        playerMore = mobile.actionButton("More options", Action.MORE, 20, false, () -> showPlayerMenu(playerMore));
         playerMore.setBackground(mobile.ripple(0x26ffffff, Color.TRANSPARENT, 20));
-        LinearLayout.LayoutParams moreParams = new LinearLayout.LayoutParams(mobile.dp(36), mobile.dp(36));
+        LinearLayout.LayoutParams moreParams = new LinearLayout.LayoutParams(mobile.dp(38), mobile.dp(38));
         moreParams.setMarginStart(mobile.dp(12));
         track.addView(playerMore, moreParams);
         mobile.append(playerTrackDetails, track, 10);
@@ -906,43 +919,48 @@ public final class MainActivity extends Activity {
         playerLookup.setVisibility(View.GONE);
         mobile.append(content, playerLookup, 10);
 
-        lyricsToggle = mobile.actionButton("Lyrics", Action.LYRICS, 20, true, this::toggleLyrics);
-        lyricsToggle.setContentDescription("Show lyrics");
-        MobileUi.ActionButton audioOutput = mobile.actionButton("Audio", Action.OUTPUT, 20, true,
-            this::showAudioOutput);
-        audioOutput.setContentDescription("Audio output");
-        timingToggle = mobile.actionButton("Sync", Action.TIMING, 20, true, this::toggleTimingPanel);
-        timingToggle.setContentDescription("Sync controls");
-        for (MobileUi.ActionButton tool : new MobileUi.ActionButton[] {lyricsToggle, audioOutput, timingToggle}) {
-            mobile.stylePlayerButton(tool, false, true);
-        }
-        mobile.playerActions(footer, 8, lyricsToggle, audioOutput, timingToggle);
+        buildTimingPopupContent();
+    }
 
-        timingPanel = mobile.panel();
-        mobile.section(timingPanel, "Sync timing", 0);
-        mobile.append(timingPanel, mobile.caption(
-            "If playback sounds slightly ahead or behind the nearby music, nudge timing in 25 ms steps.",
-            14, MobileUi.MUTED), 4);
+    private void buildTimingPopupContent() {
+        timingPopupContent = mobile.column();
+        timingPopupContent.setBackgroundColor(MobileUi.BACKGROUND);
+        timingPopupContent.setPadding(mobile.dp(20), mobile.dp(10), mobile.dp(20), mobile.dp(10));
+        mobile.append(timingPopupContent, mobile.caption(
+            "If playback sounds slightly ahead or behind nearby music, nudge timing in 25 ms steps.",
+            14, MobileUi.MUTED), 0);
         earlier = mobile.button("Play earlier (+25 ms)", false, () -> setAdvance(advanceMs + 25));
         earlier.setContentDescription("Play my audio 25 milliseconds earlier");
         later = mobile.button("Play later (−25 ms)", false, () -> setAdvance(advanceMs - 25));
         later.setContentDescription("Play my audio 25 milliseconds later");
-        mobile.actions(timingPanel, 10, earlier, later);
+        mobile.actions(timingPopupContent, 12, earlier, later);
         timing = mobile.button("Timing offset: 0 ms", false, () -> setAdvance(0));
-        mobile.append(timingPanel, timing, 8);
+        mobile.append(timingPopupContent, timing, 10);
         pause = mobile.button("Pause sync", false, this::toggleSync);
         pause.setEnabled(false);
         pause.setVisibility(View.GONE);
-        mobile.append(timingPanel, pause, 0);
+        mobile.append(timingPopupContent, pause, 0);
         markIssue = mobile.button("Mark sync issue", false, this::markSyncIssue);
         markIssue.setEnabled(false);
-        mobile.append(timingPanel, markIssue, 8);
+        mobile.append(timingPopupContent, markIssue, 8);
         logStatus = mobile.caption("", 14, MobileUi.MUTED);
         logStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         logStatus.setVisibility(View.GONE);
-        mobile.append(timingPanel, logStatus, 8);
-        timingPanel.setVisibility(View.GONE);
-        mobile.append(content, timingPanel, 14);
+        mobile.append(timingPopupContent, logStatus, 8);
+    }
+
+    private void showTimingPopup() {
+        if (isDestroyed() || isFinishing() || timingPopupContent == null) return;
+        if (timingDialog != null && timingDialog.isShowing()) return;
+        if (timingPopupContent.getParent() instanceof android.view.ViewGroup) {
+            ((android.view.ViewGroup) timingPopupContent.getParent()).removeView(timingPopupContent);
+        }
+        timingDialog = new AlertDialog.Builder(this)
+            .setTitle("Sync timing")
+            .setView(timingPopupContent)
+            .setPositiveButton("Done", null)
+            .create();
+        timingDialog.show();
     }
 
     private void updateTimeAccessibility(int currentMs, int durationMs) {
@@ -951,23 +969,6 @@ public final class MainActivity extends Activity {
         }
         if (remaining != null) {
             remaining.setContentDescription("Remaining time " + clock(Math.max(0, durationMs - currentMs)));
-        }
-    }
-
-    private void toggleTimingPanel() {
-        boolean reveal = timingPanel.getVisibility() != View.VISIBLE;
-        if (reveal) setLyricsVisible(false);
-        setTimingPanelVisible(reveal);
-        if (!reveal) mobile.returnToPlayerTop();
-    }
-
-    private void setTimingPanelVisible(boolean reveal) {
-        timingPanel.setVisibility(reveal ? View.VISIBLE : View.GONE);
-        timingToggle.setSelected(reveal);
-        timingToggle.setContentDescription(reveal ? "Hide sync controls" : "Show sync controls");
-        if (reveal) {
-            mobile.enter(timingPanel, 6, 160);
-            mobile.revealPlayerControl(earlier);
         }
     }
 
@@ -1020,15 +1021,21 @@ public final class MainActivity extends Activity {
             .show();
     }
 
-    private void showPlayerMenu() {
-        PopupMenu menu = new PopupMenu(this, playerMore);
-        menu.getMenu().add(0, 1, 0, "Track details");
-        menu.getMenu().add(0, 3, 1, "Mark sync issue").setEnabled(markIssue.isEnabled());
-        menu.getMenu().add(0, 2, 2, "Open Home");
-        menu.getMenu().add(0, 4, 3, "Open Library");
-        menu.getMenu().add(0, 5, 4, "Open Settings");
+    private void showPlayerMenu(View anchor) {
+        PopupMenu menu = new PopupMenu(this, anchor != null ? anchor : playerMore);
+        menu.getMenu().add(0, 10, 0, lyricsVisible ? "Hide lyrics" : "Show lyrics");
+        menu.getMenu().add(0, 11, 1, "Sync timing");
+        menu.getMenu().add(0, 12, 2, "Audio output");
+        menu.getMenu().add(0, 1, 3, "Track details");
+        menu.getMenu().add(0, 3, 4, "Mark sync issue").setEnabled(markIssue.isEnabled());
+        menu.getMenu().add(0, 2, 5, "Open Home");
+        menu.getMenu().add(0, 4, 6, "Open Library");
+        menu.getMenu().add(0, 5, 7, "Open Settings");
         menu.setOnMenuItemClickListener(item -> {
             switch (item.getItemId()) {
+                case 10: toggleLyrics(); break;
+                case 11: showTimingPopup(); break;
+                case 12: showAudioOutput(); break;
                 case 1: showTrackDetails(); break;
                 case 2: mobile.show(Tab.IDENTIFY); break;
                 case 3: markSyncIssue(); break;
@@ -1077,10 +1084,11 @@ public final class MainActivity extends Activity {
         miniMeta.addView(lyricsMiniArtist);
         lyricsTrackBar.addView(miniMeta, new LinearLayout.LayoutParams(0, -2, 1));
 
-        MobileUi.ActionButton lyricsMoreBtn = mobile.actionButton(
-            "More options", Action.ELLIPSIS, 18, false, this::showPlayerMenu);
-        lyricsMoreBtn.setBackground(mobile.ripple(0x26ffffff, Color.TRANSPARENT, 18));
-        lyricsTrackBar.addView(lyricsMoreBtn, new LinearLayout.LayoutParams(mobile.dp(34), mobile.dp(34)));
+        final MobileUi.ActionButton[] lyricsMoreHolder = new MobileUi.ActionButton[1];
+        lyricsMoreHolder[0] = mobile.actionButton(
+            "More options", Action.MORE, 18, false, () -> showPlayerMenu(lyricsMoreHolder[0]));
+        lyricsMoreHolder[0].setBackground(mobile.ripple(0x26ffffff, Color.TRANSPARENT, 18));
+        lyricsTrackBar.addView(lyricsMoreHolder[0], new LinearLayout.LayoutParams(mobile.dp(36), mobile.dp(36)));
         mobile.append(lyricsCard, lyricsTrackBar, 0);
 
         LinearLayout headerRow = mobile.row();
@@ -1274,7 +1282,12 @@ public final class MainActivity extends Activity {
             12, MobileUi.MUTED);
         fastModeSettingsButton = mobile.toggleSwitch("Fast concert mode", fastModeEnabled, this::setFastMode);
         TextView fastHint = mobile.caption(
-            "Rapid 20–30s sync, continuous background song-change detection, faster timing realignment, and concert bass filtering.",
+            "Rapid 15–20s sync, continuous background song-change detection, faster timing realignment, and smart concert bass filtering.",
+            12, MobileUi.MUTED);
+        cacheRecentSongsButton = mobile.toggleSwitch("Cache last 3 synced songs", cacheRecentSongsEnabled,
+            this::setCacheRecentSongs);
+        TextView cacheHint = mobile.caption(
+            "Caches the last 3 matched songs internally for instant re-sync (not playable directly).",
             12, MobileUi.MUTED);
         mobile.append(audio, audioModeButton, 10);
         mobile.append(audio, channelModeButton, 8);
@@ -1283,6 +1296,8 @@ public final class MainActivity extends Activity {
         mobile.append(audio, cleanHint, 4);
         mobile.append(audio, fastModeSettingsButton, 8);
         mobile.append(audio, fastHint, 4);
+        mobile.append(audio, cacheRecentSongsButton, 8);
+        mobile.append(audio, cacheHint, 4);
         mobile.append(content, audio, 8);
 
         mobile.section(content, "Calibration", 16);
@@ -1317,7 +1332,7 @@ public final class MainActivity extends Activity {
         mobile.append(diagnostics, devPanel, 10);
         mobile.append(content, diagnostics, 8);
 
-        mobile.append(content, mobile.caption("Song Sync · v22 (" + versionName + ")", 12, MobileUi.MUTED), 14);
+        mobile.append(content, mobile.caption("Song Sync · v23 (" + versionName + ")", 12, MobileUi.MUTED), 14);
         status.addTextChangedListener(textWatcher(this::refreshUiStatus));
     }
 
@@ -1332,7 +1347,7 @@ public final class MainActivity extends Activity {
             ((android.view.ViewGroup) settingsPopupScroll.getParent()).removeView(settingsPopupScroll);
         }
         settingsDialog = new AlertDialog.Builder(this)
-            .setTitle("Settings · v22")
+            .setTitle("Settings · v23")
             .setView(settingsPopupScroll)
             .setPositiveButton("Done", null)
             .create();
@@ -1553,7 +1568,6 @@ public final class MainActivity extends Activity {
     public void onBackPressed() {
         if (mobile.currentTab() == Tab.PLAYER) {
             if (lyricsVisible) toggleLyrics();
-            else if (timingPanel.getVisibility() == View.VISIBLE) toggleTimingPanel();
             else mobile.dismissPlayer();
         } else if (mobile.currentTab() == Tab.IDENTIFY) {
             if (songSearch.handleBack()) return;
@@ -1759,8 +1773,6 @@ public final class MainActivity extends Activity {
         if (lyricsVisible == visible) return;
         lyricsVisible = visible;
         if (!visible) clearLyricCue();
-        lyricsToggle.setSelected(lyricsVisible);
-        lyricsToggle.setContentDescription(lyricsVisible ? "Hide lyrics" : "Show lyrics");
         lyricsCard.setVisibility(lyricsVisible ? View.VISIBLE : View.GONE);
         playerArtSpace.setVisibility(lyricsVisible ? View.GONE : View.VISIBLE);
         playerTrackDetails.setVisibility(visible ? View.GONE : View.VISIBLE);
@@ -1768,7 +1780,6 @@ public final class MainActivity extends Activity {
         if (!visible) { lyricClockSession = null; lastLyricPosition = -1; }
         mobile.setLyricsShowing(lyricsVisible);
         if (lyricsVisible) {
-            setTimingPanelVisible(false);
             mobile.enter(lyricsCard, 8, 210);
             if (activeLyrics == null && !"loading".equals(lyricsStatusText)) {
                 if (selected != null && downloaded == null
@@ -2074,7 +2085,7 @@ public final class MainActivity extends Activity {
         BitmapFactory.Options options = new BitmapFactory.Options();
         options.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(data, 0, data.length, options);
-        if (options.outWidth < 500 || options.outHeight < 500) return null;
+        if (options.outWidth < 120 || options.outHeight < 120) return null;
         int longestSide = Math.max(options.outWidth, options.outHeight);
         options.inSampleSize = 1;
         while (longestSide / options.inSampleSize > 1024) options.inSampleSize *= 2;
@@ -3447,19 +3458,26 @@ public final class MainActivity extends Activity {
                         }
                         break;
                     }
+                    int actualTarget = target;
+                    synchronized (lookupLock) {
+                        if (filledRef[0] > target) {
+                            actualTarget = Math.min(MAX_LOOKUP_SAMPLES, filledRef[0]);
+                            snapshot = Arrays.copyOfRange(lookupClip, 0, actualTarget);
+                        }
+                    }
 
                     active.syncTracker.retryCount++;
                     final boolean verifyingCandidate = tentative != null;
                     active.recognitionPhase = verifyingCandidate
                         ? RecognitionState.Phase.VERIFYING
                         : RecognitionState.Phase.IDENTIFYING;
-                    final int stageSec = sec;
+                    final int stageSec = Math.max(sec, actualTarget / MIC_RATE);
                     update(active, () -> status.setText(
                         verifyingCandidate
                             ? "Confirming candidate (" + stageSec + "s)…"
                             : "Identifying song (" + stageSec + "s)…"));
-                    int winFrom = sec > 12 ? Math.max(0, target - ONLINE_SAMPLES) : 0;
-                    short[] winClip = winFrom > 0 ? Arrays.copyOfRange(snapshot, winFrom, target) : snapshot;
+                    int winFrom = actualTarget > ONLINE_SAMPLES ? Math.max(0, actualTarget - ONLINE_SAMPLES) : 0;
+                    short[] winClip = winFrom > 0 ? Arrays.copyOfRange(snapshot, winFrom, actualTarget) : snapshot;
                     long winClipStartNs = lookupOriginNs[0] + Math.round((long) winFrom * 1_000_000_000L / MIC_RATE);
                     OnlineService.Recognition rec = null;
                     long usedClipStartNs = winClipStartNs;
@@ -3474,9 +3492,9 @@ public final class MainActivity extends Activity {
                     }
                     if (rec == null && sec >= (fast ? 6 : 8) && System.nanoTime() < lookupDeadlineNs) {
                         // Probe freshest trailing 6s so early intro noise/speech doesn't block lock.
-                        int trailFrom = Math.max(0, target - 6 * MIC_RATE);
+                        int trailFrom = Math.max(0, actualTarget - 6 * MIC_RATE);
                         if (trailFrom > winFrom) {
-                            short[] trailing = Arrays.copyOfRange(snapshot, trailFrom, target);
+                            short[] trailing = Arrays.copyOfRange(snapshot, trailFrom, actualTarget);
                             long trailClipStartNs = lookupOriginNs[0] + Math.round((long) trailFrom * 1_000_000_000L / MIC_RATE);
                             try {
                                 OnlineService.Recognition trailRec = OnlineService.recognizeDetails(
@@ -3680,9 +3698,24 @@ public final class MainActivity extends Activity {
                 active.hqTrackArtist = discovered.artist;
                 OnlineService.Track cachedTrack = cachedDownloadedTrack;
                 File cachedFile = cachedDownloadedFile;
-                boolean sameCached = cachedTrack != null && discovered.sameSong(cachedTrack)
+                boolean sameCached = cacheRecentSongsEnabled && cachedTrack != null && discovered.sameSong(cachedTrack)
                     && (!cleanModeEnabled || cachedCleanMode)
                     && cachedFile != null && cachedFile.isFile() && cachedFile.length() > 0;
+                if (!sameCached) {
+                    RecentAudioCache.Entry diskHit = findCachedSong(discovered);
+                    if (diskHit != null) {
+                        cachedFile = diskHit.file;
+                        cachedDownloadedFile = diskHit.file;
+                        cachedDownloadedTrack = discovered;
+                        cachedCleanMode = diskHit.clean;
+                        cachedDecoded = null;
+                        cachedMatcher = null;
+                        cachedHqVideoUrl = diskHit.videoUrl;
+                        cachedHasIntroShift = diskHit.hasIntroShift;
+                        cachedIntroShiftMs = diskHit.introShiftMs;
+                        sameCached = true;
+                    }
+                }
                 if (sameCached && discovered.video == null && !cachedHqVideoUrl.isEmpty()) {
                     discovered = discovered.withVideo(cachedHqVideoUrl);
                 }
@@ -3716,6 +3749,7 @@ public final class MainActivity extends Activity {
                     final String titleCopy = discovered.title;
                     final String artistCopy = discovered.artist;
                     final String displayCopy = discovered.displayName();
+                    final File resolvedCachedFile = cachedFile;
                     ui.post(() -> {
                         PreCapture handed = active.preCapture;
                         active.preCapture = null;
@@ -3727,8 +3761,8 @@ public final class MainActivity extends Activity {
                             }
                             return;
                         }
-                        downloaded = cachedFile;
-                        showRecording(Uri.fromFile(cachedFile), displayCopy);
+                        downloaded = resolvedCachedFile;
+                        showRecording(Uri.fromFile(resolvedCachedFile), displayCopy);
                         listen.setEnabled(true);
                         if (handed != null) {
                             startSessionWithPreCapture(handed, offsetHint, clipStart, cachedVideo, titleCopy, artistCopy);
@@ -3845,7 +3879,7 @@ public final class MainActivity extends Activity {
                     active.cleanMode = cleanOnly;
                     active.trackIsExplicit = trackIsExplicit;
                     LyricsService.Lyrics hintedLyrics = rawFetchedLyrics;
-                    if (hintedLyrics == null && "loading".equals(lyricsStatusText)) {
+                    if (!fast && hintedLyrics == null && "loading".equals(lyricsStatusText)) {
                         long waitDeadlineNs = System.nanoTime() + 1_200_000_000L;
                         while (session == active && rawFetchedLyrics == null
                             && "loading".equals(lyricsStatusText) && System.nanoTime() < waitDeadlineNs) {
@@ -3973,7 +4007,7 @@ public final class MainActivity extends Activity {
 
     private static short[] prepareLookupClip(short[] raw, double noiseFloorRms, boolean concertFilter) {
         return concertFilter
-            ? RecognitionState.prepareConcertLookupClip(raw, noiseFloorRms)
+            ? RecognitionState.prepareSmartFastLookupClip(raw, noiseFloorRms)
             : RecognitionState.prepareLookupClip(raw, noiseFloorRms);
     }
 
@@ -4151,9 +4185,24 @@ public final class MainActivity extends Activity {
         }
         OnlineService.Track cachedTrack = cachedDownloadedTrack;
         File cachedFile = cachedDownloadedFile;
-        boolean sameCached = cachedTrack != null && picked.sameSong(cachedTrack)
+        boolean sameCached = cacheRecentSongsEnabled && cachedTrack != null && picked.sameSong(cachedTrack)
             && (!cleanModeEnabled || cachedCleanMode)
             && cachedFile != null && cachedFile.isFile() && cachedFile.length() > 0;
+        if (!sameCached) {
+            RecentAudioCache.Entry diskHit = findCachedSong(picked);
+            if (diskHit != null) {
+                cachedFile = diskHit.file;
+                cachedDownloadedFile = diskHit.file;
+                cachedDownloadedTrack = picked;
+                cachedCleanMode = diskHit.clean;
+                cachedDecoded = null;
+                cachedMatcher = null;
+                cachedHqVideoUrl = diskHit.videoUrl;
+                cachedHasIntroShift = diskHit.hasIntroShift;
+                cachedIntroShiftMs = diskHit.introShiftMs;
+                sameCached = true;
+            }
+        }
         if (session != null) finishSession("Switching song…");
         showTrack(picked);
         showTrackLabel(picked.displayName());
@@ -4292,16 +4341,32 @@ public final class MainActivity extends Activity {
                 active.preDecoded = null;
                 active.preMatcher = null;
                 clearDownload();
-                downloaded = completed;
-                cachedDownloadedFile = completed;
-                cachedDownloadedTrack = doneTrack;
-                cachedCleanMode = active.cleanMode;
-                cachedDecoded = reusedDecoded;
-                cachedMatcher = reusedMatcher;
-                cachedHasIntroShift = reusedHasShift;
-                cachedIntroShiftMs = reusedIntroShift;
-                cachedHqVideoUrl = hqUrl == null ? "" : hqUrl;
-                showRecording(Uri.fromFile(completed), title);
+                File activeFile = completed;
+                if (cacheRecentSongsEnabled && recentAudioCache != null && doneTrack != null) {
+                    RecentAudioCache.Entry stored = recentAudioCache.put(
+                        doneTrack.key, doneTrack.title, doneTrack.artist, active.cleanMode,
+                        hqUrl, reusedHasShift, reusedIntroShift, completed);
+                    if (stored != null && stored.file != null && stored.file.isFile()) {
+                        if (!stored.file.equals(completed)) completed.delete();
+                        activeFile = stored.file;
+                    }
+                    downloaded = activeFile;
+                    cachedDownloadedFile = activeFile;
+                    cachedDownloadedTrack = doneTrack;
+                    cachedCleanMode = active.cleanMode;
+                    cachedDecoded = reusedDecoded;
+                    cachedMatcher = reusedMatcher;
+                    cachedHasIntroShift = reusedHasShift;
+                    cachedIntroShiftMs = reusedIntroShift;
+                    cachedHqVideoUrl = hqUrl == null ? "" : hqUrl;
+                } else {
+                    downloaded = activeFile;
+                    cachedDownloadedFile = null;
+                    cachedDownloadedTrack = null;
+                    cachedDecoded = null;
+                    cachedMatcher = null;
+                }
+                showRecording(Uri.fromFile(activeFile), title);
                 listen.setEnabled(true);
                 if (handed != null) {
                     startSessionWithPreCapture(handed, hintOffset, hintStartNs, hqUrl, hqTitle, hqArtist);
@@ -4347,8 +4412,15 @@ public final class MainActivity extends Activity {
         if (action != null) action.run();
     }
 
+    private RecentAudioCache.Entry findCachedSong(OnlineService.Track track) {
+        if (!cacheRecentSongsEnabled || recentAudioCache == null || track == null) return null;
+        return recentAudioCache.find(track.key, track.title, track.artist, cleanModeEnabled);
+    }
+
     private void clearDownload() {
-        if (downloaded != null) downloaded.delete();
+        if (downloaded != null && (recentAudioCache == null || !recentAudioCache.ownsFile(downloaded))) {
+            downloaded.delete();
+        }
         downloaded = null;
         cachedDownloadedFile = null;
         cachedDownloadedTrack = null;
@@ -7433,6 +7505,9 @@ public final class MainActivity extends Activity {
                 && previous.totalChecks >= 15
                 && previous.matchedChecks <= 2 && previous.noMatchChecks >= 12) {
                 final OnlineService.Track badTrack = previous.discoveredTrack;
+                if (recentAudioCache != null) {
+                    recentAudioCache.removeSong(badTrack.key, badTrack.title, badTrack.artist);
+                }
                 if (cachedDownloadedTrack != null && badTrack.sameSong(cachedDownloadedTrack)) {
                     clearDownload();
                     cachedDecoded = null;
@@ -8049,6 +8124,37 @@ public final class MainActivity extends Activity {
             }
         }
         dir.delete();
+    }
+
+    private static void cleanupStaleTempAudio(File cacheDir) {
+        if (cacheDir == null || !cacheDir.isDirectory()) return;
+        File[] files = cacheDir.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            if (f.isFile() && f.getName().startsWith("song-sync-") && f.getName().endsWith(".audio")) {
+                f.delete();
+            }
+        }
+    }
+
+    private void setCacheRecentSongs(boolean enabled) {
+        if (cacheRecentSongsEnabled == enabled) return;
+        cacheRecentSongsEnabled = enabled;
+        prefs().edit().putBoolean("cache_recent_songs_enabled", cacheRecentSongsEnabled).apply();
+        if (cacheRecentSongsButton != null && cacheRecentSongsButton.isChecked() != cacheRecentSongsEnabled) {
+            cacheRecentSongsButton.setChecked(cacheRecentSongsEnabled);
+        }
+        if (!cacheRecentSongsEnabled) {
+            if (cachedDownloadedTrack != null) {
+                cachedDownloadedFile = null;
+                cachedDownloadedTrack = null;
+                cachedDecoded = null;
+                cachedMatcher = null;
+            }
+            if (recentAudioCache != null) {
+                logWriter.execute(recentAudioCache::clear);
+            }
+        }
     }
 
     private void setHqMode(boolean enabled) {

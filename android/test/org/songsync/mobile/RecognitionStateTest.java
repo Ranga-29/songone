@@ -47,6 +47,32 @@ public class RecognitionStateTest {
         check(noisePeak <= 1250,
             "Low SNR signal below 2x noise floor must cap gain at 12x, peak=" + noisePeak);
         testConcertBassFilterPreservesVocals();
+        testSmartFastClipPreservesNormalAudio();
+    }
+
+    private static void testSmartFastClipPreservesNormalAudio() {
+        int n = 2 * 16000;
+        short[] subHeavy = new short[n];
+        short[] normalMusic = new short[n];
+        for (int i = 0; i < n; i++) {
+            double t = i / 16000.0;
+            subHeavy[i] = (short) Math.round(
+                22000.0 * Math.sin(2.0 * Math.PI * 65.0 * t)
+                    + 1400.0 * Math.sin(2.0 * Math.PI * 900.0 * t));
+            normalMusic[i] = (short) Math.round(
+                4500.0 * Math.sin(2.0 * Math.PI * 440.0 * t)
+                    + 3500.0 * Math.sin(2.0 * Math.PI * 1200.0 * t));
+        }
+        short[] smartSub = RecognitionState.prepareSmartFastLookupClip(subHeavy, 0.002);
+        check(goertzelMag(smartSub, 16000, 900.0) / Math.max(1e-6, goertzelMag(smartSub, 16000, 65.0))
+            > goertzelMag(subHeavy, 16000, 900.0) / Math.max(1e-6, goertzelMag(subHeavy, 16000, 65.0)) * 8.0,
+            "Smart fast filter should still suppress genuine PA subwoofer boom");
+
+        short[] smartNormal = RecognitionState.prepareSmartFastLookupClip(normalMusic, 0.002);
+        double ratioRaw = goertzelMag(normalMusic, 16000, 440.0) / Math.max(1e-6, goertzelMag(normalMusic, 16000, 1200.0));
+        double ratioSmart = goertzelMag(smartNormal, 16000, 440.0) / Math.max(1e-6, goertzelMag(smartNormal, 16000, 1200.0));
+        check(Math.abs(ratioSmart - ratioRaw) < 0.25 * ratioRaw,
+            "Smart fast filter should preserve normal room/Bluetooth audio spectrum");
     }
 
     private static void testConcertBassFilterPreservesVocals() {

@@ -33,10 +33,12 @@ public final class OnlineFingerprintTest {
             || OnlineService.isConfidentMatch(4000, 0, 0.0, 0.0)
             || OnlineService.isConfidentMatch(6000, 0, 0.0, 0.0)
             || OnlineService.isConfidentMatch(8000, 0, 0.0, 0.0)
+            || OnlineService.isConfidentMatch(2000, 1, 0.0, 0.0)
             || OnlineService.isConfidentMatch(2000, 1, 0.025, 0.0)) {
             throw new AssertionError("Uncorroborated or zero-match lookup must never be confident.");
         }
         if (!OnlineService.isConfidentMatch(2000, 1, 0.004, -0.003)
+            || !OnlineService.isConfidentMatch(2000, 2, 0.0, 0.0)
             || !OnlineService.isConfidentMatch(4000, 1, 0.015, 0.01)) {
             throw new AssertionError("Clean aligned progressive match should pass.");
         }

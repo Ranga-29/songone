@@ -1263,3 +1263,143 @@ def test_fetch_defers_shortened_direct_music_video_when_studio_duration_known(tm
     )
     assert json.loads(raw) == {"video": "https://www.youtube.com/watch?v=Hr9GJUcP1-g"}
     assert target.read_bytes() == b"studio-audio"
+
+
+def test_clean_mode_strips_brackets_and_falls_back_to_non_explicit_topic_audio(tmp_path, monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    target = tmp_path / "highest.audio"
+    quickjs = tmp_path / "qjs"
+    quickjs.write_bytes(b"")
+
+    entries = [
+        {
+            "id": "explicit001",
+            "title": "Travis Scott - HIGHEST IN THE ROOM (Explicit)",
+            "channel": "Travis Scott",
+            "duration": 177,
+        },
+        {
+            "id": "topic000002",
+            "title": "HIGHEST IN THE ROOM (REMIX)",
+            "channel": "Travis Scott - Topic",
+            "duration": 245,
+        },
+    ]
+
+    class FilteringYtdl:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def download(self, links):
+            link = links[0]
+            info = (
+                {
+                    "webpage_url": link,
+                    "title": "Travis Scott - HIGHEST IN THE ROOM (Explicit)",
+                    "channel": "Travis Scott",
+                    "duration": 177,
+                    "tags": [],
+                }
+                if "explicit001" in link
+                else {
+                    "webpage_url": link,
+                    "title": "HIGHEST IN THE ROOM (REMIX)",
+                    "channel": "Travis Scott - Topic",
+                    "duration": 245,
+                    "tags": [],
+                }
+            )
+            if self.opts["match_filter"](info, incomplete=False):
+                return
+            out = Path(self.opts["outtmpl"].replace("%(ext)s", "m4a"))
+            out.write_bytes(b"clean-topic-audio")
+
+    class _FakeState:
+        def isActive(self):
+            return True
+
+        def stage(self, _msg):
+            pass
+
+        def lookupVideo(self):
+            return None
+
+    monkeypatch.setattr(ed, "YoutubeDL", FilteringYtdl)
+    monkeypatch.setattr(ed, "_run_search", lambda _q, **_kw: entries)
+
+    raw = ed.fetch(
+        None,
+        "HIGHEST IN THE ROOM (REMIX) [feat. ROSALÍA & Lil Baby]",
+        "Travis Scott",
+        target,
+        quickjs,
+        _FakeState(),
+        clean_only=True,
+        track_is_explicit=True,
+    )
+    assert json.loads(raw) == {"video": "https://www.youtube.com/watch?v=topic000002"}
+    assert target.read_bytes() == b"clean-topic-audio"
+
+
+def test_fast_mode_allows_immediate_direct_download(tmp_path, monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    direct_url = "https://www.youtube.com/watch?v=directmv001"
+    target = tmp_path / "fast.audio"
+    quickjs = tmp_path / "qjs"
+    quickjs.write_bytes(b"")
+
+    class DirectYtdl:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def download(self, links):
+            link = links[0]
+            info = {
+                "webpage_url": link,
+                "title": "Artist - Song (Official Music Video)",
+                "channel": "ArtistVEVO",
+                "duration": 210,
+                "tags": [],
+            }
+            if self.opts["match_filter"](info, incomplete=False):
+                return
+            out = Path(self.opts["outtmpl"].replace("%(ext)s", "m4a"))
+            out.write_bytes(b"fast-direct-audio")
+
+    class _FakeState:
+        def isActive(self):
+            return True
+
+        def stage(self, _msg):
+            pass
+
+        def lookupVideo(self):
+            return None
+
+    monkeypatch.setattr(ed, "YoutubeDL", DirectYtdl)
+    monkeypatch.setattr(ed, "_run_search", lambda _q, **_kw: [])
+
+    raw = ed.fetch(
+        direct_url,
+        "Song",
+        "Artist",
+        target,
+        quickjs,
+        _FakeState(),
+        fast_mode=True,
+        expected_duration_s=210,
+    )
+    assert json.loads(raw) == {"video": direct_url}
+    assert target.read_bytes() == b"fast-direct-audio"

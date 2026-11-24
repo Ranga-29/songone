@@ -87,6 +87,36 @@ final class RecognitionState {
         return prepareLookupClip(raw, noiseFloorRms, true);
     }
 
+    /**
+     * In Fast Mode, apply the 210 Hz concert high-pass filter only when low-frequency PA subwoofer
+     * rumble dominates the signal, preserving fundamentals on normal room/speaker/Bluetooth audio.
+     */
+    static short[] prepareSmartFastLookupClip(short[] raw, double noiseFloorRms) {
+        if (raw == null || raw.length < 64) return prepareLookupClip(raw, noiseFloorRms);
+        double sum = 0.0;
+        for (short s : raw) sum += s;
+        double mean = sum / raw.length;
+        double sumSq = 0.0;
+        double peak = 0.0;
+        double diffSq = 0.0;
+        for (int i = 0; i < raw.length; i++) {
+            double c = raw[i] - mean;
+            sumSq += c * c;
+            double abs = Math.abs(c);
+            if (abs > peak) peak = abs;
+            if (i > 0) {
+                double d = raw[i] - raw[i - 1];
+                diffSq += d * d;
+            }
+        }
+        double rms = Math.sqrt(sumSq / raw.length);
+        double diffRms = Math.sqrt(diffSq / (raw.length - 1));
+        boolean heavySubBassBoom = peak > 6000.0 && rms > 500.0 && (diffRms / rms) < 0.16;
+        return heavySubBassBoom
+            ? prepareConcertLookupClip(raw, noiseFloorRms)
+            : prepareLookupClip(raw, noiseFloorRms);
+    }
+
     private static short[] prepareLookupClip(short[] raw, double noiseFloorRms, boolean highPassBass) {
         if (raw == null || raw.length == 0) return raw;
         short[] src = raw;

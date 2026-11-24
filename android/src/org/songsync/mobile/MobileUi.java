@@ -302,7 +302,7 @@ final class MobileUi {
         title.setLetterSpacing(-0.035f);
         if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
         if (tab == Tab.IDENTIFY) {
-            TextView brand = caption("SONG SYNC · v22", 12, ACCENT);
+            TextView brand = caption("SONG SYNC · v23", 12, ACCENT);
             brand.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
             brand.setLetterSpacing(0.08f);
             homeBrand = brand;
@@ -1680,6 +1680,9 @@ final class MobileUi {
             }
 
             if (cover != null) {
+                cardPaint.setColor(Color.WHITE);
+                cardPaint.setAlpha(255);
+                cardPaint.setColorFilter(null);
                 clip.reset();
                 clip.addRoundRect(cardRect, radius, radius, Path.Direction.CW);
                 int save = canvas.save();

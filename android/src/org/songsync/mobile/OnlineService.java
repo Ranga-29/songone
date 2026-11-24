@@ -151,8 +151,9 @@ final class OnlineService {
 
     static boolean isConfidentMatch(int sampleMs, int matchCount, double timeSkew, double freqSkew) {
         if (matchCount < 1 || !Double.isFinite(timeSkew) || !Double.isFinite(freqSkew)) return false;
+        if (sampleMs < 3500 && matchCount == 1 && timeSkew == 0.0 && freqSkew == 0.0) return false;
         if (sampleMs < 4000) {
-            return Math.abs(timeSkew) <= 0.015 && Math.abs(freqSkew) <= 0.015;
+            return Math.abs(timeSkew) <= 0.010 && Math.abs(freqSkew) <= 0.010;
         }
         return Math.abs(timeSkew) <= 0.025 && Math.abs(freqSkew) <= 0.025;
     }
@@ -574,6 +575,8 @@ final class OnlineService {
                 "https://itunes.apple.com/search?media=music&entity=song&limit=6&term="
                     + URLEncoder.encode(q.trim(), "UTF-8"));
             HttpURLConnection connection = connect(uri);
+            connection.setConnectTimeout(2000);
+            connection.setReadTimeout(2500);
             try {
                 JSONObject root = readJson(connection);
                 JSONArray results = root.optJSONArray("results");
