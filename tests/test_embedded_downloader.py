@@ -1182,3 +1182,84 @@ def test_fetch_defers_direct_music_video_so_label_lyric_audio_wins(tmp_path, mon
     )
     assert json.loads(raw) == {"video": "https://www.youtube.com/watch?v=4HZN0XHfw88"}
     assert target.read_bytes() == b"lyric-audio"
+
+
+def test_fetch_defers_shortened_direct_music_video_when_studio_duration_known(tmp_path, monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    target = tmp_path / "easylover.audio"
+    quickjs = tmp_path / "qjs"
+    quickjs.write_bytes(b"")
+
+    entries = [
+        {
+            "id": "JkRKT6T0QLg",
+            "title": "Philip Bailey, Phil Collins - Easy Lover",
+            "channel": "PhilipBaileyVEVO",
+            "duration": 287,
+        },
+        {
+            "id": "Hr9GJUcP1-g",
+            "title": "Philip Bailey, Phil Collins - Easy Lover (Audio)",
+            "channel": "EarthWindandFireVEVO",
+            "duration": 306,
+        },
+    ]
+
+    class FilteringYtdl:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def download(self, links):
+            link = links[0]
+            info = (
+                {
+                    "webpage_url": link,
+                    "title": "Philip Bailey, Phil Collins - Easy Lover",
+                    "channel": "PhilipBaileyVEVO",
+                    "duration": 287,
+                    "tags": [],
+                }
+                if "JkRKT6T0QLg" in link
+                else {
+                    "webpage_url": link,
+                    "title": "Philip Bailey, Phil Collins - Easy Lover (Audio)",
+                    "channel": "EarthWindandFireVEVO",
+                    "duration": 306,
+                    "tags": [],
+                }
+            )
+            if self.opts["match_filter"](info, incomplete=False):
+                return
+            out = Path(self.opts["outtmpl"].replace("%(ext)s", "m4a"))
+            out.write_bytes(b"studio-audio")
+
+    class _FakeState:
+        def isActive(self):
+            return True
+
+        def stage(self, _msg):
+            pass
+
+        def lookupVideo(self):
+            return None
+
+    monkeypatch.setattr(ed, "YoutubeDL", FilteringYtdl)
+    monkeypatch.setattr(ed, "_run_search", lambda _q, **_kw: entries)
+
+    raw = ed.fetch(
+        "https://www.youtube.com/watch?v=JkRKT6T0QLg",
+        "Easy Lover",
+        "Philip Bailey & Phil Collins",
+        target,
+        quickjs,
+        _FakeState(),
+        expected_duration_s=304,
+    )
+    assert json.loads(raw) == {"video": "https://www.youtube.com/watch?v=Hr9GJUcP1-g"}
+    assert target.read_bytes() == b"studio-audio"

@@ -3624,6 +3624,19 @@ public final class MainActivity extends Activity {
                     active.cleanMode = cleanOnly;
                     active.trackIsExplicit = trackIsExplicit;
                     LyricsService.Lyrics hintedLyrics = rawFetchedLyrics;
+                    if (hintedLyrics == null && "loading".equals(lyricsStatusText)) {
+                        long waitDeadlineNs = System.nanoTime() + 1_200_000_000L;
+                        while (session == active && rawFetchedLyrics == null
+                            && "loading".equals(lyricsStatusText) && System.nanoTime() < waitDeadlineNs) {
+                            try {
+                                Thread.sleep(60L);
+                            } catch (InterruptedException ignored) {
+                                Thread.currentThread().interrupt();
+                                break;
+                            }
+                        }
+                        hintedLyrics = rawFetchedLyrics;
+                    }
                     int resolvedExpectedDur = hintedLyrics != null && hintedLyrics.durationSec > 0
                         ? hintedLyrics.durationSec : expectedDurationSec;
                     boolean shortTrackHint = active.shortTrack
@@ -4160,6 +4173,23 @@ public final class MainActivity extends Activity {
 
     private void startSession() {
         if (session != null) return;
+        if (selected != null && "file".equalsIgnoreCase(selected.getScheme())) {
+            String path = selected.getPath();
+            if (path == null || !new File(path).isFile() || new File(path).length() <= 0L) {
+                selected = null;
+                downloaded = null;
+                selectedRecordingName = NO_RECORDING;
+                selectedTitle = "";
+                selectedArtist = "";
+                selectedAlbum = "";
+                selectedDurationMs = 0;
+                selectedCover = null;
+                listen.setEnabled(false);
+                showTrackLabel(NO_RECORDING);
+                status.setText("Recording file is missing. Tap Identify & sync or choose a file.");
+                return;
+            }
+        }
         restoreSelectedRecording();
         Session active = new Session(selected, downloaded != null);
         active.fastMode = fastModeEnabled;
@@ -7173,6 +7203,7 @@ public final class MainActivity extends Activity {
     }
 
     private void finishSession(String message) {
+        String finalMessage = message;
         Session previous = session;
         PcmPlayer previousPlayer = pcmPlayer;
         boolean wasStarted = started;
@@ -7263,6 +7294,20 @@ public final class MainActivity extends Activity {
                     cachedHasIntroShift = false;
                     cachedIntroShiftMs = 0;
                 }
+                if (selected != null && "file".equalsIgnoreCase(selected.getScheme())) {
+                    String selPath = selected.getPath();
+                    if (selPath == null || !new File(selPath).isFile()) {
+                        selected = null;
+                        selectedRecordingName = NO_RECORDING;
+                        selectedTitle = "";
+                        selectedArtist = "";
+                        selectedAlbum = "";
+                        selectedDurationMs = 0;
+                        selectedCover = null;
+                        showTrackLabel(NO_RECORDING);
+                        finalMessage = "Downloaded audio didn’t match playback. Tap Identify & sync to try again.";
+                    }
+                }
                 logWriter.execute(() -> {
                     QueueModel.TrackEntry entry = libraryStore.findEntry(badTrack);
                     if (entry != null) {
@@ -7304,8 +7349,8 @@ public final class MainActivity extends Activity {
         lastNotifTitle = "";
         lastNotifStatus = "";
         PlaybackKeepAliveService.stopService(this);
-        status.setText(message);
-        if (wasCalibrating) showCalibrationStatus(message);
+        status.setText(finalMessage);
+        if (wasCalibrating) showCalibrationStatus(finalMessage);
         updateKeepScreenOn();
     }
 

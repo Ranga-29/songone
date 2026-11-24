@@ -965,7 +965,7 @@ def fetch(
             if cand_kind in {"movie_version", "music_video"} or (
                 expected_duration_s >= 120
                 and isinstance(dur, (int, float))
-                and dur > expected_duration_s * 1.25
+                and (dur > expected_duration_s * 1.25 or dur < expected_duration_s * 0.96)
             ):
                 record_error("Preferring studio/lyric audio over music video.")
                 return "Preferring studio/lyric audio over music video."
