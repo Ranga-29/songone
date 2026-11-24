@@ -25,7 +25,7 @@ ALTERNATE_ALWAYS = re.compile(
     r"teaser|promo|trailer|ringtone)\b"
 )
 MAX_FETCH_BUDGET_S = 40.0
-FAST_FETCH_BUDGET_S = 14.0
+FAST_FETCH_BUDGET_S = 20.0
 SHORT_DURATION_S = 140
 SHORT_FETCH_BUDGET_S = 10.0
 EXPLICIT_VERSION_RE = re.compile(r"\b(?:explicit|dirty|uncensored|nsfw|parental advisory)\b")
@@ -229,7 +229,7 @@ def options(
             "player_client": ["tv_samsung", "android_vr", "web"],
         }
     else:
-        yt_args = {"skip": ["translated_subs"], "player_client": ["visionos", "android_vr"]}
+        yt_args = {"skip": ["translated_subs"], "player_client": ["android_vr", "visionos"]}
     base_fmt = (
         SHORT_PLAYABLE
         if (short_track and not high_quality)
@@ -243,6 +243,7 @@ def options(
     compact = fast_mode or short_track
     opts = {
         "format": fmt,
+        "source_address": "0.0.0.0",
         "format_sort": (
             ["proto:https", "acodec:aac", "ext:m4a", "abr"]
             if high_quality
@@ -293,7 +294,6 @@ def options(
         opts["throttledratelimit"] = 49152
     elif fallback:
         opts["http_chunk_size"] = 1048576
-        opts["source_address"] = "0.0.0.0"
     return opts
 
 
@@ -636,7 +636,8 @@ def _run_search(query_text, fast_mode=False, clean_only=False, err_sink=None):
                 "quiet": True,
                 "no_warnings": True,
                 "logger": QuietLog(),
-                "socket_timeout": 3 if fast_mode else 5,
+                "source_address": "0.0.0.0",
+                "socket_timeout": 5 if fast_mode else 6,
                 "retries": 0,
                 "extractor_retries": 0,
             }

@@ -49,7 +49,9 @@ import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.graphics.drawable.ColorDrawable;
 import android.widget.PopupMenu;
+import android.widget.PopupWindow;
 import android.widget.SeekBar;
 import android.widget.ScrollView;
 import android.widget.Switch;
@@ -156,9 +158,9 @@ public final class MainActivity extends Activity {
     private TextView playerAlbum;
     private TextView status;
     private View statusDot;
-    private SeekBar playerVolumeBar;
-    private LinearLayout playerVolumeRow;
-    private volatile boolean volumeDragging;
+    private MobileUi.ActionButton lyricsToggle;
+    private PopupWindow playerMenuPopup;
+    private MobileUi.VerticalVolumeSlider activeVolumeSlider;
     private ImageView lyricsMiniCover;
     private TextView lyricsMiniTitle;
     private TextView lyricsMiniArtist;
@@ -872,48 +874,17 @@ public final class MainActivity extends Activity {
         mobile.actions(playerTrackDetails, 2, position, playerOffset, remaining);
 
         LinearLayout footer = mobile.playerFooter();
+        lyricsToggle = mobile.actionButton("Lyrics", Action.LYRICS, 18, true, this::toggleLyrics);
+        mobile.stylePlayerButton(lyricsToggle, false, false);
+        LinearLayout.LayoutParams lyricsBtnLp = new LinearLayout.LayoutParams(-1, mobile.dp(40));
+        lyricsBtnLp.bottomMargin = mobile.dp(10);
+        footer.addView(lyricsToggle, lyricsBtnLp);
         listen = mobile.actionButton("Listen", Action.PLAY, 22, true, this::toggleListening);
         listen.setEnabled(false);
         playerIdentify = mobile.actionButton("Identify & sync", Action.IDENTIFY, 22, true, this::identifyFromPlayer);
         mobile.stylePlayerButton(listen, true, false);
         mobile.stylePlayerButton(playerIdentify, false, false);
         mobile.playerActions(footer, 0, listen, playerIdentify);
-
-        playerVolumeRow = mobile.row();
-        ImageView volLow = new ImageView(this);
-        MobileUi.ActionDrawable lowDrawable = new MobileUi.ActionDrawable(Action.VOLUME_LOW, mobile.dp(16));
-        lowDrawable.setColor(0x88ffffff);
-        volLow.setImageDrawable(lowDrawable);
-        volLow.setScaleType(ImageView.ScaleType.CENTER);
-        playerVolumeRow.addView(volLow, new LinearLayout.LayoutParams(mobile.dp(24), mobile.dp(24)));
-        playerVolumeBar = new SeekBar(this);
-        playerVolumeBar.setContentDescription("Media volume");
-        playerVolumeBar.setProgressDrawable(mobile.volumeTrackDrawable());
-        playerVolumeBar.setThumb(mobile.volumeThumbDrawable());
-        playerVolumeBar.setSplitTrack(false);
-        playerVolumeBar.setPadding(mobile.dp(10), mobile.dp(6), mobile.dp(10), mobile.dp(6));
-        AudioManager audioMgr = (AudioManager) getSystemService(AUDIO_SERVICE);
-        if (audioMgr != null && !audioMgr.isVolumeFixed()) {
-            playerVolumeBar.setMax(audioMgr.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
-            playerVolumeBar.setProgress(audioMgr.getStreamVolume(AudioManager.STREAM_MUSIC));
-            playerVolumeBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-                @Override public void onStartTrackingTouch(SeekBar bar) { volumeDragging = true; }
-                @Override public void onStopTrackingTouch(SeekBar bar) { volumeDragging = false; }
-                @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
-                    if (fromUser) audioMgr.setStreamVolume(AudioManager.STREAM_MUSIC, value, 0);
-                }
-            });
-        } else {
-            playerVolumeRow.setVisibility(View.GONE);
-        }
-        playerVolumeRow.addView(playerVolumeBar, new LinearLayout.LayoutParams(0, -2, 1));
-        ImageView volHigh = new ImageView(this);
-        MobileUi.ActionDrawable highDrawable = new MobileUi.ActionDrawable(Action.VOLUME_HIGH, mobile.dp(18));
-        highDrawable.setColor(0x88ffffff);
-        volHigh.setImageDrawable(highDrawable);
-        volHigh.setScaleType(ImageView.ScaleType.CENTER);
-        playerVolumeRow.addView(volHigh, new LinearLayout.LayoutParams(mobile.dp(24), mobile.dp(24)));
-        mobile.append(footer, playerVolumeRow, 12);
 
         playerLookup = mobile.button("View match on Home", false, () -> mobile.show(Tab.IDENTIFY));
         playerLookup.setVisibility(View.GONE);
@@ -1022,30 +993,90 @@ public final class MainActivity extends Activity {
     }
 
     private void showPlayerMenu(View anchor) {
-        PopupMenu menu = new PopupMenu(this, anchor != null ? anchor : playerMore);
-        menu.getMenu().add(0, 10, 0, lyricsVisible ? "Hide lyrics" : "Show lyrics");
-        menu.getMenu().add(0, 11, 1, "Sync timing");
-        menu.getMenu().add(0, 12, 2, "Audio output");
-        menu.getMenu().add(0, 1, 3, "Track details");
-        menu.getMenu().add(0, 3, 4, "Mark sync issue").setEnabled(markIssue.isEnabled());
-        menu.getMenu().add(0, 2, 5, "Open Home");
-        menu.getMenu().add(0, 4, 6, "Open Library");
-        menu.getMenu().add(0, 5, 7, "Open Settings");
-        menu.setOnMenuItemClickListener(item -> {
-            switch (item.getItemId()) {
-                case 10: toggleLyrics(); break;
-                case 11: showTimingPopup(); break;
-                case 12: showAudioOutput(); break;
-                case 1: showTrackDetails(); break;
-                case 2: mobile.show(Tab.IDENTIFY); break;
-                case 3: markSyncIssue(); break;
-                case 4: mobile.show(Tab.LIBRARY); break;
-                case 5: showSettingsPopup(); break;
-                default: return false;
-            }
-            return true;
+        if (playerMenuPopup != null) {
+            playerMenuPopup.dismiss();
+            playerMenuPopup = null;
+        }
+        View target = anchor != null ? anchor : playerMore;
+        LinearLayout card = mobile.row();
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(mobile.dp(10), mobile.dp(10), mobile.dp(12), mobile.dp(10));
+        card.setBackground(mobile.surface(0xf218151f, 0x33ffffff, 18));
+        card.setElevation(mobile.dp(12));
+
+        LinearLayout menuCol = mobile.column();
+        PopupWindow popup = new PopupWindow(card, -2, -2, true);
+        popup.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        popup.setOutsideTouchable(true);
+        popup.setElevation(mobile.dp(12));
+        popup.setOnDismissListener(() -> {
+            activeVolumeSlider = null;
+            if (playerMenuPopup == popup) playerMenuPopup = null;
         });
-        menu.show();
+
+        addPlayerMenuItem(menuCol, popup, "Sync timing", true, this::showTimingPopup);
+        addPlayerMenuItem(menuCol, popup, "Audio output", true, this::showAudioOutput);
+        addPlayerMenuItem(menuCol, popup, "Track details", true, this::showTrackDetails);
+        addPlayerMenuItem(menuCol, popup, "Mark sync issue", markIssue != null && markIssue.isEnabled(), this::markSyncIssue);
+        addPlayerMenuItem(menuCol, popup, "Open Home", true, () -> mobile.show(Tab.IDENTIFY));
+        addPlayerMenuItem(menuCol, popup, "Open Library", true, () -> mobile.show(Tab.LIBRARY));
+        addPlayerMenuItem(menuCol, popup, "Settings", true, this::showSettingsPopup);
+        card.addView(menuCol, new LinearLayout.LayoutParams(mobile.dp(176), -2));
+
+        AudioManager audioMgr = (AudioManager) getSystemService(AUDIO_SERVICE);
+        if (audioMgr != null && !audioMgr.isVolumeFixed()) {
+            View divider = new View(this);
+            divider.setBackgroundColor(0x22ffffff);
+            LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(mobile.dp(1), mobile.dp(180));
+            divLp.setMarginStart(mobile.dp(8));
+            divLp.setMarginEnd(mobile.dp(12));
+            card.addView(divider, divLp);
+
+            int maxVol = audioMgr.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            int curVol = audioMgr.getStreamVolume(AudioManager.STREAM_MUSIC);
+            MobileUi.VerticalVolumeSlider slider = mobile.verticalVolumeSlider(
+                maxVol, curVol, val -> audioMgr.setStreamVolume(AudioManager.STREAM_MUSIC, val, 0));
+            activeVolumeSlider = slider;
+            card.addView(slider, new LinearLayout.LayoutParams(mobile.dp(44), mobile.dp(180)));
+        }
+
+        playerMenuPopup = popup;
+        if (target != null && target.getWindowToken() != null) {
+            card.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED);
+            int popW = card.getMeasuredWidth();
+            int popH = card.getMeasuredHeight();
+            int[] loc = new int[2];
+            target.getLocationInWindow(loc);
+            int screenW = getResources().getDisplayMetrics().widthPixels;
+            int screenH = getResources().getDisplayMetrics().heightPixels;
+            int x = Math.max(mobile.dp(12), Math.min(screenW - popW - mobile.dp(12), loc[0] + target.getWidth() - popW));
+            int y = loc[1] + target.getHeight() + mobile.dp(6);
+            if (y + popH > screenH - mobile.dp(24)) {
+                y = Math.max(mobile.dp(24), loc[1] - popH - mobile.dp(6));
+            }
+            popup.showAtLocation(target, Gravity.TOP | Gravity.START, x, y);
+        }
+    }
+
+    private void addPlayerMenuItem(
+        LinearLayout parent,
+        PopupWindow popup,
+        String label,
+        boolean enabled,
+        Runnable action
+    ) {
+        TextView item = new TextView(this);
+        item.setText(label);
+        item.setTextSize(15f);
+        item.setTextColor(enabled ? Color.WHITE : 0x55ffffff);
+        item.setPadding(mobile.dp(12), mobile.dp(10), mobile.dp(12), mobile.dp(10));
+        item.setBackground(mobile.ripple(0x26ffffff, Color.TRANSPARENT, 10));
+        item.setEnabled(enabled);
+        item.setOnClickListener(v -> {
+            popup.dismiss();
+            action.run();
+        });
+        parent.addView(item, new LinearLayout.LayoutParams(-1, -2));
     }
 
     private void buildLyricsPanel(FrameLayout media) {
@@ -1501,13 +1532,13 @@ public final class MainActivity extends Activity {
     }
 
     private void syncPlayerVolumeBar() {
-        if (playerVolumeBar == null || volumeDragging) return;
+        MobileUi.VerticalVolumeSlider slider = activeVolumeSlider;
+        if (slider == null || slider.isDragging()) return;
         AudioManager audioMgr = (AudioManager) getSystemService(AUDIO_SERVICE);
         if (audioMgr == null || audioMgr.isVolumeFixed()) return;
         int max = audioMgr.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
         int cur = audioMgr.getStreamVolume(AudioManager.STREAM_MUSIC);
-        if (playerVolumeBar.getMax() != max) playerVolumeBar.setMax(max);
-        if (playerVolumeBar.getProgress() != cur) playerVolumeBar.setProgress(cur);
+        slider.setVolume(max, cur);
     }
 
     @Override
@@ -1779,6 +1810,10 @@ public final class MainActivity extends Activity {
         mobile.setPlayerDragAreas(visible ? lyricRows : playerArtSpace, (View) playerTitle.getParent());
         if (!visible) { lyricClockSession = null; lastLyricPosition = -1; }
         mobile.setLyricsShowing(lyricsVisible);
+        if (lyricsToggle != null) {
+            lyricsToggle.setText(lyricsVisible ? "Hide lyrics" : "Lyrics");
+            mobile.stylePlayerButton(lyricsToggle, lyricsVisible, false);
+        }
         if (lyricsVisible) {
             mobile.enter(lyricsCard, 8, 210);
             if (activeLyrics == null && !"loading".equals(lyricsStatusText)) {
@@ -2377,7 +2412,7 @@ public final class MainActivity extends Activity {
                 }
             }
             Log.i("SongSyncLyrics", evt.toString());
-            logWriter.execute(() -> {
+            runOnLogWriter(() -> {
                 try {
                     syncLog.mark(evt);
                 } catch (IOException ignored) {
@@ -2515,7 +2550,7 @@ public final class MainActivity extends Activity {
             lastLyricBackwardDesc,
             active.syncTracker != null ? active.syncTracker.state.name() : ""
         );
-        logWriter.execute(() -> {
+        runOnLogWriter(() -> {
             List<LyricsDiagStore.Entry> updated = lyricsDiagStore.upsert(entry);
             ui.post(() -> {
                 lyricsDiagEntries = updated;
@@ -2635,7 +2670,7 @@ public final class MainActivity extends Activity {
                 evt.put("word_active_end", span.activeEnd);
             }
             Log.i("SongSyncLyrics", evt.toString());
-            logWriter.execute(() -> {
+            runOnLogWriter(() -> {
                 try {
                     syncLog.mark(evt);
                 } catch (IOException ignored) {
@@ -2782,8 +2817,16 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void runOnLogWriter(Runnable task) {
+        if (logWriter.isShutdown()) return;
+        try {
+            logWriter.execute(task);
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+        }
+    }
+
     private void writeSyncEvent(JSONObject event) {
-        logWriter.execute(() -> {
+        runOnLogWriter(() -> {
             try {
                 syncLog.mark(event);
             } catch (IOException ignored) {
@@ -3731,6 +3774,10 @@ public final class MainActivity extends Activity {
                     "track:" + discovered.key + ":" + discovered.title,
                     discovered.title, discovered.artist, discovered.album, 0, discovered.fallbackLyrics);
                 if (sameCached) {
+                    if (cachedHasIntroShift && Math.abs(cachedIntroShiftMs) >= 1500) {
+                        active.hasPreVerifiedIntroShift = true;
+                        active.preVerifiedIntroShiftMs = cachedIntroShiftMs;
+                    }
                     PreCapture handedToClaim = active.preCapture;
                     if (handedToClaim != null) {
                         synchronized (handedToClaim.handoffLock) {
@@ -5442,15 +5489,17 @@ public final class MainActivity extends Activity {
 
             if (!quiet) {
                 if (last == null) {
+                    final AudioInput.Decoded decodedRef = active.decoded;
                     if (Double.isFinite(active.shazamOffsetSec)
                         && active.shazamOffsetSec >= -15.0
                         && active.shazamClipStartNs > 0L
-                        && active.decoded != null) {
+                        && decodedRef != null
+                        && decodedRef.matching != null) {
                         double expectedTrackSec = active.shazamOffsetSec
                             + (trackAt - active.shazamClipStartNs) / 1_000_000_000.0;
                         int expectedTrackSample = (int) Math.round(expectedTrackSec * Matcher.RATE);
                         if (expectedTrackSample >= 0
-                            && expectedTrackSample < active.decoded.matching.length - snap.tracking.length) {
+                            && expectedTrackSample < decodedRef.matching.length - snap.tracking.length) {
                             Matcher.Hit hintHit = matcher.trackWide(
                                 snap.tracking, expectedTrackSample, 2 * Matcher.RATE);
                             if (hintHit != null && hintHit.score >= 0.30) {
@@ -5463,10 +5512,10 @@ public final class MainActivity extends Activity {
                                 + (queryAt - active.shazamClipStartNs) / 1_000_000_000.0;
                             int expectedQuerySample = (int) Math.round(expectedQuerySec * Matcher.RATE);
                             if (expectedQuerySample >= -15 * Matcher.RATE
-                                && expectedQuerySample < active.decoded.matching.length) {
+                                && expectedQuerySample < decodedRef.matching.length) {
                                 Matcher.Hit nearHit = matcher.trackNear(
                                     snap.query,
-                                    Math.max(0, Math.min(active.decoded.matching.length - snap.query.length, expectedQuerySample)),
+                                    Math.max(0, Math.min(decodedRef.matching.length - snap.query.length, expectedQuerySample)),
                                     8 * Matcher.RATE);
                                 if (nearHit != null) {
                                     at = queryAt;
@@ -5482,7 +5531,7 @@ public final class MainActivity extends Activity {
                                         // Repeating trap/phonk loops can have multiple peaks inside a 48s window; pick nearest.
                                         rangeHit = matcher.trackNear(
                                             snap.query,
-                                            Math.max(0, Math.min(active.decoded.matching.length - snap.query.length, expectedQuerySample)),
+                                            Math.max(0, Math.min(decodedRef.matching.length - snap.query.length, expectedQuerySample)),
                                             22 * Matcher.RATE);
                                     }
                                     if (rangeHit == null) {
@@ -5497,7 +5546,7 @@ public final class MainActivity extends Activity {
                                         if (rangeHit == null) {
                                             rangeHit = matcher.trackNear(
                                                 snap.query,
-                                                Math.max(0, Math.min(active.decoded.matching.length - snap.query.length, expectedQuerySample)),
+                                                Math.max(0, Math.min(decodedRef.matching.length - snap.query.length, expectedQuerySample)),
                                                 28 * Matcher.RATE,
                                                 0.17);
                                         }
@@ -6250,7 +6299,9 @@ public final class MainActivity extends Activity {
         boolean louderCloseMic = !started && Double.isFinite(active.initialPreLockDbfs)
             && active.lastMicDbfs >= active.initialPreLockDbfs + 8.0 && active.initialMisses >= 2;
         boolean allowPreStart = !started && (msUnmatchedMusic >= (fast ? 2_500L : 8_000L) || louderCloseMic);
-        if ((!started && !allowPreStart) || !audibleExternal || active.autoScanTriggered || lockKey.isEmpty()) {
+        boolean effectiveAudible = audibleExternal
+            || (!started && msUnmatchedMusic >= 15_000L && active.lastMicDbfs >= -56.0);
+        if ((!started && !allowPreStart) || !effectiveAudible || active.autoScanTriggered || lockKey.isEmpty()) {
             return prevCheckAtMs;
         }
         if (active.identityTracker.confirmedKey().isEmpty()) {
@@ -7646,7 +7697,7 @@ public final class MainActivity extends Activity {
             outcome,
             confidence
         );
-        logWriter.execute(() -> {
+        runOnLogWriter(() -> {
             historyStore.append(entry);
             List<HistoryEntry> reloaded = historyStore.load();
             ui.post(() -> {
@@ -8152,7 +8203,7 @@ public final class MainActivity extends Activity {
                 cachedMatcher = null;
             }
             if (recentAudioCache != null) {
-                logWriter.execute(recentAudioCache::clear);
+                runOnLogWriter(recentAudioCache::clear);
             }
         }
     }

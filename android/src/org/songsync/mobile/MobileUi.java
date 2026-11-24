@@ -2058,6 +2058,159 @@ final class MobileUi {
         }
     }
 
+    public VerticalVolumeSlider verticalVolumeSlider(
+        int max,
+        int progress,
+        java.util.function.IntConsumer onChange
+    ) {
+        VerticalVolumeSlider slider = new VerticalVolumeSlider(activity, dp(1));
+        slider.setVolume(max, progress);
+        slider.setOnVolumeChangeListener(onChange);
+        return slider;
+    }
+
+    public static final class VerticalVolumeSlider extends View {
+        private final float density;
+        private final Paint trackPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF bounds = new RectF();
+        private final Path clipPath = new Path();
+        private final ActionDrawable highIcon;
+        private final ActionDrawable lowIcon;
+        private int max = 15;
+        private int progress = 0;
+        private boolean dragging = false;
+        private java.util.function.IntConsumer listener;
+
+        public VerticalVolumeSlider(Context context, int dpUnit) {
+            super(context);
+            this.density = Math.max(1f, dpUnit);
+            trackPaint.setColor(0x29ffffff);
+            trackPaint.setStyle(Paint.Style.FILL);
+            fillPaint.setColor(0xe6ffffff);
+            fillPaint.setStyle(Paint.Style.FILL);
+            borderPaint.setColor(0x33ffffff);
+            borderPaint.setStyle(Paint.Style.STROKE);
+            borderPaint.setStrokeWidth(density);
+            int iconPx = Math.round(16f * density);
+            highIcon = new ActionDrawable(Action.VOLUME_HIGH, iconPx);
+            lowIcon = new ActionDrawable(Action.VOLUME_LOW, iconPx);
+            setContentDescription("Media volume");
+            setFocusable(true);
+            setClickable(true);
+        }
+
+        public void setOnVolumeChangeListener(java.util.function.IntConsumer listener) {
+            this.listener = listener;
+        }
+
+        public void setVolume(int max, int progress) {
+            int safeMax = Math.max(1, max);
+            int safeProgress = Math.max(0, Math.min(safeMax, progress));
+            if (this.max != safeMax || this.progress != safeProgress) {
+                this.max = safeMax;
+                this.progress = safeProgress;
+                invalidate();
+            }
+        }
+
+        public boolean isDragging() {
+            return dragging;
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int desiredW = Math.round(44f * density);
+            int desiredH = Math.round(180f * density);
+            int w = MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.EXACTLY
+                ? MeasureSpec.getSize(widthMeasureSpec) : desiredW;
+            int h = MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY
+                ? MeasureSpec.getSize(heightMeasureSpec) : desiredH;
+            setMeasuredDimension(w, h);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            if (w <= 0f || h <= 0f) return;
+            float radius = Math.min(w * 0.5f, 16f * density);
+            float inset = density * 0.5f;
+            bounds.set(inset, inset, w - inset, h - inset);
+
+            clipPath.reset();
+            clipPath.addRoundRect(bounds, radius, radius, Path.Direction.CW);
+            canvas.save();
+            canvas.clipPath(clipPath);
+            canvas.drawRect(bounds, trackPaint);
+
+            float frac = max > 0 ? (float) progress / (float) max : 0f;
+            frac = Math.max(0f, Math.min(1f, frac));
+            float fillTop = bounds.bottom - frac * bounds.height();
+            canvas.drawRect(bounds.left, fillTop, bounds.right, bounds.bottom, fillPaint);
+
+            int iconSize = Math.round(16f * density);
+            int cx = Math.round((w - iconSize) * 0.5f);
+            int topY = Math.round(10f * density);
+            int bottomY = Math.round(h - 10f * density - iconSize);
+
+            boolean topLit = fillTop <= topY + iconSize * 0.5f;
+            highIcon.setColor(topLit ? 0xcc111116 : 0xb3ffffff);
+            highIcon.setBounds(cx, topY, cx + iconSize, topY + iconSize);
+            highIcon.draw(canvas);
+
+            boolean bottomLit = fillTop <= bottomY + iconSize * 0.5f;
+            lowIcon.setColor(bottomLit ? 0xcc111116 : 0xb3ffffff);
+            lowIcon.setBounds(cx, bottomY, cx + iconSize, bottomY + iconSize);
+            lowIcon.draw(canvas);
+            canvas.restore();
+
+            canvas.drawRoundRect(bounds, radius, radius, borderPaint);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            if (!isEnabled()) return false;
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                dragging = true;
+                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+                updateFromTouchY(event.getY());
+                return true;
+            }
+            if (action == MotionEvent.ACTION_MOVE) {
+                updateFromTouchY(event.getY());
+                return true;
+            }
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                updateFromTouchY(event.getY());
+                dragging = false;
+                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
+                if (action == MotionEvent.ACTION_UP) performClick();
+                return true;
+            }
+            return super.onTouchEvent(event);
+        }
+
+        @Override
+        public boolean performClick() {
+            return super.performClick();
+        }
+
+        private void updateFromTouchY(float y) {
+            float h = Math.max(1f, getHeight());
+            float frac = 1f - (y / h);
+            frac = Math.max(0f, Math.min(1f, frac));
+            int next = Math.round(frac * max);
+            if (next != progress) {
+                progress = next;
+                invalidate();
+                if (listener != null) listener.accept(next);
+            }
+        }
+    }
+
     private final class Icon extends View {
         private final Tab tab;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
