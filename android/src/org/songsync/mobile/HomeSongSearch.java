@@ -176,6 +176,10 @@ final class HomeSongSearch implements SongSearchRequests.Listener {
         });
         LinearLayout labels = ui.column();
         labels.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        View artBadge = ui.iconTile(MobileUi.Action.MUSIC_NOTE, 40, 8, 0x24ff375f, MobileUi.ACCENT);
+        LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(ui.dp(40), ui.dp(40));
+        badgeLp.setMarginEnd(ui.dp(12));
+        row.addView(artBadge, badgeLp);
         TextView name = ui.caption(title, 16, Color.WHITE);
         name.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         name.setMaxLines(2);

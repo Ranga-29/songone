@@ -43,9 +43,11 @@ import android.text.style.ForegroundColorSpan;
 import android.text.style.RelativeSizeSpan;
 import android.util.Log;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
 import android.widget.SeekBar;
@@ -136,6 +138,7 @@ public final class MainActivity extends Activity {
     private volatile int cachedHqShiftSamples6k;
     private MobileUi mobile;
     private View playerArtSpace;
+    private MobileUi.PlayerArtCard playerArtCard;
     private MobileUi.Artwork identifyArtwork;
     private LinearLayout homeActivity;
     private View homeFile;
@@ -152,6 +155,13 @@ public final class MainActivity extends Activity {
     private TextView playerArtist;
     private TextView playerAlbum;
     private TextView status;
+    private View statusDot;
+    private SeekBar playerVolumeBar;
+    private LinearLayout playerVolumeRow;
+    private volatile boolean volumeDragging;
+    private ImageView lyricsMiniCover;
+    private TextView lyricsMiniTitle;
+    private TextView lyricsMiniArtist;
     private TextView position;
     private TextView remaining;
     private Button timing;
@@ -688,6 +698,10 @@ public final class MainActivity extends Activity {
 
         mobile = new MobileUi(this, this::toggleSync);
         mobile.onMiniDismiss = this::dismissMiniTask;
+        mobile.onMiniTogglePlay = () -> {
+            if (session != null && session.file == null) toggleOnline();
+            else if (selected != null || session != null) toggleListening();
+        };
         buildHomeScreen();
         buildPlayerScreen();
         buildLibraryScreen();
@@ -765,12 +779,14 @@ public final class MainActivity extends Activity {
     private void buildPlayerScreen() {
         LinearLayout content = mobile.screen(Tab.PLAYER, "Now Playing");
         FrameLayout media = new FrameLayout(this);
-        playerArtSpace = new View(this);
-        playerArtSpace.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        playerArtCard = mobile.createPlayerArtCard(() -> {
+            if (selected != null || foundTrack != null || session != null) toggleLyrics();
+        });
+        playerArtSpace = playerArtCard;
         int height = getResources().getConfiguration().screenHeightDp;
         float fontScale = getResources().getConfiguration().fontScale;
-        int artworkHeight = Math.min(400, Math.max(72, height - 475
-            - Math.round(76 * Math.max(0f, fontScale - 1f))));
+        int artworkHeight = Math.min(320, Math.max(116, height - 510
+            - Math.round(70 * Math.max(0f, fontScale - 1f))));
         media.addView(playerArtSpace, new FrameLayout.LayoutParams(-1, mobile.dp(artworkHeight)));
         buildLyricsPanel(media);
         mobile.append(content, media, 0);
@@ -779,52 +795,68 @@ public final class MainActivity extends Activity {
         mobile.append(content, playerTrackDetails, 0);
         LinearLayout track = mobile.row();
         LinearLayout trackLabels = mobile.column();
-        playerTitle = mobile.caption(NO_RECORDING, 27, Color.WHITE);
+        playerTitle = mobile.caption(NO_RECORDING, 22, Color.WHITE);
         playerTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        playerTitle.setMaxLines(3);
+        playerTitle.setLetterSpacing(-0.02f);
+        playerTitle.setMaxLines(2);
         playerTitle.setEllipsize(TextUtils.TruncateAt.END);
         mobile.append(trackLabels, playerTitle, 0);
-        playerArtist = mobile.caption("", 18, MobileUi.MUTED);
-        playerArtist.setMaxLines(2);
+        playerArtist = mobile.caption("", 17, 0xd9ffffff);
+        playerArtist.setMaxLines(1);
         playerArtist.setEllipsize(TextUtils.TruncateAt.END);
         playerArtist.setVisibility(View.GONE);
         mobile.append(trackLabels, playerArtist, 2);
-        playerAlbum = mobile.caption("", 13, 0xb5ffffff);
+        playerAlbum = mobile.caption("", 13, 0x8cffffff);
         playerAlbum.setMaxLines(1);
         playerAlbum.setEllipsize(TextUtils.TruncateAt.END);
         playerAlbum.setVisibility(View.GONE);
         mobile.append(trackLabels, playerAlbum, 2);
         track.addView(trackLabels, new LinearLayout.LayoutParams(0, -2, 1));
 
-        playerMore = mobile.actionButton("More options", Action.MORE, 23, false, this::showPlayerMenu);
-        LinearLayout.LayoutParams moreParams = new LinearLayout.LayoutParams(mobile.dp(48), mobile.dp(48));
-        moreParams.setMarginStart(mobile.dp(16));
+        playerMore = mobile.actionButton("More options", Action.ELLIPSIS, 20, false, this::showPlayerMenu);
+        playerMore.setBackground(mobile.ripple(0x26ffffff, Color.TRANSPARENT, 20));
+        LinearLayout.LayoutParams moreParams = new LinearLayout.LayoutParams(mobile.dp(36), mobile.dp(36));
+        moreParams.setMarginStart(mobile.dp(12));
         track.addView(playerMore, moreParams);
-        mobile.append(playerTrackDetails, track, 8);
+        mobile.append(playerTrackDetails, track, 10);
         mobile.setPlayerDragAreas(playerArtSpace, trackLabels);
 
-        status = mobile.caption(PLAYER_IDLE, 14, MobileUi.MUTED);
-        mobile.append(playerTrackDetails, status, 8);
+        LinearLayout statusRow = mobile.row();
+        statusDot = new View(this);
+        statusDot.setBackground(mobile.surface(0xff30d158, Color.TRANSPARENT, 4));
+        statusDot.setVisibility(View.GONE);
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(mobile.dp(8), mobile.dp(8));
+        dotLp.setMarginEnd(mobile.dp(8));
+        statusRow.addView(statusDot, dotLp);
+        status = mobile.caption(PLAYER_IDLE, 13, 0xd8ffffff);
+        status.setMaxLines(2);
+        status.setEllipsize(TextUtils.TruncateAt.END);
+        statusRow.addView(status, new LinearLayout.LayoutParams(0, -2, 1));
+        mobile.append(playerTrackDetails, statusRow, 8);
         retryActionButton = mobile.button("Retry download", false, this::retryLastDownload);
         retryActionButton.setVisibility(View.GONE);
         mobile.append(playerTrackDetails, retryActionButton, 8);
 
         progress = new SeekBar(this);
-        progress.setProgressTintList(ColorStateList.valueOf(Color.WHITE));
-        progress.setThumbTintList(ColorStateList.valueOf(Color.WHITE));
-        progress.setProgressBackgroundTintList(ColorStateList.valueOf(0x65ffffff));
+        progress.setThumb(null);
+        progress.setProgressDrawable(mobile.scrubberDrawable());
         progress.setSplitTrack(false);
-        progress.setPadding(mobile.dp(2), mobile.dp(4), mobile.dp(2), mobile.dp(4));
+        progress.setMinHeight(mobile.dp(6));
+        progress.setMaxHeight(mobile.dp(6));
+        progress.setPadding(0, mobile.dp(6), 0, mobile.dp(6));
         progress.setEnabled(false);
         mobile.append(playerTrackDetails, progress, 10);
-        position = mobile.caption("0:00", 13, MobileUi.MUTED);
-        remaining = mobile.caption("−0:00", 13, MobileUi.MUTED);
+        position = mobile.caption("0:00", 12, 0x99ffffff);
+        position.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        remaining = mobile.caption("−0:00", 12, 0x99ffffff);
+        remaining.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         remaining.setGravity(Gravity.END);
-        playerOffset = mobile.caption("", 12, Color.WHITE);
+        playerOffset = mobile.caption("", 11, 0xccffffff);
+        playerOffset.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         playerOffset.setGravity(Gravity.CENTER);
         playerOffset.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         updateTimeAccessibility(0, 0);
-        mobile.actions(playerTrackDetails, 3, position, playerOffset, remaining);
+        mobile.actions(playerTrackDetails, 2, position, playerOffset, remaining);
 
         LinearLayout footer = mobile.playerFooter();
         listen = mobile.actionButton("Listen", Action.PLAY, 22, true, this::toggleListening);
@@ -833,21 +865,58 @@ public final class MainActivity extends Activity {
         mobile.stylePlayerButton(listen, true, false);
         mobile.stylePlayerButton(playerIdentify, false, false);
         mobile.playerActions(footer, 0, listen, playerIdentify);
-        mobile.divider(footer, 10);
+
+        playerVolumeRow = mobile.row();
+        ImageView volLow = new ImageView(this);
+        MobileUi.ActionDrawable lowDrawable = new MobileUi.ActionDrawable(Action.VOLUME_LOW, mobile.dp(16));
+        lowDrawable.setColor(0x88ffffff);
+        volLow.setImageDrawable(lowDrawable);
+        volLow.setScaleType(ImageView.ScaleType.CENTER);
+        playerVolumeRow.addView(volLow, new LinearLayout.LayoutParams(mobile.dp(24), mobile.dp(24)));
+        playerVolumeBar = new SeekBar(this);
+        playerVolumeBar.setContentDescription("Media volume");
+        playerVolumeBar.setProgressDrawable(mobile.volumeTrackDrawable());
+        playerVolumeBar.setThumb(mobile.volumeThumbDrawable());
+        playerVolumeBar.setSplitTrack(false);
+        playerVolumeBar.setPadding(mobile.dp(10), mobile.dp(6), mobile.dp(10), mobile.dp(6));
+        AudioManager audioMgr = (AudioManager) getSystemService(AUDIO_SERVICE);
+        if (audioMgr != null && !audioMgr.isVolumeFixed()) {
+            playerVolumeBar.setMax(audioMgr.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+            playerVolumeBar.setProgress(audioMgr.getStreamVolume(AudioManager.STREAM_MUSIC));
+            playerVolumeBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                @Override public void onStartTrackingTouch(SeekBar bar) { volumeDragging = true; }
+                @Override public void onStopTrackingTouch(SeekBar bar) { volumeDragging = false; }
+                @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
+                    if (fromUser) audioMgr.setStreamVolume(AudioManager.STREAM_MUSIC, value, 0);
+                }
+            });
+        } else {
+            playerVolumeRow.setVisibility(View.GONE);
+        }
+        playerVolumeRow.addView(playerVolumeBar, new LinearLayout.LayoutParams(0, -2, 1));
+        ImageView volHigh = new ImageView(this);
+        MobileUi.ActionDrawable highDrawable = new MobileUi.ActionDrawable(Action.VOLUME_HIGH, mobile.dp(18));
+        highDrawable.setColor(0x88ffffff);
+        volHigh.setImageDrawable(highDrawable);
+        volHigh.setScaleType(ImageView.ScaleType.CENTER);
+        playerVolumeRow.addView(volHigh, new LinearLayout.LayoutParams(mobile.dp(24), mobile.dp(24)));
+        mobile.append(footer, playerVolumeRow, 12);
 
         playerLookup = mobile.button("View match on Home", false, () -> mobile.show(Tab.IDENTIFY));
         playerLookup.setVisibility(View.GONE);
         mobile.append(content, playerLookup, 10);
 
-        lyricsToggle = mobile.actionButton("Lyrics", Action.LYRICS, 21, true, this::toggleLyrics);
+        lyricsToggle = mobile.actionButton("Lyrics", Action.LYRICS, 20, true, this::toggleLyrics);
         lyricsToggle.setContentDescription("Show lyrics");
-        MobileUi.ActionButton audioOutput = mobile.actionButton("Audio output", Action.OUTPUT, 21, true,
+        MobileUi.ActionButton audioOutput = mobile.actionButton("Audio", Action.OUTPUT, 20, true,
             this::showAudioOutput);
-        timingToggle = mobile.actionButton("Sync controls", Action.TIMING, 21, true, this::toggleTimingPanel);
+        audioOutput.setContentDescription("Audio output");
+        timingToggle = mobile.actionButton("Sync", Action.TIMING, 20, true, this::toggleTimingPanel);
+        timingToggle.setContentDescription("Sync controls");
         for (MobileUi.ActionButton tool : new MobileUi.ActionButton[] {lyricsToggle, audioOutput, timingToggle}) {
             mobile.stylePlayerButton(tool, false, true);
         }
-        mobile.playerActions(footer, 4, lyricsToggle, audioOutput, timingToggle);
+        mobile.playerActions(footer, 8, lyricsToggle, audioOutput, timingToggle);
 
         timingPanel = mobile.panel();
         mobile.section(timingPanel, "Sync timing", 0);
@@ -974,13 +1043,49 @@ public final class MainActivity extends Activity {
 
     private void buildLyricsPanel(FrameLayout media) {
         lyricsCard = mobile.column();
-        lyricsCard.setPadding(mobile.dp(4), mobile.dp(8), mobile.dp(4), mobile.dp(8));
+        lyricsCard.setPadding(mobile.dp(2), mobile.dp(4), mobile.dp(2), mobile.dp(8));
         lyricsCard.setVisibility(View.GONE);
         media.addView(lyricsCard, new FrameLayout.LayoutParams(-1, -2));
 
+        LinearLayout lyricsTrackBar = mobile.row();
+        lyricsTrackBar.setPadding(mobile.dp(4), mobile.dp(4), mobile.dp(4), mobile.dp(6));
+        lyricsTrackBar.setBackground(mobile.ripple(0x00000000, Color.TRANSPARENT, 14));
+        lyricsTrackBar.setOnClickListener(v -> toggleLyrics());
+        FrameLayout miniThumb = new FrameLayout(this);
+        miniThumb.setBackground(mobile.surface(0x38ffffff, Color.TRANSPARENT, 8));
+        ImageView noteFallback = new ImageView(this);
+        noteFallback.setImageDrawable(new MobileUi.ActionDrawable(Action.MUSIC_NOTE, mobile.dp(18)));
+        noteFallback.setScaleType(ImageView.ScaleType.CENTER);
+        miniThumb.addView(noteFallback, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+        miniThumb.setClipToOutline(true);
+        lyricsMiniCover = new ImageView(this);
+        lyricsMiniCover.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        miniThumb.addView(lyricsMiniCover, new FrameLayout.LayoutParams(-1, -1));
+        LinearLayout.LayoutParams thumbLp = new LinearLayout.LayoutParams(mobile.dp(42), mobile.dp(42));
+        thumbLp.setMarginEnd(mobile.dp(12));
+        lyricsTrackBar.addView(miniThumb, thumbLp);
+
+        LinearLayout miniMeta = mobile.column();
+        lyricsMiniTitle = mobile.caption(NO_RECORDING, 15, Color.WHITE);
+        lyricsMiniTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        lyricsMiniTitle.setMaxLines(1);
+        lyricsMiniTitle.setEllipsize(TextUtils.TruncateAt.END);
+        lyricsMiniArtist = mobile.caption("", 13, 0xb8ffffff);
+        lyricsMiniArtist.setMaxLines(1);
+        lyricsMiniArtist.setEllipsize(TextUtils.TruncateAt.END);
+        miniMeta.addView(lyricsMiniTitle);
+        miniMeta.addView(lyricsMiniArtist);
+        lyricsTrackBar.addView(miniMeta, new LinearLayout.LayoutParams(0, -2, 1));
+
+        MobileUi.ActionButton lyricsMoreBtn = mobile.actionButton(
+            "More options", Action.ELLIPSIS, 18, false, this::showPlayerMenu);
+        lyricsMoreBtn.setBackground(mobile.ripple(0x26ffffff, Color.TRANSPARENT, 18));
+        lyricsTrackBar.addView(lyricsMoreBtn, new LinearLayout.LayoutParams(mobile.dp(34), mobile.dp(34)));
+        mobile.append(lyricsCard, lyricsTrackBar, 0);
+
         LinearLayout headerRow = mobile.row();
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
-        lyricsHeader = mobile.caption("Lyrics", 13, MobileUi.ACCENT);
+        lyricsHeader = mobile.caption("Lyrics", 12, 0xc8ffffff);
         lyricsHeader.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         lyricsHeader.setOnClickListener(v -> {
             if (devMode) toggleLyricsDiag();
@@ -988,17 +1093,21 @@ public final class MainActivity extends Activity {
         headerRow.addView(lyricsHeader, new LinearLayout.LayoutParams(0, -2, 1));
         lyricsDiagToggle = mobile.button("Diag", false, this::toggleLyricsDiag);
         lyricsDiagToggle.setTextSize(11);
-        lyricsDiagToggle.setPadding(mobile.dp(8), mobile.dp(4), mobile.dp(8), mobile.dp(4));
+        lyricsDiagToggle.setBackground(mobile.ripple(0x26ffffff, Color.TRANSPARENT, 14));
+        lyricsDiagToggle.setMinimumHeight(mobile.dp(30));
+        lyricsDiagToggle.setPadding(mobile.dp(10), mobile.dp(3), mobile.dp(10), mobile.dp(3));
         lyricsDiagToggle.setVisibility(devMode ? View.VISIBLE : View.GONE);
         LinearLayout.LayoutParams diagLp = new LinearLayout.LayoutParams(-2, -2);
         diagLp.setMarginEnd(mobile.dp(6));
         headerRow.addView(lyricsDiagToggle, diagLp);
         lyricsSubtitleToggle = mobile.button("Original only", false, this::chooseLyricGuide);
-        lyricsSubtitleToggle.setTextSize(12);
-        lyricsSubtitleToggle.setPadding(mobile.dp(10), mobile.dp(4), mobile.dp(10), mobile.dp(4));
+        lyricsSubtitleToggle.setTextSize(11);
+        lyricsSubtitleToggle.setBackground(mobile.ripple(0x26ffffff, Color.TRANSPARENT, 14));
+        lyricsSubtitleToggle.setMinimumHeight(mobile.dp(30));
+        lyricsSubtitleToggle.setPadding(mobile.dp(10), mobile.dp(3), mobile.dp(10), mobile.dp(3));
         lyricsSubtitleToggle.setVisibility(View.GONE);
         headerRow.addView(lyricsSubtitleToggle, new LinearLayout.LayoutParams(-2, -2));
-        mobile.append(lyricsCard, headerRow, 0);
+        mobile.append(lyricsCard, headerRow, 6);
 
         lyricsDiagScroll = new ScrollView(this) {
             @Override
@@ -1029,22 +1138,22 @@ public final class MainActivity extends Activity {
 
         lyricRows = mobile.column();
         mobile.append(lyricsCard, lyricRows, 10);
-        lyricsPrev = mobile.caption("", 16, 0x66ffffff);
+        lyricsPrev = mobile.caption("", 20, 0x4affffff);
         lyricsCurrent = new LyricSweepView(this);
         lyricsCurrent.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        lyricsSubtitle = mobile.caption("", 15, 0xccd8d0dc);
+        lyricsSubtitle = mobile.caption("", 16, 0xdcfbe4ec);
         lyricsSubtitle.setTypeface(Typeface.DEFAULT, Typeface.NORMAL);
-        lyricsNext1 = mobile.caption("", 18, 0x8cffffff);
-        lyricsNext2 = mobile.caption("", 16, 0x55ffffff);
+        lyricsNext1 = mobile.caption("", 23, 0x80ffffff);
+        lyricsNext2 = mobile.caption("", 20, 0x44ffffff);
         for (TextView line : new TextView[] {lyricsPrev, lyricsCurrent, lyricsSubtitle, lyricsNext1, lyricsNext2}) {
             if (line != lyricsCurrent) {
-                if (line == lyricsNext1) line.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+                line.setTypeface(Typeface.DEFAULT, line == lyricsSubtitle ? Typeface.NORMAL : Typeface.BOLD);
                 int maxLines = line == lyricsSubtitle ? 4 : (line == lyricsNext1 ? 3 : 2);
                 line.setMaxLines(maxLines);
                 line.setEllipsize(TextUtils.TruncateAt.END);
             }
             line.setVisibility(View.GONE);
-            int topGap = line == lyricsPrev ? 0 : (line == lyricsSubtitle ? 4 : (line == lyricsNext2 ? 8 : 14));
+            int topGap = line == lyricsPrev ? 0 : (line == lyricsSubtitle ? 5 : (line == lyricsNext2 ? 10 : 16));
             mobile.append(lyricRows, line, topGap);
         }
         lyricsPlain = mobile.caption("", 19, Color.WHITE);
@@ -1088,15 +1197,14 @@ public final class MainActivity extends Activity {
 
         LinearLayout playlistsHeader = mobile.row();
         playlistsHeader.setGravity(Gravity.CENTER_VERTICAL);
-        TextView playlistsHeading = mobile.caption("Playlists", 18, Color.WHITE);
+        TextView playlistsHeading = mobile.caption("Playlists", 20, Color.WHITE);
         playlistsHeading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        playlistsHeading.setLetterSpacing(-0.02f);
         playlistsHeader.addView(playlistsHeading, new LinearLayout.LayoutParams(0, -2, 1));
-        Button newPlaylistBtn = mobile.button("+ New playlist", true, this::promptCreatePlaylist);
-        newPlaylistBtn.setTextSize(12);
-        newPlaylistBtn.setMinimumHeight(mobile.dp(36));
-        newPlaylistBtn.setPadding(mobile.dp(12), mobile.dp(4), mobile.dp(12), mobile.dp(4));
+        Button newPlaylistBtn = mobile.button("+ New playlist", false, this::promptCreatePlaylist);
+        styleLibraryHeaderPill(newPlaylistBtn);
         playlistsHeader.addView(newPlaylistBtn, new LinearLayout.LayoutParams(-2, -2));
-        mobile.append(content, playlistsHeader, 16);
+        mobile.append(content, playlistsHeader, 18);
 
         LinearLayout playlistsPanel = mobile.panel();
         libraryPlaylistsContainer = mobile.column();
@@ -1105,15 +1213,14 @@ public final class MainActivity extends Activity {
 
         LinearLayout uploadsHeader = mobile.row();
         uploadsHeader.setGravity(Gravity.CENTER_VERTICAL);
-        TextView uploadsHeading = mobile.caption("Uploaded songs", 18, Color.WHITE);
+        TextView uploadsHeading = mobile.caption("Uploaded songs", 20, Color.WHITE);
         uploadsHeading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        uploadsHeading.setLetterSpacing(-0.02f);
         uploadsHeader.addView(uploadsHeading, new LinearLayout.LayoutParams(0, -2, 1));
-        choose = mobile.button("+ Upload audio", true, this::pickAudio);
-        choose.setTextSize(12);
-        choose.setMinimumHeight(mobile.dp(36));
-        choose.setPadding(mobile.dp(12), mobile.dp(4), mobile.dp(12), mobile.dp(4));
+        choose = mobile.button("+ Upload audio", false, this::pickAudio);
+        styleLibraryHeaderPill(choose);
         uploadsHeader.addView(choose, new LinearLayout.LayoutParams(-2, -2));
-        mobile.append(content, uploadsHeader, 18);
+        mobile.append(content, uploadsHeader, 20);
 
         LinearLayout uploadsPanel = mobile.panel();
         libraryUploadsContainer = mobile.column();
@@ -1122,20 +1229,28 @@ public final class MainActivity extends Activity {
 
         LinearLayout historyHeader = mobile.row();
         historyHeader.setGravity(Gravity.CENTER_VERTICAL);
-        TextView historyHeading = mobile.caption("Past songs played", 18, Color.WHITE);
+        TextView historyHeading = mobile.caption("Past songs played", 20, Color.WHITE);
         historyHeading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        historyHeading.setLetterSpacing(-0.02f);
         historyHeader.addView(historyHeading, new LinearLayout.LayoutParams(0, -2, 1));
         Button clearHistoryBtn = mobile.button("Clear", false, this::confirmClearHistory);
-        clearHistoryBtn.setTextSize(12);
-        clearHistoryBtn.setMinimumHeight(mobile.dp(36));
-        clearHistoryBtn.setPadding(mobile.dp(12), mobile.dp(4), mobile.dp(12), mobile.dp(4));
+        styleLibraryHeaderPill(clearHistoryBtn);
         historyHeader.addView(clearHistoryBtn, new LinearLayout.LayoutParams(-2, -2));
-        mobile.append(content, historyHeader, 18);
+        mobile.append(content, historyHeader, 20);
 
         LinearLayout historyPanel = mobile.panel();
         libraryHistoryContainer = mobile.column();
         mobile.append(historyPanel, libraryHistoryContainer, 0);
         mobile.append(content, historyPanel, 8);
+    }
+
+    private void styleLibraryHeaderPill(Button btn) {
+        btn.setTextSize(12);
+        btn.setTextColor(MobileUi.ACCENT);
+        btn.setBackground(mobile.ripple(0x24ff375f, Color.TRANSPARENT, 18));
+        btn.setMinHeight(mobile.dp(34));
+        btn.setMinimumHeight(mobile.dp(34));
+        btn.setPadding(mobile.dp(14), mobile.dp(4), mobile.dp(14), mobile.dp(4));
     }
 
     private void buildSettingsPopupContent() {
@@ -1254,6 +1369,11 @@ public final class MainActivity extends Activity {
         playerArtist.setVisibility(artist.isEmpty() ? View.GONE : View.VISIBLE);
         setTextIfChanged(playerAlbum, albumLine);
         playerAlbum.setVisibility(albumLine.isEmpty() ? View.GONE : View.VISIBLE);
+        if (lyricsMiniTitle != null) setTextIfChanged(lyricsMiniTitle, title);
+        if (lyricsMiniArtist != null) {
+            setTextIfChanged(lyricsMiniArtist, artist);
+            lyricsMiniArtist.setVisibility(artist.isEmpty() ? View.GONE : View.VISIBLE);
+        }
         setTextIfChanged(identifyStatus, message);
         homeActivity.setVisibility(TextUtils.equals(message, PLAYER_IDLE)
             && onlineResult.getVisibility() != View.VISIBLE ? View.GONE : View.VISIBLE);
@@ -1261,6 +1381,16 @@ public final class MainActivity extends Activity {
         songSearch.setEnabled(!calibrating);
         if (calibrating) showCalibrationStatus(message);
         boolean lookingUp = active != null && active.file == null && !calibrating;
+        if (statusDot != null) {
+            if (active == null || calibrating) {
+                statusDot.setVisibility(View.GONE);
+            } else {
+                int dotColor = lookingUp ? MobileUi.ACCENT
+                    : (active.matching && !active.uncertain && !active.sourcePaused ? 0xff30d158 : 0xffffd60a);
+                statusDot.setBackground(mobile.surface(dotColor, Color.TRANSPARENT, 4));
+                statusDot.setVisibility(View.VISIBLE);
+            }
+        }
         boolean canAdjustTiming = selected != null && !lookingUp && !calibrating;
         earlier.setEnabled(canAdjustTiming);
         later.setEnabled(canAdjustTiming);
@@ -1282,7 +1412,10 @@ public final class MainActivity extends Activity {
         mobile.updateMini(selected != null || lookingUp,
             lookingUp && title.equals(NO_RECORDING) ? "Identifying audio" : title,
             artist.isEmpty() ? message : artist);
+        mobile.updateMiniPlayState(selected != null || lookingUp, active != null);
         mobile.updateMiniSync(false, false);
+        mobile.setPlayerPlaying(active != null && !calibrating
+            && (lookingUp || (started && !active.paused && !active.sourcePaused)));
         if (active != null && !calibrating) {
             String notifTitle = (title == null || title.equals(NO_RECORDING)) ? "Song Sync" : title;
             String notifStatus = message == null ? "" : message.toString();
@@ -1349,6 +1482,27 @@ public final class MainActivity extends Activity {
             cover = onlineCover;
         }
         mobile.setNowPlayingCover(cover);
+        if (lyricsMiniCover != null) lyricsMiniCover.setImageBitmap(cover);
+    }
+
+    private void syncPlayerVolumeBar() {
+        if (playerVolumeBar == null || volumeDragging) return;
+        AudioManager audioMgr = (AudioManager) getSystemService(AUDIO_SERVICE);
+        if (audioMgr == null || audioMgr.isVolumeFixed()) return;
+        int max = audioMgr.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+        int cur = audioMgr.getStreamVolume(AudioManager.STREAM_MUSIC);
+        if (playerVolumeBar.getMax() != max) playerVolumeBar.setMax(max);
+        if (playerVolumeBar.getProgress() != cur) playerVolumeBar.setProgress(cur);
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        int code = event.getKeyCode();
+        if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN
+            || code == KeyEvent.KEYCODE_VOLUME_MUTE) {
+            ui.post(this::syncPlayerVolumeBar);
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     private void fetchOnlineCover(URI artwork) {
@@ -1424,6 +1578,7 @@ public final class MainActivity extends Activity {
                         && current >= progress.getProgress() && current - progress.getProgress() <= 420;
                     progress.setProgress(current, animate);
                 }
+                mobile.updateMiniProgress(current, duration);
                 int currentSecond = current / 1000;
                 int durationSecond = duration / 1000;
                 if (displayedSecond != currentSecond || displayedDuration != durationSecond) {
@@ -1440,6 +1595,11 @@ public final class MainActivity extends Activity {
                     && Math.abs(activePlayer.currentSpeed - 1.0f) <= 0.001f) {
                     setTextIfChanged(status, syncStatusText(active, activePlayer, false));
                 }
+            } else {
+                mobile.updateMiniProgress(0, 100);
+            }
+            if (mobile.currentTab() == Tab.PLAYER) {
+                syncPlayerVolumeBar();
             }
             if (devMode && active != null) {
                 refreshDevUi();
@@ -7444,25 +7604,31 @@ public final class MainActivity extends Activity {
                 13, MobileUi.MUTED));
             return;
         }
-        for (UploadLibrary.Playlist playlist : playlists) {
+        for (int i = 0; i < playlists.size(); i++) {
+            UploadLibrary.Playlist playlist = playlists.get(i);
+            if (i > 0) mobile.divider(libraryPlaylistsContainer, 0);
             LinearLayout row = mobile.row();
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(0, mobile.dp(6), 0, mobile.dp(6));
+            row.setPadding(mobile.dp(2), mobile.dp(8), mobile.dp(2), mobile.dp(8));
+            row.setBackground(mobile.ripple(Color.TRANSPARENT, Color.TRANSPARENT, 12));
+            View badge = mobile.iconTile(Action.PLAYLIST, 44, 10, 0x24ff375f, MobileUi.ACCENT);
+            LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(mobile.dp(44), mobile.dp(44));
+            badgeLp.setMarginEnd(mobile.dp(12));
+            row.addView(badge, badgeLp);
             LinearLayout info = mobile.column();
-            TextView title = mobile.caption(playlist.name, 15, Color.WHITE);
+            TextView title = mobile.caption(playlist.name, 16, Color.WHITE);
             title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            title.setMaxLines(1);
+            title.setEllipsize(TextUtils.TruncateAt.END);
             int count = playlist.songIds.size();
             TextView sub = mobile.caption(count == 1 ? "1 uploaded song" : count + " uploaded songs",
-                12, MobileUi.MUTED);
+                13, MobileUi.MUTED);
             mobile.append(info, title, 0);
-            mobile.append(info, sub, 1);
+            mobile.append(info, sub, 2);
             row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
-
-            Button openBtn = mobile.button("Open", true, () -> openPlaylistDialog(playlist.id));
-            openBtn.setTextSize(12);
-            openBtn.setMinimumHeight(mobile.dp(34));
-            openBtn.setPadding(mobile.dp(12), mobile.dp(4), mobile.dp(12), mobile.dp(4));
-            row.addView(openBtn, new LinearLayout.LayoutParams(-2, -2));
+            TextView arrow = mobile.caption("›", 22, MobileUi.MUTED);
+            arrow.setPaddingRelative(mobile.dp(8), 0, mobile.dp(4), 0);
+            row.addView(arrow);
             row.setOnClickListener(v -> openPlaylistDialog(playlist.id));
             libraryPlaylistsContainer.addView(row);
         }
@@ -7478,12 +7644,19 @@ public final class MainActivity extends Activity {
                 13, MobileUi.MUTED));
             return;
         }
-        for (UploadLibrary.UploadedSong song : songs) {
+        for (int i = 0; i < songs.size(); i++) {
+            UploadLibrary.UploadedSong song = songs.get(i);
+            if (i > 0) mobile.divider(libraryUploadsContainer, 0);
             LinearLayout row = mobile.row();
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(0, mobile.dp(6), 0, mobile.dp(6));
+            row.setPadding(mobile.dp(2), mobile.dp(8), mobile.dp(2), mobile.dp(8));
+            row.setBackground(mobile.ripple(Color.TRANSPARENT, Color.TRANSPARENT, 12));
+            View badge = mobile.iconTile(Action.MUSIC_NOTE, 44, 10, 0x24ff375f, MobileUi.ACCENT);
+            LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(mobile.dp(44), mobile.dp(44));
+            badgeLp.setMarginEnd(mobile.dp(12));
+            row.addView(badge, badgeLp);
             LinearLayout info = mobile.column();
-            TextView title = mobile.caption(song.title, 15, Color.WHITE);
+            TextView title = mobile.caption(song.title, 16, Color.WHITE);
             title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
             title.setMaxLines(1);
             title.setEllipsize(TextUtils.TruncateAt.END);
@@ -7495,24 +7668,38 @@ public final class MainActivity extends Activity {
             }
             mobile.append(info, title, 0);
             if (subText.length() > 0) {
-                TextView sub = mobile.caption(subText.toString(), 12, MobileUi.MUTED);
+                TextView sub = mobile.caption(subText.toString(), 13, MobileUi.MUTED);
                 sub.setMaxLines(1);
                 sub.setEllipsize(TextUtils.TruncateAt.END);
-                mobile.append(info, sub, 1);
+                mobile.append(info, sub, 2);
             }
             row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
 
             Button syncBtn = mobile.button("Sync", true, () -> syncUploadedSong(song));
-            Button addBtn = mobile.button("+List", false, () -> promptAddSongToPlaylist(song));
-            Button delBtn = mobile.button("Del", false, () -> deleteUploadedSong(song));
-            for (Button b : new Button[] {syncBtn, addBtn, delBtn}) {
-                b.setTextSize(12);
-                b.setMinimumHeight(mobile.dp(34));
-                b.setPadding(mobile.dp(9), mobile.dp(4), mobile.dp(9), mobile.dp(4));
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
-                lp.setMarginStart(mobile.dp(5));
-                row.addView(b, lp);
-            }
+            syncBtn.setTextSize(12);
+            syncBtn.setMinimumHeight(mobile.dp(34));
+            syncBtn.setPadding(mobile.dp(14), mobile.dp(4), mobile.dp(14), mobile.dp(4));
+            LinearLayout.LayoutParams syncLp = new LinearLayout.LayoutParams(-2, -2);
+            syncLp.setMarginStart(mobile.dp(8));
+            row.addView(syncBtn, syncLp);
+
+            final MobileUi.ActionButton[] moreHolder = new MobileUi.ActionButton[1];
+            moreHolder[0] = mobile.actionButton("Options for " + song.title, Action.ELLIPSIS, 18, false, () -> {
+                PopupMenu menu = new PopupMenu(this, moreHolder[0]);
+                menu.getMenu().add(0, 1, 0, "Add to playlist");
+                menu.getMenu().add(0, 2, 1, "Delete upload");
+                menu.setOnMenuItemClickListener(item -> {
+                    if (item.getItemId() == 1) promptAddSongToPlaylist(song);
+                    else if (item.getItemId() == 2) deleteUploadedSong(song);
+                    return true;
+                });
+                menu.show();
+            });
+            moreHolder[0].setBackground(mobile.ripple(0x18ffffff, Color.TRANSPARENT, 18));
+            LinearLayout.LayoutParams moreLp = new LinearLayout.LayoutParams(mobile.dp(36), mobile.dp(36));
+            moreLp.setMarginStart(mobile.dp(6));
+            row.addView(moreHolder[0], moreLp);
+            row.setOnClickListener(v -> syncUploadedSong(song));
             libraryUploadsContainer.addView(row);
         }
     }
@@ -7531,24 +7718,37 @@ public final class MainActivity extends Activity {
             return;
         }
         SimpleDateFormat fmt = new SimpleDateFormat("MMM d · HH:mm", Locale.getDefault());
-        for (HistoryEntry entry : shown) {
-            LinearLayout row = mobile.column();
-            row.setPadding(0, mobile.dp(7), 0, mobile.dp(7));
+        for (int i = 0; i < shown.size(); i++) {
+            HistoryEntry entry = shown.get(i);
+            if (i > 0) mobile.divider(libraryHistoryContainer, 0);
+            LinearLayout row = mobile.row();
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(mobile.dp(2), mobile.dp(8), mobile.dp(2), mobile.dp(8));
+            row.setBackground(mobile.ripple(Color.TRANSPARENT, Color.TRANSPARENT, 12));
+            View badge = mobile.iconTile(Action.IDENTIFY, 44, 10, 0x18ffffff, 0xd8ffffff);
+            LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(mobile.dp(44), mobile.dp(44));
+            badgeLp.setMarginEnd(mobile.dp(12));
+            row.addView(badge, badgeLp);
+            LinearLayout info = mobile.column();
             TextView head = mobile.caption(
                 entry.title.isEmpty() ? entry.displayTitle() : entry.title,
-                15,
+                16,
                 Color.WHITE);
             head.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
             head.setMaxLines(1);
             head.setEllipsize(TextUtils.TruncateAt.END);
-            row.addView(head);
+            mobile.append(info, head, 0);
             StringBuilder meta = new StringBuilder();
             if (!entry.artist.isEmpty()) meta.append(entry.artist).append(" · ");
             meta.append(fmt.format(new Date(entry.timestampMs)));
-            TextView sub = mobile.caption(meta.toString(), 12, MobileUi.MUTED);
+            TextView sub = mobile.caption(meta.toString(), 13, MobileUi.MUTED);
             sub.setMaxLines(1);
             sub.setEllipsize(TextUtils.TruncateAt.END);
-            row.addView(sub);
+            mobile.append(info, sub, 2);
+            row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+            TextView arrow = mobile.caption("›", 22, MobileUi.MUTED);
+            arrow.setPaddingRelative(mobile.dp(8), 0, mobile.dp(4), 0);
+            row.addView(arrow);
             row.setOnClickListener(v -> showHistoryEntryDetails(entry));
             libraryHistoryContainer.addView(row);
         }

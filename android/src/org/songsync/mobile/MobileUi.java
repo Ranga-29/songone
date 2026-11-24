@@ -14,8 +14,10 @@ import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
+import android.graphics.drawable.ClipDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.os.Build;
@@ -27,11 +29,13 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
+import android.view.ViewOutlineProvider;
 import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.animation.DecelerateInterpolator;
+import android.view.animation.OvershootInterpolator;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
@@ -49,17 +53,18 @@ import java.util.List;
 import java.util.function.Consumer;
 
 final class MobileUi {
-    static final int BACKGROUND = 0xff100e13;
-    static final int PANEL = 0xff1d1920;
-    static final int CONTROL = 0xff2b252e;
-    static final int BORDER = 0xff3a313c;
-    static final int MUTED = 0xffc2b6c4;
-    static final int ACCENT = 0xffff718b;
-    static final int PRIMARY = 0xffff5474;
-    private static final int PRIMARY_TEXT = 0xff210910;
+    static final int BACKGROUND = 0xff0b0a0f;
+    static final int PANEL = 0xff181620;
+    static final int CONTROL = 0xff252230;
+    static final int BORDER = 0x22ffffff;
+    static final int MUTED = 0xff9e9aa8;
+    static final int ACCENT = 0xffff375f;
+    static final int PRIMARY = 0xfffa2d48;
+    private static final int PRIMARY_TEXT = Color.WHITE;
     private static final int TRANSPARENT = Color.TRANSPARENT;
-    private static final int PLAYER_TOP = 0xff51243b;
+    private static final int PLAYER_TOP = 0xff3b1929;
     private static final DecelerateInterpolator EASE_OUT = new DecelerateInterpolator(1.5f);
+    private static final OvershootInterpolator SPRING = new OvershootInterpolator(1.35f);
 
     enum Tab {
         IDENTIFY("Home"), PLAYER("Player"), LIBRARY("Library");
@@ -72,7 +77,7 @@ final class MobileUi {
     }
 
     enum Action {
-        PLAY, PAUSE, STOP, PREV, NEXT, RETRY, IDENTIFY, SEARCH, CLEAR, LYRICS, OUTPUT, TIMING, MORE, FOLDER, SETTINGS, LINK, COLLAPSE
+        PLAY, PAUSE, STOP, PREV, NEXT, RETRY, IDENTIFY, SEARCH, CLEAR, LYRICS, OUTPUT, TIMING, MORE, FOLDER, SETTINGS, LINK, COLLAPSE, ELLIPSIS, VOLUME_LOW, VOLUME_HIGH, MUSIC_NOTE, PLAYLIST
     }
 
     private static final List<Tab> NAVIGATION_TABS = Arrays.asList(Tab.IDENTIFY, Tab.LIBRARY);
@@ -83,8 +88,9 @@ final class MobileUi {
     private final PlayerLayer playerLayer;
     private final LinearLayout playerSheet;
     private final FrameLayout playerHeader;
-    private final Button playerDismiss;
+    private final View playerDismiss;
     private final PlayerBackdrop playerBackdrop;
+    private PlayerArtCard playerArtCard;
     private ScrollView playerScroll;
     private View playerArtworkArea;
     private View playerTitleArea;
@@ -101,13 +107,18 @@ final class MobileUi {
     private final TextView miniStatus;
     private final LinearLayout miniOpen;
     private final ImageView miniCover;
+    private final ActionButton miniPlayBtn;
     private final Button miniSync;
+    private final View miniProgressTrack;
+    private final View miniProgressFill;
     private Bitmap currentCover;
     private Tab current = Tab.IDENTIFY;
     Runnable onLeaveHome;
     Runnable onMiniDismiss;
+    Runnable onMiniTogglePlay;
     private boolean miniAvailable;
     private boolean playerOpen;
+    private boolean playerPlaying;
     private boolean visualizerActive;
 
     MobileUi(Activity activity, Runnable toggleSync) {
@@ -143,26 +154,32 @@ final class MobileUi {
         base.addView(pages, new LinearLayout.LayoutParams(-1, 0, 1));
 
         miniPlayer = new MiniBar();
-        miniPlayer.setPadding(dp(4), dp(3), dp(6), dp(3));
-        miniPlayer.setBackground(surface(0xff282329, BORDER, 16));
+        miniPlayer.setOrientation(LinearLayout.VERTICAL);
+        miniPlayer.setBackground(surface(0xf2211d2a, 0x28ffffff, 18));
+        miniPlayer.setElevation(dp(10));
+        miniPlayer.setClipToOutline(true);
+        LinearLayout miniRow = row();
+        miniRow.setPadding(dp(8), dp(6), dp(8), dp(6));
         miniOpen = row();
-        miniOpen.setPadding(dp(4), dp(4), dp(8), dp(4));
+        miniOpen.setPadding(dp(2), dp(2), dp(8), dp(2));
         miniOpen.setBackground(ripple(TRANSPARENT, TRANSPARENT, 14));
         miniOpen.setFocusable(true);
         miniOpen.setOnClickListener(view -> show(Tab.PLAYER));
         FrameLayout thumb = new FrameLayout(activity);
-        thumb.setBackground(gradient(12, 0xffe74376, 0xff63235e));
-        Icon note = new Icon(Tab.PLAYER, 0xffffffff);
-        thumb.addView(note, new FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER));
+        thumb.setBackground(gradient(10, 0xfffa2d48, 0xff6e1937));
+        ImageView fallbackNote = new ImageView(activity);
+        fallbackNote.setImageDrawable(new ActionDrawable(Action.MUSIC_NOTE, dp(20)));
+        fallbackNote.setScaleType(ImageView.ScaleType.CENTER);
+        thumb.addView(fallbackNote, new FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER));
         thumb.setClipToOutline(true);
         miniCover = new ImageView(activity);
         miniCover.setScaleType(ImageView.ScaleType.CENTER_CROP);
         miniCover.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         thumb.addView(miniCover, new FrameLayout.LayoutParams(-1, -1));
-        miniOpen.addView(thumb, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        miniOpen.addView(thumb, new LinearLayout.LayoutParams(dp(44), dp(44)));
         LinearLayout miniLabels = column();
-        miniLabels.setPadding(dp(10), 0, dp(8), 0);
-        miniTitle = caption("", 14, Color.WHITE);
+        miniLabels.setPadding(dp(12), 0, dp(8), 0);
+        miniTitle = caption("", 15, Color.WHITE);
         miniTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         miniStatus = caption("", 12, MUTED);
         for (TextView line : new TextView[] {miniTitle, miniStatus}) {
@@ -172,13 +189,31 @@ final class MobileUi {
             line.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         }
         miniOpen.addView(miniLabels, new LinearLayout.LayoutParams(0, -2, 1));
-        miniPlayer.addView(miniOpen, new LinearLayout.LayoutParams(0, -2, 1));
+        miniRow.addView(miniOpen, new LinearLayout.LayoutParams(0, -2, 1));
+        miniPlayBtn = actionButton("Listen", Action.PLAY, 18, false, () -> {
+            if (onMiniTogglePlay != null) onMiniTogglePlay.run();
+        });
+        miniPlayBtn.setBackground(ripple(0x22ffffff, TRANSPARENT, 20));
+        miniPlayBtn.setVisibility(View.GONE);
+        miniRow.addView(miniPlayBtn, new LinearLayout.LayoutParams(dp(38), dp(38)));
         miniSync = button("Pause sync", false, toggleSync);
         miniSync.setTextSize(12);
         miniSync.setVisibility(View.GONE);
-        miniPlayer.addView(miniSync, new LinearLayout.LayoutParams(-2, -2));
+        LinearLayout.LayoutParams syncLp = new LinearLayout.LayoutParams(-2, -2);
+        syncLp.setMarginStart(dp(6));
+        miniRow.addView(miniSync, syncLp);
+        miniPlayer.addView(miniRow, new LinearLayout.LayoutParams(-1, -2));
+
+        FrameLayout progressWrap = new FrameLayout(activity);
+        progressWrap.setBackgroundColor(0x1affffff);
+        miniProgressTrack = progressWrap;
+        miniProgressFill = new View(activity);
+        miniProgressFill.setBackgroundColor(ACCENT);
+        progressWrap.addView(miniProgressFill, new FrameLayout.LayoutParams(0, dp(2), Gravity.START));
+        miniPlayer.addView(progressWrap, new LinearLayout.LayoutParams(-1, dp(2)));
+
         LinearLayout.LayoutParams miniParams = new LinearLayout.LayoutParams(-1, -2);
-        miniParams.setMargins(dp(16), 0, dp(16), dp(8));
+        miniParams.setMargins(dp(14), 0, dp(14), dp(8));
         base.addView(miniPlayer, miniParams);
         miniPlayer.setVisibility(View.GONE);
 
@@ -186,21 +221,43 @@ final class MobileUi {
         navigationDivider.setBackgroundColor(BORDER);
         base.addView(navigationDivider, new LinearLayout.LayoutParams(-1, dp(1)));
         navigation = row();
+        navigation.setBackgroundColor(0xe60b0a0f);
         navigation.setPadding(dp(8), dp(4), dp(8), dp(4));
         base.addView(navigation, new LinearLayout.LayoutParams(-1, -2));
 
         playerLayer = new PlayerLayer();
         playerLayer.setClickable(true);
         playerLayer.setVisibility(View.GONE);
+        playerLayer.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, android.graphics.Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight() + dp(28), dp(28));
+            }
+        });
+        playerLayer.setClipToOutline(true);
         playerBackdrop = new PlayerBackdrop();
         playerBackdrop.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         playerLayer.addView(playerBackdrop, new FrameLayout.LayoutParams(-1, -1));
         playerSheet = column();
         playerHeader = new FrameLayout(activity);
-        playerDismiss = actionButton("Minimize Now Playing", Action.COLLAPSE, 22, false, this::dismissPlayer);
-        playerDismiss.setBackground(ripple(0xa60f0d12, TRANSPARENT, 24));
-        playerHeader.addView(playerDismiss, new FrameLayout.LayoutParams(dp(60), dp(48), Gravity.CENTER));
-        playerSheet.addView(playerHeader, new LinearLayout.LayoutParams(-1, dp(56)));
+        FrameLayout grabberWrap = new FrameLayout(activity) {
+            @Override
+            public void setPressed(boolean pressed) {
+                super.setPressed(pressed);
+                applyPressScale(this, pressed, 0.92f);
+            }
+        };
+        grabberWrap.setFocusable(true);
+        grabberWrap.setClickable(true);
+        grabberWrap.setContentDescription("Minimize Now Playing");
+        grabberWrap.setOnClickListener(view -> dismissPlayer());
+        View grabberPill = new View(activity);
+        grabberPill.setBackground(surface(0x66ffffff, TRANSPARENT, 3));
+        grabberPill.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        grabberWrap.addView(grabberPill, new FrameLayout.LayoutParams(dp(40), dp(5), Gravity.CENTER));
+        playerDismiss = grabberWrap;
+        playerHeader.addView(playerDismiss, new FrameLayout.LayoutParams(dp(88), dp(36), Gravity.CENTER));
+        playerSheet.addView(playerHeader, new LinearLayout.LayoutParams(-1, dp(36)));
         playerLayer.addView(playerSheet, new FrameLayout.LayoutParams(-1, -1));
         root.addView(playerLayer, new FrameLayout.LayoutParams(-1, -1));
         activity.setContentView(root);
@@ -245,12 +302,13 @@ final class MobileUi {
         title.setLetterSpacing(-0.035f);
         if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
         if (tab == Tab.IDENTIFY) {
-            TextView brand = caption("Song Sync · v21", 15, ACCENT);
+            TextView brand = caption("SONG SYNC", 12, ACCENT);
             brand.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            brand.setLetterSpacing(0.08f);
             homeBrand = brand;
             homeTitle = title;
             append(content, brand, 0);
-            append(content, title, 0);
+            append(content, title, 2);
         } else {
             append(content, title, 2);
         }
@@ -297,9 +355,9 @@ final class MobileUi {
 
     LinearLayout playerFooter() {
         FrameLayout center = new FrameLayout(activity);
-        center.setBackground(gradient(0, 0x14100e13, 0x8c100e13));
+        center.setBackground(gradient(0, 0x000b0a0f, 0x800b0a0f));
         LinearLayout footer = column();
-        footer.setPadding(dp(20), dp(8), dp(20), dp(7));
+        footer.setPadding(dp(24), dp(6), dp(24), dp(10));
         int width = activity.getResources().getConfiguration().screenWidthDp;
         center.addView(footer, new FrameLayout.LayoutParams(width > 620 ? dp(620) : -1, -2,
             Gravity.CENTER_HORIZONTAL));
@@ -371,8 +429,15 @@ final class MobileUi {
             item.setSelected(active);
             item.setBackground(ripple(active ? PANEL : TRANSPARENT, TRANSPARENT, 14));
             int color = active ? ACCENT : MUTED;
-            ((Icon) item.getChildAt(0)).setColor(color);
+            Icon iconView = (Icon) item.getChildAt(0);
+            iconView.setColor(color);
             ((TextView) item.getChildAt(1)).setTextColor(color);
+            if (active && changeTab && motionEnabled()) {
+                iconView.animate().cancel();
+                iconView.setScaleX(0.86f);
+                iconView.setScaleY(0.86f);
+                iconView.animate().scaleX(1f).scaleY(1f).setInterpolator(SPRING).setDuration(220).start();
+            }
         }
         dismissPlayer();
     }
@@ -497,12 +562,20 @@ final class MobileUi {
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_MOVE:
                     boolean wasDragging = swipe.isDragging();
-                    if (swipe.move(event.getRawX(), event.getRawY()) || wasDragging) {
-                        float dx = swipe.offset(event.getRawX());
-                        if (motionEnabled()) {
-                            setTranslationX(dx);
-                            float span = Math.max(dp(180), getWidth() * 0.7f);
-                            setAlpha(Math.max(0.25f, 1f - Math.abs(dx) / span));
+                    boolean wasExpanding = swipe.isExpanding();
+                    if (swipe.move(event.getRawX(), event.getRawY()) || wasDragging || wasExpanding) {
+                        if (swipe.isDragging()) {
+                            float dx = swipe.offset(event.getRawX());
+                            if (motionEnabled()) {
+                                setTranslationX(dx);
+                                float span = Math.max(dp(180), getWidth() * 0.7f);
+                                setAlpha(Math.max(0.25f, 1f - Math.abs(dx) / span));
+                            }
+                        } else if (swipe.isExpanding()) {
+                            float dy = swipe.expandOffset(event.getRawY());
+                            if (motionEnabled()) {
+                                setTranslationY(Math.max(-dp(28), dy * 0.45f));
+                            }
                         }
                         return true;
                     }
@@ -521,11 +594,23 @@ final class MobileUi {
                         else snapBack();
                         return true;
                     }
+                    if (swipe.isExpanding()) {
+                        boolean expand = swipe.shouldExpand(
+                            event.getRawY(),
+                            event.getEventTime() - event.getDownTime(),
+                            dp(36),
+                            dp(20));
+                        swipe.end();
+                        setTranslationY(0f);
+                        if (expand) show(Tab.PLAYER);
+                        else snapBack();
+                        return true;
+                    }
                     swipe.end();
                     break;
                 case MotionEvent.ACTION_POINTER_DOWN:
                 case MotionEvent.ACTION_CANCEL:
-                    if (swipe.isDragging()) {
+                    if (swipe.isDragging() || swipe.isExpanding()) {
                         swipe.end();
                         snapBack();
                         return true;
@@ -538,9 +623,10 @@ final class MobileUi {
 
         private void snapBack() {
             if (motionEnabled()) {
-                animate().translationX(0f).alpha(1f).setInterpolator(EASE_OUT).setDuration(180).start();
+                animate().translationX(0f).translationY(0f).alpha(1f).setInterpolator(EASE_OUT).setDuration(180).start();
             } else {
                 setTranslationX(0f);
+                setTranslationY(0f);
                 setAlpha(1f);
             }
         }
@@ -569,11 +655,44 @@ final class MobileUi {
         if (!TextUtils.equals(miniSync.getText(), name)) miniSync.setText(name);
     }
 
+    void updateMiniPlayState(boolean visible, boolean activeSession) {
+        miniPlayBtn.setVisibility(visible ? View.VISIBLE : View.GONE);
+        if (visible) {
+            miniPlayBtn.setAction(activeSession ? "Stop" : "Listen", activeSession ? Action.STOP : Action.PLAY);
+        }
+    }
+
+    void updateMiniProgress(int currentMs, int durationMs) {
+        int trackW = miniProgressTrack.getWidth();
+        if (trackW <= 0) return;
+        int targetW = (durationMs > 0 && currentMs > 0)
+            ? Math.max(0, Math.min(trackW, Math.round(trackW * (currentMs / (float) durationMs))))
+            : 0;
+        if (miniProgressFill.getLayoutParams().width != targetW) {
+            miniProgressFill.getLayoutParams().width = targetW;
+            miniProgressFill.requestLayout();
+        }
+    }
+
+    PlayerArtCard createPlayerArtCard(Runnable onArtTap) {
+        playerArtCard = new PlayerArtCard(onArtTap);
+        playerArtCard.setCover(currentCover);
+        playerArtCard.setPlaying(playerPlaying, false);
+        return playerArtCard;
+    }
+
+    void setPlayerPlaying(boolean playing) {
+        if (playerPlaying == playing) return;
+        playerPlaying = playing;
+        if (playerArtCard != null) playerArtCard.setPlaying(playing, motionEnabled());
+    }
+
     void setNowPlayingCover(Bitmap bitmap) {
         if (currentCover == bitmap) return;
         currentCover = bitmap;
         miniCover.setImageBitmap(bitmap);
         playerBackdrop.setCover(bitmap);
+        if (playerArtCard != null) playerArtCard.setCover(bitmap);
     }
 
     boolean setVisualizerActive(boolean requested) {
@@ -593,19 +712,49 @@ final class MobileUi {
         playerBackdrop.setLyricsShowing(visible);
     }
 
+    private static int clampTone(int r, int g, int b) {
+        return Color.rgb(
+            Math.min(115, 14 + r / 3),
+            Math.min(115, 10 + g / 3),
+            Math.min(115, 18 + b / 3));
+    }
+
     private static int artworkTone(Bitmap bitmap) {
-        int red = 0;
-        int green = 0;
-        int blue = 0;
-        for (int y = 1; y < 7; y++) {
-            for (int x = 1; x < 7; x++) {
+        long red = 0, green = 0, blue = 0;
+        int count = 0;
+        for (int y = 1; y < 5; y++) {
+            for (int x = 1; x < 5; x++) {
                 int pixel = bitmap.getPixel(bitmap.getWidth() * x / 7, bitmap.getHeight() * y / 7);
                 red += Color.red(pixel);
                 green += Color.green(pixel);
                 blue += Color.blue(pixel);
+                count++;
             }
         }
-        return Color.rgb(16 + red / 110, 12 + green / 110, 19 + blue / 110);
+        return clampTone((int) (red / count), (int) (green / count), (int) (blue / count));
+    }
+
+    private static int artworkSecondaryTone(Bitmap bitmap) {
+        long red = 0, green = 0, blue = 0;
+        int count = 0;
+        for (int y = 3; y < 7; y++) {
+            for (int x = 3; x < 7; x++) {
+                int pixel = bitmap.getPixel(bitmap.getWidth() * x / 7, bitmap.getHeight() * y / 7);
+                red += Color.red(pixel);
+                green += Color.green(pixel);
+                blue += Color.blue(pixel);
+                count++;
+            }
+        }
+        return clampTone((int) (red / count), (int) (green / count), (int) (blue / count));
+    }
+
+    private void applySheetDepth(float openFraction) {
+        float clamped = Math.max(0f, Math.min(1f, openFraction));
+        float scale = 1f - 0.04f * clamped;
+        base.setScaleX(scale);
+        base.setScaleY(scale);
+        base.setAlpha(1f - 0.18f * clamped);
     }
 
     private void presentPlayer() {
@@ -614,6 +763,13 @@ final class MobileUi {
         base.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
         playerLayer.setVisibility(View.VISIBLE);
         enter(playerLayer, 96, 300);
+        if (motionEnabled()) {
+            base.animate().cancel();
+            base.animate().scaleX(0.96f).scaleY(0.96f).alpha(0.82f)
+                .setInterpolator(EASE_OUT).setDuration(300).start();
+        } else {
+            applySheetDepth(1f);
+        }
         playerLayer.announceForAccessibility("Now Playing");
         playerDismiss.post(() -> {
             if (playerOpen) {
@@ -627,11 +783,14 @@ final class MobileUi {
         playerOpen = false;
         setVisualizerActive(false);
         playerLayer.animate().cancel();
+        base.animate().cancel();
         if (motionEnabled()) {
             float exitDistance = Math.max(playerLayer.getHeight() * 0.55f, dp(120));
             playerLayer.animate().translationY(Math.max(playerLayer.getTranslationY(), exitDistance))
                 .alpha(0f).setInterpolator(EASE_OUT).setDuration(220)
                 .withEndAction(this::hidePlayer).start();
+            base.animate().scaleX(1f).scaleY(1f).alpha(1f)
+                .setInterpolator(EASE_OUT).setDuration(220).start();
         } else {
             hidePlayer();
         }
@@ -641,6 +800,7 @@ final class MobileUi {
         playerLayer.setVisibility(View.GONE);
         playerLayer.setTranslationY(0f);
         playerLayer.setAlpha(1f);
+        applySheetDepth(0f);
         base.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
     }
 
@@ -685,7 +845,11 @@ final class MobileUi {
                     break;
                 case MotionEvent.ACTION_UP:
                     if (drag.isDragging()) {
-                        boolean close = drag.shouldDismiss(event.getRawY(), dp(56));
+                        boolean close = drag.shouldDismiss(
+                            event.getRawY(),
+                            event.getEventTime() - event.getDownTime(),
+                            dp(56),
+                            dp(28));
                         drag.end();
                         if (close) dismissPlayer();
                         else resetDrag();
@@ -717,8 +881,11 @@ final class MobileUi {
                 setPressed(false);
             }
             if (motionEnabled()) {
+                float ty = Math.min(getHeight(), drag.offset(event.getRawY()));
                 setAlpha(1f);
-                setTranslationY(Math.min(getHeight(), drag.offset(event.getRawY())));
+                setTranslationY(ty);
+                float h = Math.max(dp(200), getHeight());
+                applySheetDepth(1f - Math.min(1f, ty / h));
             }
             return true;
         }
@@ -735,9 +902,12 @@ final class MobileUi {
         if (!playerOpen) return;
         if (motionEnabled()) {
             playerLayer.animate().translationY(0f).alpha(1f).setInterpolator(EASE_OUT).setDuration(180).start();
+            base.animate().scaleX(0.96f).scaleY(0.96f).alpha(0.82f)
+                .setInterpolator(EASE_OUT).setDuration(180).start();
         } else {
             playerLayer.setTranslationY(0f);
             playerLayer.setAlpha(1f);
+            applySheetDepth(1f);
         }
     }
 
@@ -755,6 +925,16 @@ final class MobileUi {
         view.setAlpha(0f);
         view.setTranslationY(dp(shift));
         view.animate().alpha(1f).translationY(0f).setInterpolator(EASE_OUT).setDuration(duration).start();
+    }
+
+    void applyPressScale(View view, boolean pressed, float minScale) {
+        if (!motionEnabled()) return;
+        float target = pressed ? minScale : 1f;
+        view.animate().cancel();
+        view.animate().scaleX(target).scaleY(target)
+            .setDuration(pressed ? 95 : 190)
+            .setInterpolator(pressed ? EASE_OUT : SPRING)
+            .start();
     }
 
     int dp(int pixels) {
@@ -822,9 +1002,79 @@ final class MobileUi {
 
     LinearLayout homeHero() {
         LinearLayout hero = column();
-        hero.setPadding(dp(16), dp(14), dp(16), dp(16));
-        hero.setBackground(gradient(24, 0xff522539, 0xff271a2c));
+        hero.setPadding(dp(18), dp(16), dp(18), dp(18));
+        GradientDrawable bg = gradient(24, 0xff3d1224, 0xff181324);
+        bg.setStroke(dp(1), 0x24ffffff);
+        hero.setBackground(bg);
         return hero;
+    }
+
+    View iconTile(Action icon, int sizeDp, int cornerDp, int bgColor, int fgColor) {
+        FrameLayout badge = new FrameLayout(activity);
+        badge.setBackground(surface(bgColor, TRANSPARENT, cornerDp));
+        ImageView symbol = new ImageView(activity);
+        ActionDrawable drawable = new ActionDrawable(icon, dp(Math.max(16, sizeDp / 2)));
+        drawable.setColor(fgColor);
+        symbol.setImageDrawable(drawable);
+        symbol.setScaleType(ImageView.ScaleType.CENTER);
+        badge.addView(symbol, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+        return badge;
+    }
+
+    Drawable scrubberDrawable() {
+        GradientDrawable track = new GradientDrawable();
+        track.setColor(0x38ffffff);
+        track.setCornerRadius(dp(4));
+        track.setSize(-1, dp(6));
+
+        GradientDrawable fill = new GradientDrawable();
+        fill.setColor(0xf5ffffff);
+        fill.setCornerRadius(dp(4));
+        fill.setSize(-1, dp(6));
+        ClipDrawable progress = new ClipDrawable(fill, Gravity.START, ClipDrawable.HORIZONTAL);
+
+        LayerDrawable layers = new LayerDrawable(new Drawable[] {track, progress});
+        layers.setId(0, android.R.id.background);
+        layers.setId(1, android.R.id.progress);
+        if (Build.VERSION.SDK_INT >= 23) {
+            layers.setLayerHeight(0, dp(6));
+            layers.setLayerHeight(1, dp(6));
+            layers.setLayerGravity(0, Gravity.CENTER_VERTICAL);
+            layers.setLayerGravity(1, Gravity.CENTER_VERTICAL);
+        }
+        return layers;
+    }
+
+    Drawable volumeTrackDrawable() {
+        GradientDrawable track = new GradientDrawable();
+        track.setColor(0x33ffffff);
+        track.setCornerRadius(dp(3));
+        track.setSize(-1, dp(4));
+
+        GradientDrawable fill = new GradientDrawable();
+        fill.setColor(0xddffffff);
+        fill.setCornerRadius(dp(3));
+        fill.setSize(-1, dp(4));
+        ClipDrawable progress = new ClipDrawable(fill, Gravity.START, ClipDrawable.HORIZONTAL);
+
+        LayerDrawable layers = new LayerDrawable(new Drawable[] {track, progress});
+        layers.setId(0, android.R.id.background);
+        layers.setId(1, android.R.id.progress);
+        if (Build.VERSION.SDK_INT >= 23) {
+            layers.setLayerHeight(0, dp(4));
+            layers.setLayerHeight(1, dp(4));
+            layers.setLayerGravity(0, Gravity.CENTER_VERTICAL);
+            layers.setLayerGravity(1, Gravity.CENTER_VERTICAL);
+        }
+        return layers;
+    }
+
+    Drawable volumeThumbDrawable() {
+        GradientDrawable thumb = new GradientDrawable();
+        thumb.setShape(GradientDrawable.OVAL);
+        thumb.setColor(Color.WHITE);
+        thumb.setSize(dp(12), dp(12));
+        return thumb;
     }
 
     LinearLayout shortcut(Action icon, String title, String description, Runnable action) {
@@ -836,6 +1086,12 @@ final class MobileUi {
             }
 
             @Override
+            public void setPressed(boolean pressed) {
+                super.setPressed(pressed);
+                applyPressScale(this, pressed && isEnabled(), 0.97f);
+            }
+
+            @Override
             public void setEnabled(boolean enabled) {
                 if (isEnabled() == enabled) return;
                 super.setEnabled(enabled);
@@ -843,21 +1099,18 @@ final class MobileUi {
             }
         };
         tile.setGravity(Gravity.CENTER_VERTICAL);
-        tile.setMinimumHeight(dp(64));
-        tile.setPadding(dp(12), dp(9), dp(10), dp(9));
-        tile.setBackground(ripple(PANEL, BORDER, 18));
+        tile.setMinimumHeight(dp(66));
+        tile.setPadding(dp(14), dp(10), dp(12), dp(10));
+        tile.setBackground(ripple(PANEL, BORDER, 20));
         tile.setContentDescription(title + ". " + description);
         tile.setFocusable(true);
         tile.setOnClickListener(view -> action.run());
-        ImageView symbol = new ImageView(activity);
-        symbol.setImageDrawable(new ActionDrawable(icon, dp(21)));
-        symbol.setScaleType(ImageView.ScaleType.CENTER);
-        symbol.setBackground(surface(0xff482638, TRANSPARENT, 12));
-        tile.addView(symbol, new LinearLayout.LayoutParams(dp(38), dp(38)));
+        View symbol = iconTile(icon, 40, 12, 0x26ff375f, ACCENT);
+        tile.addView(symbol, new LinearLayout.LayoutParams(dp(40), dp(40)));
         LinearLayout labels = column();
         labels.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
         labels.setPadding(dp(12), 0, dp(6), 0);
-        TextView name = caption(title, 15, Color.WHITE);
+        TextView name = caption(title, 16, Color.WHITE);
         name.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         labels.addView(name);
         labels.addView(caption(description, 13, MUTED));
@@ -998,19 +1251,25 @@ final class MobileUi {
     }
 
     Button button(String text, boolean primary, Runnable action) {
-        Button button = new Button(activity);
+        Button button = new Button(activity) {
+            @Override
+            public void setPressed(boolean pressed) {
+                super.setPressed(pressed);
+                applyPressScale(this, pressed && isEnabled(), 0.96f);
+            }
+        };
         button.setAllCaps(false);
         button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         button.setTextSize(14);
         button.setTextColor(new ColorStateList(
             new int[][] {new int[] {-android.R.attr.state_enabled}, new int[0]},
-            new int[] {0xffa094a2, primary ? PRIMARY_TEXT : Color.WHITE}));
+            new int[] {0xff7b7785, primary ? PRIMARY_TEXT : Color.WHITE}));
         button.setText(text);
         button.setMinHeight(dp(48));
         button.setMinimumHeight(dp(48));
         button.setMinWidth(0);
         button.setMinimumWidth(0);
-        button.setPadding(dp(8), dp(9), dp(8), dp(9));
+        button.setPadding(dp(10), dp(9), dp(10), dp(9));
         button.setGravity(Gravity.CENTER);
         button.setStateListAnimator(null);
         StateListDrawable background = new StateListDrawable();
@@ -1055,17 +1314,24 @@ final class MobileUi {
     }
 
     void stylePlayerButton(ActionButton button, boolean mainAction, boolean toolbar) {
-        button.setMinHeight(dp(toolbar ? 52 : 58));
-        button.setMinimumHeight(dp(toolbar ? 52 : 58));
-        button.setTextSize(toolbar ? 12 : 14);
+        button.setMinHeight(dp(toolbar ? 48 : 56));
+        button.setMinimumHeight(dp(toolbar ? 48 : 56));
+        button.setTextSize(toolbar ? 11 : 14);
         button.setTypeface(Typeface.DEFAULT, toolbar ? Typeface.NORMAL : Typeface.BOLD);
         button.setPadding(dp(8), dp(6), dp(8), dp(6));
         StateListDrawable background = new StateListDrawable();
         if (toolbar) {
-            background.addState(new int[] {android.R.attr.state_selected}, ripple(0x33ff9db6, TRANSPARENT, 14));
-            background.addState(new int[0], ripple(TRANSPARENT, TRANSPARENT, 14));
+            button.setTintColors(Color.WHITE, 0x80ffffff);
+            background.addState(new int[] {android.R.attr.state_selected}, ripple(0x38ffffff, TRANSPARENT, 22));
+            background.addState(new int[0], ripple(TRANSPARENT, TRANSPARENT, 22));
+        } else if (mainAction) {
+            button.setTintColors(0xff110e16, 0x88ffffff);
+            background.addState(new int[] {-android.R.attr.state_enabled}, surface(0x24ffffff, 0x18ffffff, 28));
+            background.addState(new int[0], ripple(Color.WHITE, TRANSPARENT, 28));
         } else {
-            background.addState(new int[0], ripple(mainAction ? 0xff913e5a : 0x22ffffff, TRANSPARENT, 20));
+            button.setTintColors(Color.WHITE, 0x80ffffff);
+            background.addState(new int[] {-android.R.attr.state_enabled}, surface(0x18ffffff, 0x14ffffff, 28));
+            background.addState(new int[0], ripple(0x28ffffff, 0x22ffffff, 28));
         }
         button.setBackground(background);
     }
@@ -1075,6 +1341,9 @@ final class MobileUi {
         private final boolean showLabel;
         private Action glyph;
         private ActionDrawable centeredIcon;
+        private ActionDrawable topIcon;
+        private int enabledTint = Color.WHITE;
+        private int disabledTint = 0x80ffffff;
 
         ActionButton(String label, Action glyph, int iconSize, boolean showLabel, Runnable action) {
             super(activity);
@@ -1083,17 +1352,33 @@ final class MobileUi {
             setAllCaps(false);
             setTextSize(12);
             setTextColor(Color.WHITE);
-            setMinWidth(dp(48));
-            setMinimumWidth(dp(48));
-            setMinHeight(dp(48));
-            setMinimumHeight(dp(48));
+            setMinWidth(dp(44));
+            setMinimumWidth(dp(44));
+            setMinHeight(dp(44));
+            setMinimumHeight(dp(44));
             setPadding(dp(4), dp(7), dp(4), dp(7));
             setGravity(Gravity.CENTER);
             setCompoundDrawablePadding(dp(4));
             setStateListAnimator(null);
-            setBackground(ripple(showLabel ? TRANSPARENT : 0x492e2630, TRANSPARENT, 26));
+            setBackground(ripple(showLabel ? TRANSPARENT : 0x38282436, TRANSPARENT, 26));
             setOnClickListener(view -> action.run());
             setAction(label, glyph);
+        }
+
+        void setTintColors(int enabledColor, int disabledColor) {
+            enabledTint = enabledColor;
+            disabledTint = disabledColor;
+            setTextColor(new ColorStateList(
+                new int[][] {new int[] {-android.R.attr.state_enabled}, new int[0]},
+                new int[] {disabledColor, enabledColor}));
+            applyIconTint();
+        }
+
+        private void applyIconTint() {
+            int c = isEnabled() ? enabledTint : disabledTint;
+            if (centeredIcon != null) centeredIcon.setColor(c);
+            if (topIcon != null) topIcon.setColor(c);
+            invalidate();
         }
 
         void setAction(String label, Action icon) {
@@ -1101,14 +1386,21 @@ final class MobileUi {
                 glyph = icon;
                 ActionDrawable drawable = new ActionDrawable(icon, dp(iconSize));
                 if (showLabel) {
+                    topIcon = drawable;
                     setCompoundDrawablesWithIntrinsicBounds(null, drawable, null, null);
                 } else {
                     centeredIcon = drawable;
-                    invalidate();
                 }
+                applyIconTint();
             }
             if (showLabel && !TextUtils.equals(getText(), label)) setText(label);
             if (!TextUtils.equals(getContentDescription(), label)) setContentDescription(label);
+        }
+
+        @Override
+        public void setPressed(boolean pressed) {
+            super.setPressed(pressed);
+            applyPressScale(this, pressed && isEnabled(), 0.94f);
         }
 
         @Override
@@ -1125,7 +1417,8 @@ final class MobileUi {
         @Override
         public void setEnabled(boolean enabled) {
             super.setEnabled(enabled);
-            setAlpha(enabled ? 1f : 0.42f);
+            setAlpha(enabled ? 1f : 0.45f);
+            applyIconTint();
         }
     }
 
@@ -1253,6 +1546,42 @@ final class MobileUi {
                 case COLLAPSE:
                     shape(canvas, 5, 9, 12, 15, 19, 9, false);
                     break;
+                case ELLIPSIS:
+                    paint.setStyle(Paint.Style.FILL);
+                    for (int x : new int[] {6, 12, 18}) canvas.drawCircle(x, 12, 1.9f, paint);
+                    break;
+                case VOLUME_LOW:
+                    shape(canvas, 4, 9.5f, 8.5f, 9.5f, 13.5f, 5.5f, false);
+                    canvas.drawLine(13.5f, 5.5f, 13.5f, 18.5f, paint);
+                    shape(canvas, 13.5f, 18.5f, 8.5f, 14.5f, 4, 14.5f, false);
+                    canvas.drawLine(4, 14.5f, 4, 9.5f, paint);
+                    canvas.drawArc(15.2f, 8.8f, 18.6f, 15.2f, -45, 90, false, paint);
+                    break;
+                case VOLUME_HIGH:
+                    shape(canvas, 4, 9.5f, 8.5f, 9.5f, 13.5f, 5.5f, false);
+                    canvas.drawLine(13.5f, 5.5f, 13.5f, 18.5f, paint);
+                    shape(canvas, 13.5f, 18.5f, 8.5f, 14.5f, 4, 14.5f, false);
+                    canvas.drawLine(4, 14.5f, 4, 9.5f, paint);
+                    canvas.drawArc(15.2f, 8.8f, 18.6f, 15.2f, -45, 90, false, paint);
+                    canvas.drawArc(16.8f, 6.2f, 21.8f, 17.8f, -48, 96, false, paint);
+                    break;
+                case MUSIC_NOTE:
+                    canvas.drawLine(9, 17, 9, 6, paint);
+                    canvas.drawLine(9, 6, 18, 4, paint);
+                    canvas.drawLine(18, 4, 18, 15, paint);
+                    paint.setStyle(Paint.Style.FILL);
+                    canvas.drawOval(4.5f, 14.5f, 10.5f, 19.5f, paint);
+                    canvas.drawOval(13.5f, 12.5f, 19.5f, 17.5f, paint);
+                    break;
+                case PLAYLIST:
+                    canvas.drawLine(4, 7, 14, 7, paint);
+                    canvas.drawLine(4, 12, 13, 12, paint);
+                    canvas.drawLine(4, 17, 11, 17, paint);
+                    canvas.drawLine(18, 16, 18, 7, paint);
+                    canvas.drawLine(18, 7, 21, 8, paint);
+                    paint.setStyle(Paint.Style.FILL);
+                    canvas.drawOval(14.5f, 14.5f, 19.2f, 18.5f, paint);
+                    break;
             }
             canvas.restore();
         }
@@ -1264,6 +1593,118 @@ final class MobileUi {
             path.lineTo(x3, y3);
             if (close) path.close();
             canvas.drawPath(path, paint);
+        }
+    }
+
+    final class PlayerArtCard extends View {
+        private final Paint cardPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        private final Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Rect source = new Rect();
+        private final RectF cardRect = new RectF();
+        private final RectF shadowRect = new RectF();
+        private final Path clip = new Path();
+        private final ActionDrawable noteDrawable = new ActionDrawable(Action.MUSIC_NOTE, dp(52));
+        private Bitmap cover;
+        private boolean playing;
+
+        PlayerArtCard(Runnable onTap) {
+            super(activity);
+            setFocusable(true);
+            setClickable(true);
+            setContentDescription("Toggle lyrics");
+            setOnClickListener(v -> {
+                if (onTap != null) onTap.run();
+            });
+            borderPaint.setStyle(Paint.Style.STROKE);
+            borderPaint.setStrokeWidth(dp(1));
+            noteDrawable.setColor(0x70ffffff);
+            setScaleX(0.88f);
+            setScaleY(0.88f);
+        }
+
+        void setCover(Bitmap nextCover) {
+            cover = nextCover;
+            invalidate();
+        }
+
+        void setPlaying(boolean nextPlaying, boolean animate) {
+            playing = nextPlaying;
+            float targetScale = playing ? 1f : 0.88f;
+            animate().cancel();
+            if (animate) {
+                animate().scaleX(targetScale).scaleY(targetScale)
+                    .setDuration(playing ? 340 : 260)
+                    .setInterpolator(playing ? SPRING : EASE_OUT)
+                    .start();
+            } else {
+                setScaleX(targetScale);
+                setScaleY(targetScale);
+            }
+        }
+
+        @Override
+        public void setPressed(boolean pressed) {
+            super.setPressed(pressed);
+            if (!motionEnabled()) return;
+            float baseScale = playing ? 1f : 0.88f;
+            float target = pressed ? baseScale * 0.965f : baseScale;
+            animate().cancel();
+            animate().scaleX(target).scaleY(target)
+                .setDuration(pressed ? 95 : 190)
+                .setInterpolator(pressed ? EASE_OUT : SPRING)
+                .start();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            float padX = dp(20);
+            float padY = dp(10);
+            float side = Math.max(dp(72), Math.min(w - padX * 2f, h - padY * 2f));
+            float left = (w - side) * 0.5f;
+            float top = (h - side) * 0.5f;
+            float radius = dp(18);
+            cardRect.set(left, top, left + side, top + side);
+
+            // Soft hardware-accelerated ambient drop shadow
+            for (int i = 3; i >= 1; i--) {
+                float expand = dp(i * 4);
+                float shiftY = dp(i * 3);
+                shadowRect.set(left - expand, top - expand + shiftY,
+                    left + side + expand, top + side + expand + shiftY);
+                shadowPaint.setColor(Color.argb(i == 1 ? 42 : (i == 2 ? 26 : 14), 0, 0, 0));
+                canvas.drawRoundRect(shadowRect, radius + expand * 0.4f, radius + expand * 0.4f, shadowPaint);
+            }
+
+            if (cover != null) {
+                clip.reset();
+                clip.addRoundRect(cardRect, radius, radius, Path.Direction.CW);
+                int save = canvas.save();
+                canvas.clipPath(clip);
+                float scale = Math.max(side / cover.getWidth(), side / cover.getHeight());
+                int cropW = Math.max(1, Math.min(cover.getWidth(), Math.round(side / scale)));
+                int cropH = Math.max(1, Math.min(cover.getHeight(), Math.round(side / scale)));
+                int sx = (cover.getWidth() - cropW) / 2;
+                int sy = (cover.getHeight() - cropH) / 2;
+                source.set(sx, sy, sx + cropW, sy + cropH);
+                canvas.drawBitmap(cover, source, cardRect, cardPaint);
+                canvas.restoreToCount(save);
+                borderPaint.setColor(0x28ffffff);
+                canvas.drawRoundRect(cardRect, radius, radius, borderPaint);
+            } else {
+                cardPaint.setColor(0x3a181322);
+                canvas.drawRoundRect(cardRect, radius, radius, cardPaint);
+                borderPaint.setColor(0x26ffffff);
+                canvas.drawRoundRect(cardRect, radius, radius, borderPaint);
+                int iconSize = Math.round(Math.min(dp(56), side * 0.34f));
+                int ix = Math.round((w - iconSize) * 0.5f);
+                int iy = Math.round((h - iconSize) * 0.5f);
+                noteDrawable.setBounds(ix, iy, ix + iconSize, iy + iconSize);
+                noteDrawable.draw(canvas);
+            }
         }
     }
 
@@ -1288,6 +1729,7 @@ final class MobileUi {
         private Bitmap cover;
         private Bitmap blurredCover;
         private int tone = PLAYER_TOP;
+        private int toneSecondary = 0xff191322;
         private LinearGradient fade;
         private int lyricsShade;
         private ValueAnimator shadeChange;
@@ -1323,6 +1765,7 @@ final class MobileUi {
             this.cover = cover;
             this.blurredCover = makeBlurredBackdrop(cover);
             tone = cover == null ? PLAYER_TOP : artworkTone(cover);
+            toneSecondary = cover == null ? 0xff16111e : artworkSecondaryTone(cover);
             updateBounds(getWidth(), getHeight());
             invalidate();
         }
@@ -1386,45 +1829,32 @@ final class MobileUi {
 
         private void updateBounds(int width, int height) {
             if (width == 0 || height == 0) return;
-            int imageHeight = Math.max(1, (int) (height * 0.65f));
-            int bottom = Color.rgb(Color.red(tone) * 3 / 4, Color.green(tone) * 3 / 4, Color.blue(tone) * 3 / 4);
             fade = new LinearGradient(0, 0, 0, height,
-                new int[] {0x880f0c12, 0x220f0c12, 0x550f0c12, tone, bottom},
-                new float[] {0f, 0.13f, 0.33f, 0.64f, 1f}, Shader.TileMode.CLAMP);
-            blurTarget.set(0, 0, width, imageHeight);
+                new int[] {0x4809080d, 0x5c09080d, 0x9c0b0910, 0xd40b0910},
+                new float[] {0f, 0.28f, 0.64f, 1f}, Shader.TileMode.CLAMP);
+            blurTarget.set(0, 0, width, height);
             target.setEmpty();
             artClip.reset();
-            if (cover == null) return;
-            if (blurredCover != null && blurredCover.getWidth() > 0 && blurredCover.getHeight() > 0) {
+            if (cover != null && blurredCover != null && blurredCover.getWidth() > 0 && blurredCover.getHeight() > 0) {
                 float bgScale = Math.max(
                     width / (float) blurredCover.getWidth(),
-                    imageHeight / (float) blurredCover.getHeight());
+                    height / (float) blurredCover.getHeight());
                 int cropW = Math.max(1, Math.min(blurredCover.getWidth(), Math.round(width / bgScale)));
-                int cropH = Math.max(1, Math.min(blurredCover.getHeight(), Math.round(imageHeight / bgScale)));
+                int cropH = Math.max(1, Math.min(blurredCover.getHeight(), Math.round(height / bgScale)));
                 int bgLeft = (blurredCover.getWidth() - cropW) / 2;
                 int bgTop = (blurredCover.getHeight() - cropH) / 2;
                 blurSource.set(bgLeft, bgTop, bgLeft + cropW, bgTop + cropH);
             }
-            int topPad = Math.min(dp(64), imageHeight / 4);
-            int availW = Math.max(dp(96), width - dp(48));
-            int availH = Math.max(dp(96), imageHeight - topPad - dp(14));
-            int squareSide = Math.max(1, Math.min(availW, availH));
-            float fgScale = Math.min(squareSide / (float) cover.getWidth(), squareSide / (float) cover.getHeight());
-            int drawW = Math.max(1, Math.round(cover.getWidth() * fgScale));
-            int drawH = Math.max(1, Math.round(cover.getHeight() * fgScale));
-            int fgLeft = Math.round((width - drawW) * 0.5f);
-            int fgTop = topPad + Math.round((availH - drawH) * 0.5f);
-            source.set(0, 0, cover.getWidth(), cover.getHeight());
-            target.set(fgLeft, fgTop, fgLeft + drawW, fgTop + drawH);
-            artRect.set(target);
-            artClip.addRoundRect(artRect, dp(14), dp(14), Path.Direction.CW);
         }
 
         @Override
         protected void onDraw(Canvas canvas) {
-            canvas.drawColor(tone);
+            paint.setShader(new LinearGradient(0, 0, getWidth(), getHeight(),
+                tone, toneSecondary, Shader.TileMode.CLAMP));
+            canvas.drawRect(0, 0, getWidth(), getHeight(), paint);
+            paint.setShader(null);
             if (cover != null && blurredCover != null && !blurSource.isEmpty()) {
-                paint.setAlpha(135);
+                paint.setAlpha(155);
                 canvas.drawBitmap(blurredCover, blurSource, blurTarget, paint);
                 paint.setAlpha(255);
             } else if (cover == null && lyricsShade == 0) {
@@ -1434,13 +1864,7 @@ final class MobileUi {
             canvas.drawRect(0, 0, getWidth(), getHeight(), paint);
             paint.setShader(null);
             paint.setColor(Color.WHITE);
-            if (cover != null && !target.isEmpty() && lyricsShade < 220) {
-                int save = canvas.save();
-                canvas.clipPath(artClip);
-                canvas.drawBitmap(cover, source, target, paint);
-                canvas.restoreToCount(save);
-            }
-            if (lyricsShade > 0) canvas.drawColor(Color.argb(lyricsShade, 16, 13, 19));
+            if (lyricsShade > 0) canvas.drawColor(Color.argb(lyricsShade, 11, 10, 15));
         }
 
         private void drawAudioVisualizer(Canvas canvas, int w, int h) {

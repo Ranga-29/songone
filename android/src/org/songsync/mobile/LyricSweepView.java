@@ -40,11 +40,12 @@ final class LyricSweepView extends TextView {
 
     LyricSweepView(Context context) {
         super(context);
-        setTextSize(28);
+        setTextSize(30);
         setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        setLetterSpacing(-0.015f);
         setTextColor(Color.WHITE);
         setGravity(Gravity.TOP | Gravity.START);
-        setLineSpacing(0, 1.12f);
+        setLineSpacing(0, 1.15f);
         feather = 6 * getResources().getDisplayMetrics().density;
         forward = new LinearGradient(-feather, 0, feather, 0, Color.WHITE, 0x00ffffff, Shader.TileMode.CLAMP);
         backward = new LinearGradient(-feather, 0, feather, 0, 0x00ffffff, Color.WHITE, Shader.TileMode.CLAMP);
@@ -53,7 +54,7 @@ final class LyricSweepView extends TextView {
     void follow(LyricCue next, int position, float playbackSpeed) {
         if (cue != next) {
             cue = next;
-            setTextColor(next == null ? Color.WHITE : 0x88ffffff);
+            setTextColor(next == null ? Color.WHITE : 0x62ffffff);
         }
         positionMs = position;
         speed = playbackSpeed;
@@ -78,6 +79,7 @@ final class LyricSweepView extends TextView {
         int outer = canvas.save();
         canvas.translate(getCompoundPaddingLeft(), getExtendedPaddingTop());
         paint.setColor(Color.WHITE);
+        paint.setShadowLayer(feather * 1.3f, 0f, 0f, 0x55ffffff);
         if (word.first > 0) {
             int save = canvas.save();
             canvas.clipPath(sung);
@@ -86,6 +88,7 @@ final class LyricSweepView extends TextView {
         }
         if (fraction > 0) drawWord(canvas, layout, word, fraction);
         canvas.restoreToCount(outer);
+        paint.clearShadowLayer();
         paint.setShader(oldShader);
         paint.setColor(oldColor);
         if (motion && speed > 0 && fraction < 1 && clock >= word.startMs && elapsed < 110 && isShown()) postInvalidateOnAnimation();

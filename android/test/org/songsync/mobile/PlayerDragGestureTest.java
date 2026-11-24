@@ -25,6 +25,12 @@ final class PlayerDragGestureTest {
         drag.begin(100f, 180f, false);
         check(!drag.move(100f, 320f), "Buttons and already-scrolled content do not initiate a dismiss.");
         check(!drag.shouldDismiss(320f, 56f), "A release alone cannot dismiss the player.");
+
+        drag.begin(100f, 180f, true);
+        check(drag.move(102f, 200f), "Fast downward flick begins a drag.");
+        check(!drag.shouldDismiss(212f, 350, 56f, 28f), "Short slow drag snaps back.");
+        check(drag.shouldDismiss(212f, 140, 56f, 28f), "Fast downward flick dismisses.");
+        drag.end();
         System.out.println("Player drag distance, direction, cancellation, and touch eligibility passed.");
     }
 

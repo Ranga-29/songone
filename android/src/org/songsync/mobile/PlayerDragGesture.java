@@ -40,6 +40,12 @@ final class PlayerDragGesture {
         return dragging && offset(y) >= distance;
     }
 
+    boolean shouldDismiss(float y, long elapsedMs, float distance, float flickDistance) {
+        if (!dragging) return false;
+        float travel = offset(y);
+        return travel >= distance || (travel >= flickDistance && elapsedMs <= 210);
+    }
+
     void end() {
         eligible = false;
         dragging = false;

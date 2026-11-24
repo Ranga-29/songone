@@ -1,22 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="SongSyncTheme" parent="@android:style/Theme.Material.NoActionBar">
-        <item name="android:colorAccent">#FF718B</item>
-        <item name="android:colorControlActivated">#FF718B</item>
-        <item name="android:colorControlNormal">#3A313C</item>
-        <item name="android:textColorHint">#9D90A1</item>
+        <item name="android:colorAccent">#FF375F</item>
+        <item name="android:colorControlActivated">#FF375F</item>
+        <item name="android:colorControlNormal">#33FFFFFF</item>
+        <item name="android:textColorHint">#8E8A99</item>
         <item name="android:alertDialogTheme">@style/SongSyncDialog</item>
-        <item name="android:windowBackground">#100E13</item>
-        <item name="android:statusBarColor">#100E13</item>
-        <item name="android:navigationBarColor">#100E13</item>
+        <item name="android:windowBackground">#0B0A0F</item>
+        <item name="android:statusBarColor">#0B0A0F</item>
+        <item name="android:navigationBarColor">#0B0A0F</item>
     </style>
     <style name="SongSyncDialog" parent="@android:style/Theme.Material.Dialog.Alert">
         <item name="android:windowBackground">@drawable/dialog_surface</item>
-        <item name="android:colorAccent">#FF718B</item>
-        <item name="android:colorControlActivated">#FF718B</item>
-        <item name="android:colorControlNormal">#3A313C</item>
+        <item name="android:colorAccent">#FF375F</item>
+        <item name="android:colorControlActivated">#FF375F</item>
+        <item name="android:colorControlNormal">#33FFFFFF</item>
         <item name="android:textColorPrimary">#FFFFFF</item>
-        <item name="android:textColorSecondary">#C2B6C4</item>
-        <item name="android:textColorHint">#9D90A1</item>
+        <item name="android:textColorSecondary">#9E9AA8</item>
+        <item name="android:textColorHint">#8E8A99</item>
     </style>
 </resources>
