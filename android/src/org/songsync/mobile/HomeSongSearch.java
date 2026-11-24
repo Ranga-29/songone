@@ -8,12 +8,10 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.Editable;
-import android.text.InputType;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.KeyEvent;
-import android.view.MotionEvent;
 import android.view.View;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
@@ -33,15 +31,14 @@ final class HomeSongSearch implements SongSearchRequests.Listener {
     private final LinearLayout details;
     private final LinearLayout results;
     private final LinearLayout songs;
+    private final MobileUi.TextField searchField;
     private final EditText input;
-    private final Button clear;
     private final Button cancel;
     private final Button retry;
     private final TextView message;
     private final SongSearchRequests requests;
     private final Consumer<OnlineService.SearchResult> pick;
     private boolean active;
-    private boolean fromLibrary;
     private String typed = "";
 
     HomeSongSearch(Activity activity, MobileUi ui, LinearLayout home, LinearLayout details,
@@ -64,32 +61,11 @@ final class HomeSongSearch implements SongSearchRequests.Listener {
         home.setFocusableInTouchMode(true);
 
         LinearLayout top = ui.row();
-        LinearLayout field = ui.row();
-        field.setPaddingRelative(ui.dp(14), 0, ui.dp(4), 0);
-        field.setBackground(ui.surface(MobileUi.PANEL, MobileUi.BORDER, 16));
-        input = new EditText(activity);
-        input.setBackgroundColor(Color.TRANSPARENT);
-        input.setPaddingRelative(0, ui.dp(8), ui.dp(4), ui.dp(8));
-        input.setInputType(InputType.TYPE_CLASS_TEXT);
-        input.setSingleLine(true);
-        input.setImeOptions(EditorInfo.IME_ACTION_SEARCH | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
-        input.setHint("Search songs or artists");
+        searchField = ui.textField(true, "Search songs or artists", MobileUi.PANEL);
+        input = searchField.input;
         input.setTextSize(16);
-        input.setTextColor(Color.WHITE);
-        input.setHintTextColor(MobileUi.MUTED);
         input.setMinHeight(ui.dp(52));
-        input.setCompoundDrawablesRelativeWithIntrinsicBounds(
-            new MobileUi.ActionDrawable(MobileUi.Action.SEARCH, ui.dp(19)), null, null, null);
-        input.setCompoundDrawablePadding(ui.dp(10));
-        field.addView(input, new LinearLayout.LayoutParams(0, -2, 1));
-        clear = ui.actionButton("Clear search", MobileUi.Action.CLEAR, 16, false, () -> {
-            input.setText("");
-            focusAndType();
-        });
-        clear.setBackground(ui.ripple(Color.TRANSPARENT, Color.TRANSPARENT, 24));
-        clear.setVisibility(View.GONE);
-        field.addView(clear, new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
-        top.addView(field, new LinearLayout.LayoutParams(0, -2, 1));
+        top.addView(searchField.box, new LinearLayout.LayoutParams(0, -2, 1));
         cancel = ui.button("Cancel", false, this::handleBack);
         cancel.setContentDescription("Cancel search");
         cancel.setTextColor(MobileUi.ACCENT);
@@ -110,7 +86,7 @@ final class HomeSongSearch implements SongSearchRequests.Listener {
         ui.append(results, songs, 4);
         ui.append(home, results, 12);
 
-        input.setOnFocusChangeListener((view, focused) -> {
+        searchField.onFocusChange = focused -> {
             if (focused && !active) {
                 active = true;
                 details.setVisibility(View.GONE);
@@ -118,21 +94,12 @@ final class HomeSongSearch implements SongSearchRequests.Listener {
                 cancel.setVisibility(View.VISIBLE);
                 idleMessage();
             }
-            field.setBackground(ui.surface(MobileUi.PANEL, focused ? MobileUi.ACCENT : MobileUi.BORDER, 16));
-        });
-        input.setOnTouchListener((view, event) -> {
-            // Keep text selection and cursor drags inside the editable field.
-            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
-                view.getParent().requestDisallowInterceptTouchEvent(true);
-            }
-            return false;
-        });
+        };
         input.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void afterTextChanged(Editable value) {}
             @Override public void onTextChanged(CharSequence value, int start, int before, int count) {
                 if (!active) return;
-                clear.setVisibility(value.length() == 0 ? View.GONE : View.VISIBLE);
                 String query = value.toString().trim();
                 if (query.equals(typed)) return;
                 typed = query;
@@ -160,20 +127,6 @@ final class HomeSongSearch implements SongSearchRequests.Listener {
 
     private InputMethodManager keyboard() {
         return (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
-    }
-
-    private void focusAndType() {
-        input.requestFocus();
-        input.post(() -> {
-            if (active && input.hasFocus()) keyboard().showSoftInput(input, InputMethodManager.SHOW_IMPLICIT);
-        });
-    }
-
-    void openFromLibrary() {
-        if (!input.isEnabled()) return;
-        ui.show(MobileUi.Tab.IDENTIFY);
-        fromLibrary = true;
-        focusAndType();
     }
 
     private void submit() {
@@ -247,23 +200,19 @@ final class HomeSongSearch implements SongSearchRequests.Listener {
 
     boolean handleBack() {
         if (!active) return false;
-        boolean returnToLibrary = fromLibrary;
         close();
-        if (returnToLibrary) ui.show(MobileUi.Tab.LIBRARY);
         return true;
     }
 
     void close() {
         if (!active) return;
         active = false;
-        fromLibrary = false;
         requests.reset();
         keyboard().hideSoftInputFromWindow(input.getWindowToken(), 0);
         home.requestFocus();
         input.setText("");
         typed = "";
         songs.removeAllViews();
-        clear.setVisibility(View.GONE);
         retry.setVisibility(View.GONE);
         cancel.setVisibility(View.GONE);
         results.setVisibility(View.GONE);
@@ -272,18 +221,16 @@ final class HomeSongSearch implements SongSearchRequests.Listener {
 
     void setEnabled(boolean enabled) {
         if (!enabled) close();
-        if (input.isEnabled() != enabled) input.setEnabled(enabled);
+        searchField.setEnabled(enabled);
     }
 
     void save(Bundle state) {
         if (active) {
             state.putString("home_search", input.getText().toString());
-            state.putBoolean("search_from_library", fromLibrary);
         }
     }
 
-    void restore(String query, boolean library) {
-        fromLibrary = library;
+    void restore(String query) {
         input.requestFocus();
         input.setText(query);
         input.setSelection(input.length());

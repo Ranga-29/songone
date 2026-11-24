@@ -2,6 +2,9 @@
 <resources>
     <style name="SongSyncTheme" parent="@android:style/Theme.Material.NoActionBar">
         <item name="android:colorAccent">#FF718B</item>
+        <item name="android:colorControlActivated">#FF718B</item>
+        <item name="android:colorControlNormal">#3A313C</item>
+        <item name="android:textColorHint">#9D90A1</item>
         <item name="android:alertDialogTheme">@style/SongSyncDialog</item>
         <item name="android:windowBackground">#100E13</item>
         <item name="android:statusBarColor">#100E13</item>
@@ -10,7 +13,10 @@
     <style name="SongSyncDialog" parent="@android:style/Theme.Material.Dialog.Alert">
         <item name="android:windowBackground">@drawable/dialog_surface</item>
         <item name="android:colorAccent">#FF718B</item>
+        <item name="android:colorControlActivated">#FF718B</item>
+        <item name="android:colorControlNormal">#3A313C</item>
         <item name="android:textColorPrimary">#FFFFFF</item>
         <item name="android:textColorSecondary">#C2B6C4</item>
+        <item name="android:textColorHint">#9D90A1</item>
     </style>
 </resources>

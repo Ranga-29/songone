@@ -2,6 +2,7 @@ package org.songsync.mobile;
 
 import android.app.Activity;
 import android.animation.ValueAnimator;
+import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -18,7 +19,10 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.os.Build;
+import android.text.Editable;
+import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -28,7 +32,10 @@ import android.view.Window;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.animation.DecelerateInterpolator;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -65,7 +72,7 @@ final class MobileUi {
     }
 
     enum Action {
-        PLAY, PAUSE, STOP, PREV, NEXT, RETRY, IDENTIFY, SEARCH, CLEAR, LYRICS, OUTPUT, TIMING, MORE, FOLDER, LINK, COLLAPSE
+        PLAY, PAUSE, STOP, PREV, NEXT, RETRY, IDENTIFY, SEARCH, CLEAR, LYRICS, OUTPUT, TIMING, MORE, FOLDER, SETTINGS, LINK, COLLAPSE
     }
 
     private static final List<Tab> NAVIGATION_TABS = Arrays.asList(Tab.IDENTIFY, Tab.LIBRARY);
@@ -86,11 +93,10 @@ final class MobileUi {
     private final View navigationDivider;
     private TextView homeBrand;
     private TextView homeTitle;
-    private Button homeSettingsButton;
     private boolean compactKeyboard;
     private final EnumMap<Tab, ScrollView> screens = new EnumMap<>(Tab.class);
     private final EnumMap<Tab, LinearLayout> tabs = new EnumMap<>(Tab.class);
-    private final LinearLayout miniPlayer;
+    private final MiniBar miniPlayer;
     private final TextView miniTitle;
     private final TextView miniStatus;
     private final LinearLayout miniOpen;
@@ -99,7 +105,7 @@ final class MobileUi {
     private Bitmap currentCover;
     private Tab current = Tab.IDENTIFY;
     Runnable onLeaveHome;
-    Runnable onHomeSettings;
+    Runnable onMiniDismiss;
     private boolean miniAvailable;
     private boolean playerOpen;
     private boolean visualizerActive;
@@ -136,7 +142,7 @@ final class MobileUi {
         pages = new TabSwipeLayer();
         base.addView(pages, new LinearLayout.LayoutParams(-1, 0, 1));
 
-        miniPlayer = row();
+        miniPlayer = new MiniBar();
         miniPlayer.setPadding(dp(4), dp(3), dp(6), dp(3));
         miniPlayer.setBackground(surface(0xff282329, BORDER, 16));
         miniOpen = row();
@@ -212,7 +218,6 @@ final class MobileUi {
             miniPlayer.setVisibility(!compact && miniAvailable ? View.VISIBLE : View.GONE);
             if (homeBrand != null) homeBrand.setVisibility(visibility);
             if (homeTitle != null) homeTitle.setVisibility(visibility);
-            if (homeSettingsButton != null) homeSettingsButton.setVisibility(visibility);
         }
         base.setPadding(left, top, right, bottom);
         playerSheet.setPadding(left, top, right, bottom);
@@ -240,25 +245,12 @@ final class MobileUi {
         title.setLetterSpacing(-0.035f);
         if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
         if (tab == Tab.IDENTIFY) {
-            LinearLayout headerRow = row();
-            headerRow.setGravity(Gravity.TOP);
-            LinearLayout titleCol = column();
             TextView brand = caption("Song Sync · v21", 15, ACCENT);
             brand.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
             homeBrand = brand;
             homeTitle = title;
-            append(titleCol, brand, 0);
-            append(titleCol, title, 0);
-            headerRow.addView(titleCol, new LinearLayout.LayoutParams(0, -2, 1));
-
-            homeSettingsButton = actionButton("Settings", Action.MORE, 22, false, () -> {
-                if (onHomeSettings != null) onHomeSettings.run();
-            });
-            homeSettingsButton.setBackground(ripple(PANEL, BORDER, 24));
-            LinearLayout.LayoutParams btnParams = new LinearLayout.LayoutParams(dp(44), dp(44));
-            btnParams.topMargin = dp(2);
-            headerRow.addView(homeSettingsButton, btnParams);
-            append(content, headerRow, 4);
+            append(content, brand, 0);
+            append(content, title, 0);
         } else {
             append(content, title, 2);
         }
@@ -457,8 +449,118 @@ final class MobileUi {
         miniStatus.setText(status);
         miniOpen.setContentDescription("Open Now Playing. " + title + ". " + status);
         boolean appeared = available && !compactKeyboard && miniPlayer.getVisibility() != View.VISIBLE;
-        miniPlayer.setVisibility(available && !compactKeyboard ? View.VISIBLE : View.GONE);
+        if (available && !compactKeyboard) {
+            miniPlayer.animate().cancel();
+            miniPlayer.setTranslationX(0f);
+            miniPlayer.setAlpha(1f);
+            miniPlayer.setVisibility(View.VISIBLE);
+        } else {
+            miniPlayer.setVisibility(View.GONE);
+        }
         if (appeared && !playerOpen) enter(miniPlayer, 10, 180);
+    }
+
+    private final class MiniBar extends LinearLayout {
+        private final MiniSwipeGesture swipe;
+
+        MiniBar() {
+            super(activity);
+            setOrientation(HORIZONTAL);
+            setGravity(Gravity.CENTER_VERTICAL);
+            swipe = new MiniSwipeGesture(ViewConfiguration.get(activity).getScaledTouchSlop());
+        }
+
+        @Override
+        public boolean onInterceptTouchEvent(MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    swipe.begin(event.getRawX(), event.getRawY());
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    if (swipe.move(event.getRawX(), event.getRawY())) {
+                        animate().cancel();
+                        cancelPendingInputEvents();
+                        return true;
+                    }
+                    break;
+                case MotionEvent.ACTION_POINTER_DOWN:
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    swipe.end();
+                    break;
+            }
+            return false;
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_MOVE:
+                    boolean wasDragging = swipe.isDragging();
+                    if (swipe.move(event.getRawX(), event.getRawY()) || wasDragging) {
+                        float dx = swipe.offset(event.getRawX());
+                        if (motionEnabled()) {
+                            setTranslationX(dx);
+                            float span = Math.max(dp(180), getWidth() * 0.7f);
+                            setAlpha(Math.max(0.25f, 1f - Math.abs(dx) / span));
+                        }
+                        return true;
+                    }
+                    break;
+                case MotionEvent.ACTION_UP:
+                    if (swipe.isDragging()) {
+                        float dx = swipe.offset(event.getRawX());
+                        float threshold = Math.max(dp(72), getWidth() * 0.25f);
+                        boolean dismiss = swipe.shouldDismiss(
+                            event.getRawX(),
+                            event.getEventTime() - event.getDownTime(),
+                            threshold,
+                            dp(36));
+                        swipe.end();
+                        if (dismiss) dismissBySwipe(dx >= 0f ? 1 : -1);
+                        else snapBack();
+                        return true;
+                    }
+                    swipe.end();
+                    break;
+                case MotionEvent.ACTION_POINTER_DOWN:
+                case MotionEvent.ACTION_CANCEL:
+                    if (swipe.isDragging()) {
+                        swipe.end();
+                        snapBack();
+                        return true;
+                    }
+                    swipe.end();
+                    break;
+            }
+            return super.onTouchEvent(event);
+        }
+
+        private void snapBack() {
+            if (motionEnabled()) {
+                animate().translationX(0f).alpha(1f).setInterpolator(EASE_OUT).setDuration(180).start();
+            } else {
+                setTranslationX(0f);
+                setAlpha(1f);
+            }
+        }
+
+        private void dismissBySwipe(int direction) {
+            Runnable finish = () -> {
+                miniAvailable = false;
+                setVisibility(View.GONE);
+                setTranslationX(0f);
+                setAlpha(1f);
+                if (onMiniDismiss != null) onMiniDismiss.run();
+            };
+            if (motionEnabled()) {
+                float targetX = direction * Math.max(getWidth(), dp(260));
+                animate().translationX(targetX).alpha(0f).setInterpolator(EASE_OUT).setDuration(170)
+                    .withEndAction(finish).start();
+            } else {
+                finish.run();
+            }
+        }
     }
 
     void updateMiniSync(boolean enabled, boolean paused) {
@@ -778,6 +880,123 @@ final class MobileUi {
         return view;
     }
 
+    TextField textField(boolean withSearchIcon, String hint, int fillColor) {
+        return new TextField(withSearchIcon, hint, fillColor);
+    }
+
+    final class TextField {
+        final LinearLayout box;
+        final EditText input;
+        final Button clear;
+        private final ActionDrawable searchIcon;
+        private final int fillColor;
+        Consumer<Boolean> onFocusChange;
+
+        TextField(boolean withSearchIcon, String hint, int fillColor) {
+            this.fillColor = fillColor;
+            box = row();
+            box.setPaddingRelative(dp(withSearchIcon ? 14 : 16), 0, dp(4), 0);
+            box.setBackground(fieldSurface(fillColor, BORDER, 16, 1f));
+            box.setFocusable(true);
+            box.setClickable(true);
+
+            if (withSearchIcon) {
+                searchIcon = new ActionDrawable(Action.SEARCH, dp(18));
+                searchIcon.setColor(MUTED);
+                ImageView iconView = new ImageView(activity);
+                iconView.setImageDrawable(searchIcon);
+                iconView.setScaleType(ImageView.ScaleType.CENTER);
+                iconView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(20), dp(20));
+                iconLp.setMarginEnd(dp(10));
+                box.addView(iconView, iconLp);
+            } else {
+                searchIcon = null;
+            }
+
+            input = new EditText(activity);
+            input.setBackground(null);
+            input.setGravity(Gravity.CENTER_VERTICAL);
+            input.setPaddingRelative(0, dp(10), dp(4), dp(10));
+            input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+            input.setSingleLine(true);
+            input.setImeOptions((withSearchIcon ? EditorInfo.IME_ACTION_SEARCH : EditorInfo.IME_ACTION_DONE)
+                | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+            input.setHint(hint);
+            input.setTextSize(15);
+            input.setTextColor(Color.WHITE);
+            input.setHintTextColor(0xff9d90a1);
+            input.setHighlightColor(0x4dff718b);
+            input.setMinHeight(dp(48));
+            if (Build.VERSION.SDK_INT >= 29) {
+                GradientDrawable cursor = new GradientDrawable();
+                cursor.setSize(dp(2), dp(20));
+                cursor.setColor(ACCENT);
+                input.setTextCursorDrawable(cursor);
+            }
+            box.addView(input, new LinearLayout.LayoutParams(0, -2, 1));
+
+            clear = actionButton("Clear text", Action.CLEAR, 14, false, () -> {
+                input.setText("");
+                focusAndShowKeyboard();
+            });
+            clear.setBackground(ripple(TRANSPARENT, TRANSPARENT, 20));
+            clear.setVisibility(View.GONE);
+            box.addView(clear, new LinearLayout.LayoutParams(dp(40), dp(40)));
+
+            box.setOnClickListener(view -> focusAndShowKeyboard());
+            input.setOnTouchListener((view, event) -> {
+                if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                    view.getParent().requestDisallowInterceptTouchEvent(true);
+                }
+                return false;
+            });
+            input.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                    clear.setVisibility(s == null || s.length() == 0 ? View.GONE : View.VISIBLE);
+                }
+                @Override public void afterTextChanged(Editable s) {}
+            });
+            input.setOnFocusChangeListener((view, focused) -> {
+                box.setBackground(fieldSurface(
+                    TextField.this.fillColor,
+                    focused ? ACCENT : BORDER,
+                    16,
+                    focused ? 1.5f : 1f));
+                if (searchIcon != null) {
+                    searchIcon.setColor(focused ? ACCENT : MUTED);
+                    box.invalidate();
+                }
+                if (onFocusChange != null) onFocusChange.accept(focused);
+            });
+        }
+
+        void focusAndShowKeyboard() {
+            input.requestFocus();
+            input.post(() -> {
+                if (!input.hasFocus()) return;
+                InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null) imm.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT);
+            });
+        }
+
+        void setEnabled(boolean enabled) {
+            input.setEnabled(enabled);
+            clear.setEnabled(enabled);
+            box.setAlpha(enabled ? 1f : 0.56f);
+        }
+    }
+
+    private GradientDrawable fieldSurface(int fill, int stroke, int radius, float strokeDp) {
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(fill);
+        shape.setCornerRadius(dp(radius));
+        int width = Math.max(1, Math.round(strokeDp * activity.getResources().getDisplayMetrics().density));
+        if (stroke != TRANSPARENT) shape.setStroke(width, stroke);
+        return shape;
+    }
+
     Button button(String text, boolean primary, Runnable action) {
         Button button = new Button(activity);
         button.setAllCaps(false);
@@ -927,6 +1146,7 @@ final class MobileUi {
 
         @Override public int getIntrinsicWidth() { return size; }
         @Override public int getIntrinsicHeight() { return size; }
+        void setColor(int color) { paint.setColor(color); }
         @Override public void setAlpha(int alpha) { paint.setAlpha(alpha); }
         @Override public void setColorFilter(android.graphics.ColorFilter filter) { paint.setColorFilter(filter); }
         @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
@@ -1013,6 +1233,16 @@ final class MobileUi {
                     path.lineTo(3, 18);
                     path.close();
                     canvas.drawPath(path, paint);
+                    break;
+                case SETTINGS:
+                    canvas.drawCircle(12, 12, 3.1f, paint);
+                    canvas.drawCircle(12, 12, 6.2f, paint);
+                    for (int i = 0; i < 8; i++) {
+                        double a = i * (Math.PI / 4.0);
+                        float c = (float) Math.cos(a);
+                        float s = (float) Math.sin(a);
+                        canvas.drawLine(12f + c * 6.4f, 12f + s * 6.4f, 12f + c * 9.0f, 12f + s * 9.0f, paint);
+                    }
                     break;
                 case LINK:
                     canvas.rotate(-40f, 12f, 12f);

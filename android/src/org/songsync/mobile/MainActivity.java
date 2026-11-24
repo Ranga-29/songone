@@ -45,7 +45,6 @@ import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
-import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
@@ -140,6 +139,7 @@ public final class MainActivity extends Activity {
     private MobileUi.Artwork identifyArtwork;
     private LinearLayout homeActivity;
     private View homeFile;
+    private View homeSettings;
     private HomeSongSearch songSearch;
     private TextView identifyStatus;
     private TextView settingsStatus;
@@ -188,7 +188,7 @@ public final class MainActivity extends Activity {
     private UploadLibrary uploadLibrary;
     private volatile UploadLibrary.Data uploadData = new UploadLibrary.Data(
         Collections.emptyList(), Collections.emptyList());
-    private EditText librarySearchBox;
+    private MobileUi.TextField librarySearchField;
     private String librarySearchQuery = "";
     private LinearLayout libraryPlaylistsContainer;
     private LinearLayout libraryUploadsContainer;
@@ -268,7 +268,6 @@ public final class MainActivity extends Activity {
     private String versionName;
     private TextView onlineResult;
     private Button openVideo;
-    private Button audioLink;
     private OnlineService.Track foundTrack;
     private OnlineService.Track pendingSearchTrack;
     private int pendingSearchDurationMs;
@@ -688,7 +687,7 @@ public final class MainActivity extends Activity {
         }));
 
         mobile = new MobileUi(this, this::toggleSync);
-        mobile.onHomeSettings = this::showSettingsPopup;
+        mobile.onMiniDismiss = this::dismissMiniTask;
         buildHomeScreen();
         buildPlayerScreen();
         buildLibraryScreen();
@@ -709,8 +708,7 @@ public final class MainActivity extends Activity {
         }
         mobile.show(initial);
         if (initial == Tab.IDENTIFY && savedInstanceState != null && savedInstanceState.containsKey("home_search")) {
-            songSearch.restore(savedInstanceState.getString("home_search", ""),
-                savedInstanceState.getBoolean("search_from_library"));
+            songSearch.restore(savedInstanceState.getString("home_search", ""));
         }
         ui.post(progressTick);
     }
@@ -759,6 +757,9 @@ public final class MainActivity extends Activity {
         homeFile = mobile.shortcut(Action.FOLDER, "Upload audio file", "Add a file to Library & sync",
             this::pickAudio);
         mobile.append(homeDetails, homeFile, 4);
+        homeSettings = mobile.shortcut(Action.SETTINGS, "Settings", "Audio mode, calibration & preferences",
+            this::showSettingsPopup);
+        mobile.append(homeDetails, homeSettings, 8);
     }
 
     private void buildPlayerScreen() {
@@ -1066,18 +1067,9 @@ public final class MainActivity extends Activity {
     private void buildLibraryScreen() {
         LinearLayout content = mobile.screen(Tab.LIBRARY, "Library");
 
-        librarySearchBox = new EditText(this);
-        librarySearchBox.setHint("Search past songs, uploads, playlists…");
-        librarySearchBox.setTextColor(Color.WHITE);
-        librarySearchBox.setHintTextColor(MobileUi.MUTED);
-        librarySearchBox.setTextSize(15);
-        librarySearchBox.setSingleLine(true);
-        librarySearchBox.setBackground(mobile.surface(MobileUi.PANEL, MobileUi.BORDER, 14));
-        librarySearchBox.setPadding(mobile.dp(14), mobile.dp(12), mobile.dp(14), mobile.dp(12));
-        librarySearchBox.setCompoundDrawablesRelativeWithIntrinsicBounds(
-            new MobileUi.ActionDrawable(Action.SEARCH, mobile.dp(18)), null, null, null);
-        librarySearchBox.setCompoundDrawablePadding(mobile.dp(10));
-        librarySearchBox.addTextChangedListener(new TextWatcher() {
+        librarySearchField = mobile.textField(
+            true, "Search past songs, uploads, playlists…", MobileUi.PANEL);
+        librarySearchField.input.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
                 librarySearchQuery = s == null ? "" : s.toString();
@@ -1085,7 +1077,14 @@ public final class MainActivity extends Activity {
             }
             @Override public void afterTextChanged(Editable s) {}
         });
-        mobile.append(content, librarySearchBox, 14);
+        librarySearchField.input.setOnEditorActionListener((view, id, event) -> {
+            android.view.inputmethod.InputMethodManager imm =
+                (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null) imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
+            view.clearFocus();
+            return true;
+        });
+        mobile.append(content, librarySearchField.box, 14);
 
         LinearLayout playlistsHeader = mobile.row();
         playlistsHeader.setGravity(Gravity.CENTER_VERTICAL);
@@ -1119,9 +1118,6 @@ public final class MainActivity extends Activity {
         LinearLayout uploadsPanel = mobile.panel();
         libraryUploadsContainer = mobile.column();
         mobile.append(uploadsPanel, libraryUploadsContainer, 0);
-        audioLink = mobile.button("Search online", false, songSearch::openFromLibrary);
-        audioLink.setTextSize(12);
-        mobile.append(uploadsPanel, audioLink, 10);
         mobile.append(content, uploadsPanel, 8);
 
         LinearLayout historyHeader = mobile.row();
@@ -2963,6 +2959,34 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void dismissMiniTask() {
+        if (calibrating) return;
+        Session active = session;
+        if (active != null) {
+            finishSession(active.file == null ? "Online lookup cancelled." : "Stopped.");
+        }
+        if (selected != null) {
+            clearDownload();
+            selected = null;
+            foundTrack = null;
+            selectedRecordingName = NO_RECORDING;
+            selectedTitle = "";
+            selectedArtist = "";
+            selectedAlbum = "";
+            selectedDurationMs = 0;
+            selectedCover = null;
+            mobile.setNowPlayingCover(null);
+            listen.setEnabled(false);
+            showTrackLabel(NO_RECORDING);
+            onlineResult.setText("");
+            onlineResult.setVisibility(View.GONE);
+            openVideo.setVisibility(View.GONE);
+            if (retryActionButton != null) retryActionButton.setVisibility(View.GONE);
+            lastDownloadRetry = null;
+        }
+        status.setText(PLAYER_IDLE);
+    }
+
     private void startWithMic(boolean identify) {
         calibrateAfterPermission = false;
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -4508,7 +4532,6 @@ public final class MainActivity extends Activity {
         listen.setEnabled(false);
         online.setEnabled(false);
         openVideo.setEnabled(false);
-        audioLink.setEnabled(false);
         refreshCalibrateButton();
         status.setText("Calibrating speaker… keep the phone still and quiet.");
 
@@ -7290,7 +7313,6 @@ public final class MainActivity extends Activity {
         calibrateSpeaker.setEnabled(true);
         refreshCalibrateButton();
         openVideo.setEnabled(true);
-        audioLink.setEnabled(true);
         pause.setText("Pause sync");
         pause.setEnabled(false);
         markIssue.setEnabled(false);
@@ -7585,14 +7607,16 @@ public final class MainActivity extends Activity {
     }
 
     private void promptCreatePlaylistAndOptionallyAdd(UploadLibrary.UploadedSong songToAdd) {
-        EditText input = new EditText(this);
-        input.setHint("Playlist name");
-        input.setSingleLine(true);
+        MobileUi.TextField nameField = mobile.textField(false, "Playlist name", MobileUi.CONTROL);
+        LinearLayout container = mobile.column();
+        container.setPadding(mobile.dp(20), mobile.dp(12), mobile.dp(20), mobile.dp(4));
+        container.addView(nameField.box, new LinearLayout.LayoutParams(-1, -2));
         new AlertDialog.Builder(this)
             .setTitle("New playlist")
-            .setView(input)
+            .setView(container)
             .setPositiveButton("Create", (d, w) -> {
-                String name = input.getText() == null ? "" : input.getText().toString().trim();
+                String name = nameField.input.getText() == null
+                    ? "" : nameField.input.getText().toString().trim();
                 if (name.isEmpty() || uploadLibrary == null) return;
                 logWriter.execute(() -> {
                     UploadLibrary.Playlist created = uploadLibrary.createPlaylist(name);
