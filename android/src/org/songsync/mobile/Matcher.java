@@ -448,7 +448,7 @@ final class Matcher {
             for (double s : coarseScores0) {
                 if (s > maxCoarse0) maxCoarse0 = s;
             }
-            if (maxCoarse0 >= 0.11) {
+            if (maxCoarse0 >= 0.095) {
                 coarseScores1 = correlateCoarsePhase(query, 1);
                 coarseHit = evaluateCoarseScores(
                     coarseScores0, coarseScores1, query.length, 0.22, 1.20, "fft");
@@ -466,12 +466,12 @@ final class Matcher {
         }
 
         // Tier 4: Low-volume / low-SNR distinct-peak FFT fallback (reuse coarse scores from Tier 2).
-        if (coarseScores0 != null && maxCoarse0 >= 0.11) {
+        if (coarseScores0 != null && maxCoarse0 >= 0.095) {
             Hit lowVolCoarse = evaluateCoarseScores(
-                coarseScores0, coarseScores1, query.length, 0.15, 1.28, "fft_lowvol");
+                coarseScores0, coarseScores1, query.length, 0.125, 1.28, "fft_lowvol");
             if (lowVolCoarse != null) {
                 Hit refinedLow = alignLocal(centered, energy, lowVolCoarse.start, RATE / 2, "fft_lowvol");
-                if (refinedLow != null && refinedLow.score >= 0.16) return refinedLow;
+                if (refinedLow != null && refinedLow.score >= 0.135) return refinedLow;
             }
         }
         return null;
@@ -752,6 +752,98 @@ final class Matcher {
         return scores;
     }
 
+    private static float[] highPassRumble(float[] src) {
+        float[] out = new float[src.length];
+        if (src.length < 2) return out;
+        final float alpha = 0.80f;
+        // Two cascaded ~210 Hz 1st-order stages attenuate <120 Hz room rumble strongly.
+        for (int pass = 0; pass < 2; pass++) {
+            float[] in = pass == 0 ? src : out;
+            float prevIn = in[0];
+            float prevOut = 0f;
+            out[0] = 0f;
+            for (int i = 1; i < in.length; i++) {
+                float cur = in[i];
+                float y = alpha * (prevOut + cur - prevIn);
+                out[i] = y;
+                prevIn = cur;
+                prevOut = y;
+            }
+        }
+        return out;
+    }
+
+    private double[] correlateRangeFiltered(float[] rawQuery, int low, int high) {
+        int count = rawQuery.length;
+        int range = high - low;
+        if (range < 0 || count < 2 || low < 0 || high + count > reference.length) return null;
+        float[] hpQuery = highPassRumble(rawQuery);
+        double energy = center(hpQuery);
+        if (energy < 1e-7) return null;
+        float[] hpRef = highPassRumble(Arrays.copyOfRange(reference, low, high + count));
+        int refLen = hpRef.length;
+        double[] hpSum = new double[refLen + 1];
+        double[] hpSq = new double[refLen + 1];
+        for (int i = 0; i < refLen; i++) {
+            double s = hpRef[i];
+            hpSum[i + 1] = hpSum[i] + s;
+            hpSq[i + 1] = hpSq[i] + s * s;
+        }
+        int size = nextPow2(refLen);
+        float[] re = new float[size];
+        float[] im = new float[size];
+        float[] qr = new float[size];
+        float[] qi = new float[size];
+        System.arraycopy(hpRef, 0, re, 0, refLen);
+        System.arraycopy(hpQuery, 0, qr, 0, count);
+        fft(re, im, false);
+        fft(qr, qi, false);
+        for (int i = 0; i < size; i++) {
+            float a = re[i];
+            float b = im[i];
+            re[i] = a * qr[i] + b * qi[i];
+            im[i] = b * qr[i] - a * qi[i];
+        }
+        fft(re, im, true);
+        double[] scores = new double[range + 1];
+        for (int rel = 0; rel <= range; rel++) {
+            double sum = hpSum[rel + count] - hpSum[rel];
+            double squares = hpSq[rel + count] - hpSq[rel];
+            scores[rel] = score(re[rel] / size, energy, sum, squares, count);
+        }
+        return scores;
+    }
+
+    private Hit pickTrackPeak(
+        double[] scores, int low, int high, double minScore, int sepSamples, double ratioLow,
+        double midCap, double ratioMid, String method
+    ) {
+        if (scores == null || scores.length == 0) return null;
+        int bestRel = 0;
+        for (int rel = 1; rel < scores.length; rel++) {
+            if (scores[rel] > scores[bestRel]) bestRel = rel;
+        }
+        double bestScore = scores[bestRel];
+        if (bestScore < minScore) return null;
+
+        if (high - low > sepSamples * 2) {
+            double competitor = 0;
+            for (int rel = 0; rel < scores.length; rel++) {
+                if (Math.abs(rel - bestRel) > sepSamples) {
+                    competitor = Math.max(competitor, scores[rel]);
+                }
+            }
+            if (bestScore < 0.24) {
+                if (bestScore < ratioLow * competitor) return null;
+            } else if (bestScore < midCap && bestScore < ratioMid * competitor) {
+                return null;
+            }
+        } else if (bestScore < 0.24 && minScore >= 0.17) {
+            return null;
+        }
+        return new Hit(low + bestRel, bestScore, method);
+    }
+
     Hit track(float[] query, int expected, int radius) {
         ensureIndex();
         if (reference.length < query.length) return null;
@@ -764,29 +856,11 @@ final class Matcher {
         if (low > high) return null;
 
         double[] scores = correlateRange(centered, energy, low, high);
-        int bestRel = 0;
-        for (int rel = 1; rel < scores.length; rel++) {
-            if (scores[rel] > scores[bestRel]) bestRel = rel;
-        }
-        double bestScore = scores[bestRel];
-        if (bestScore < 0.17) return null;
+        Hit hit = pickTrackPeak(scores, low, high, 0.17, RATE / 25, 1.55, 0.45, 1.15, "track");
+        if (hit != null) return hit;
 
-        double localCompetitor = 0;
-        if (high - low > RATE / 10) {
-            for (int rel = 0; rel < scores.length; rel++) {
-                if (Math.abs(rel - bestRel) > RATE / 25) {
-                    localCompetitor = Math.max(localCompetitor, scores[rel]);
-                }
-            }
-            if (bestScore < 0.24) {
-                if (bestScore < 1.55 * localCompetitor) return null;
-            } else if (bestScore < 0.45 && bestScore < 1.15 * localCompetitor) {
-                return null;
-            }
-        } else if (bestScore < 0.24) {
-            return null;
-        }
-        return new Hit(low + bestRel, bestScore, "track");
+        double[] hpScores = correlateRangeFiltered(query, low, high);
+        return pickTrackPeak(hpScores, low, high, 0.14, RATE / 25, 1.35, 0.22, 1.35, "track_lowvol");
     }
 
     /** Wide local normalized correlation over full 8s query to rescue missed checks cleanly. */
@@ -802,29 +876,11 @@ final class Matcher {
         if (low > high) return null;
 
         double[] scores = correlateRange(centered, energy, low, high);
-        int bestRel = 0;
-        for (int rel = 1; rel < scores.length; rel++) {
-            if (scores[rel] > scores[bestRel]) bestRel = rel;
-        }
-        double bestScore = scores[bestRel];
-        if (bestScore < 0.18) return null;
+        Hit hit = pickTrackPeak(scores, low, high, 0.18, RATE / 8, 1.50, 0.40, 1.12, "track_wide");
+        if (hit != null) return hit;
 
-        if (high - low > RATE / 4) {
-            double distantCompetitor = 0;
-            for (int rel = 0; rel < scores.length; rel++) {
-                if (Math.abs(rel - bestRel) > RATE / 8) {
-                    distantCompetitor = Math.max(distantCompetitor, scores[rel]);
-                }
-            }
-            if (bestScore < 0.24) {
-                if (bestScore < 1.50 * distantCompetitor) return null;
-            } else if (bestScore < 0.40 && bestScore < 1.12 * distantCompetitor) {
-                return null;
-            }
-        } else if (bestScore < 0.24) {
-            return null;
-        }
-        return new Hit(low + bestRel, bestScore, "track_wide");
+        double[] hpScores = correlateRangeFiltered(query, low, high);
+        return pickTrackPeak(hpScores, low, high, 0.14, RATE / 8, 1.35, 0.22, 1.35, "track_wide_lowvol");
     }
 
     /**
@@ -847,6 +903,18 @@ final class Matcher {
         if (low > high) return null;
 
         double[] scores = correlateRange(centered, energy, low, high);
+        Hit near = pickNearPeak(scores, low, expected, minScore, "track_near");
+        if (near != null) return near;
+        if (minScore <= 0.18) {
+            double[] hpScores = correlateRangeFiltered(query, low, high);
+            if (hpScores != null) {
+                return pickNearPeak(hpScores, low, expected, Math.min(minScore, 0.14), "track_near_lowvol");
+            }
+        }
+        return null;
+    }
+
+    private Hit pickNearPeak(double[] scores, int low, int expected, double minScore, String method) {
         int maxRel = 0;
         for (int rel = 1; rel < scores.length; rel++) {
             if (scores[rel] > scores[maxRel]) maxRel = rel;
@@ -868,7 +936,7 @@ final class Matcher {
                 }
             }
         }
-        return new Hit(low + bestRel, scores[bestRel], "track_near");
+        return new Hit(low + bestRel, scores[bestRel], method);
     }
 
     static final class VersionVerdict {
@@ -916,7 +984,50 @@ final class Matcher {
         int low = Math.max(0, minSample);
         int high = Math.min(limit, maxSample);
         if (low > high) return null;
-        return alignRangeBest(centered, energy, low, high, method, minScore, minRatio);
+        Hit hit = alignRangeBest(centered, energy, low, high, method, minScore, minRatio);
+        if (hit != null || minScore > 0.20) return hit;
+        return alignRangeBestFiltered(query, low, high, method, Math.min(minScore, 0.14), minRatio);
+    }
+
+    private Hit alignRangeBestFiltered(
+        float[] rawQuery,
+        int low,
+        int high,
+        String method,
+        double minScore,
+        double minRatio
+    ) {
+        int stepSpan = 16 * RATE;
+        Hit best = null;
+        double secondBest = 0.0;
+        int bestPos = -1;
+        for (int start = low; start <= high; start += stepSpan) {
+            int subHigh = Math.min(high, start + stepSpan);
+            double[] scores = correlateRangeFiltered(rawQuery, start, subHigh);
+            if (scores == null) continue;
+            int localRel = 0;
+            for (int r = 1; r < scores.length; r++) {
+                if (scores[r] > scores[localRel]) localRel = r;
+            }
+            double sc = scores[localRel];
+            int pos = start + localRel;
+            for (int r = 0; r < scores.length; r++) {
+                int p = start + r;
+                if (Math.abs(p - pos) > RATE / 2 && scores[r] > secondBest) {
+                    secondBest = scores[r];
+                }
+            }
+            if (sc >= minScore && (best == null || sc > best.score)) {
+                if (best != null && Math.abs(pos - bestPos) > RATE / 2) {
+                    secondBest = Math.max(secondBest, best.score);
+                }
+                bestPos = pos;
+                best = new Hit(pos, sc, method);
+            }
+        }
+        if (best == null) return null;
+        if (best.score < 0.42 && best.score < minRatio * secondBest) return null;
+        return best;
     }
 
     private Hit alignRangeBest(
@@ -1089,11 +1200,21 @@ final class Matcher {
 
     Hit disambiguateCandidates(float[] nextQuery, Hit[] prior, int deltaSamples, int tolSamples) {
         if (prior == null || prior.length == 0 || nextQuery.length < RATE) return null;
+        boolean lowVolPrior = false;
+        for (Hit cand : prior) {
+            if (cand != null && (cand.score < 0.28 || "fft_lowvol".equals(cand.method)
+                || "loop_landmarks".equals(cand.method))) {
+                lowVolPrior = true;
+                break;
+            }
+        }
+        double minDisambigScore = lowVolPrior ? 0.14 : 0.22;
         Hit best = null;
         double runner = 0.0;
         for (Hit cand : prior) {
             int expected = cand.start + deltaSamples;
-            Hit h = trackRange(nextQuery, expected - tolSamples, expected + tolSamples, "chorus_disambig");
+            Hit h = trackRange(nextQuery, expected - tolSamples, expected + tolSamples,
+                "chorus_disambig", minDisambigScore, 1.12);
             if (h != null) {
                 if (best == null || h.score > best.score) {
                     if (best != null) runner = Math.max(runner, best.score);

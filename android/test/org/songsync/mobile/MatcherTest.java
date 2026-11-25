@@ -39,7 +39,70 @@ public final class MatcherTest {
         testVersionVerificationAndRepeatedChorusV15();
         testConcertTempoToleranceFallback();
         testLongTrackSegmentedCoarseFft();
+        testLowVolumeRumbleAndDisambiguation();
         System.out.println("Android matching passed for noisy excerpts, drift, repeats, edited clips, filtering, low-volume SNR, v15 versions, and ambiguous audio.");
+    }
+
+    private static void testLowVolumeRumbleAndDisambiguation() {
+        int rate = Matcher.RATE;
+        float[] track = musicalTrack(521, 40, rate);
+        Matcher matcher = new Matcher(track);
+
+        // 8s clip at 18s scaled to -52 dBFS (0.0025) + 4x louder 65 Hz / 110 Hz room rumble + noise.
+        int offset = 18 * rate;
+        float[] rumbleQuery = new float[8 * rate];
+        Random rng = new Random(8801);
+        for (int i = 0; i < rumbleQuery.length; i++) {
+            double t = (double) i / rate;
+            double rumble = 0.008 * Math.sin(2.0 * Math.PI * 65.0 * t)
+                + 0.006 * Math.sin(2.0 * Math.PI * 110.0 * t);
+            double noise = 0.0012 * (rng.nextFloat() - 0.5f);
+            rumbleQuery[i] = (float) (0.0025 * track[offset + i] + rumble + noise);
+        }
+
+        Matcher.Hit rangeHit = matcher.trackRange(rumbleQuery, 12 * rate, 24 * rate, "hint_lowvol", 0.14, 1.22);
+        checkNear(rangeHit, offset, 4);
+
+        // Continuous tracking slice (last 3s of the low-volume rumble clip) at 23s.
+        float[] trackSlice = Arrays.copyOfRange(rumbleQuery, 5 * rate, 8 * rate);
+        Matcher.Hit trackHit = matcher.track(trackSlice, 23 * rate, Matcher.TRACK_RADIUS);
+        checkNear(trackHit, 23 * rate, 4);
+
+        Matcher.Hit wideHit = matcher.trackWide(rumbleQuery, offset + rate, 2 * rate);
+        checkNear(wideHit, offset, 4);
+
+        // Low-volume disambiguation must confirm an fft_lowvol candidate across 2s progression.
+        float[] nextQuery = new float[8 * rate];
+        int nextOffset = offset + 2 * rate;
+        for (int i = 0; i < nextQuery.length; i++) {
+            double t = (double) i / rate;
+            double rumble = 0.008 * Math.sin(2.0 * Math.PI * 65.0 * t)
+                + 0.006 * Math.sin(2.0 * Math.PI * 110.0 * t);
+            nextQuery[i] = (float) (0.0025 * track[nextOffset + i] + rumble + 0.0010 * (rng.nextFloat() - 0.5f));
+        }
+        Matcher.Hit[] lowVolCands = new Matcher.Hit[]{new Matcher.Hit(offset, 0.18, "fft_lowvol")};
+        Matcher.Hit disambig = matcher.disambiguateCandidates(nextQuery, lowVolCands, 2 * rate, (250 * rate) / 1000);
+        checkNear(disambig, nextOffset, 4);
+
+        // Unrelated track with identical rumble must still be rejected.
+        float[] unrelated = musicalTrack(997, 10, rate);
+        float[] wrongQuery = new float[8 * rate];
+        for (int i = 0; i < wrongQuery.length; i++) {
+            double t = (double) i / rate;
+            double rumble = 0.008 * Math.sin(2.0 * Math.PI * 65.0 * t)
+                + 0.006 * Math.sin(2.0 * Math.PI * 110.0 * t);
+            wrongQuery[i] = (float) (0.0025 * unrelated[i] + rumble);
+        }
+        if (matcher.trackRange(wrongQuery, 12 * rate, 24 * rate, "hint_lowvol", 0.14, 1.22) != null) {
+            throw new AssertionError("Unrelated rumble track matched hint_lowvol.");
+        }
+        if (matcher.trackWide(wrongQuery, offset, 2 * rate) != null) {
+            throw new AssertionError("Unrelated rumble track matched trackWide.");
+        }
+        float[] wrongSlice = Arrays.copyOfRange(wrongQuery, 5 * rate, 8 * rate);
+        if (matcher.track(wrongSlice, 23 * rate, Matcher.TRACK_RADIUS) != null) {
+            throw new AssertionError("Unrelated rumble track matched track.");
+        }
     }
 
     private static void testConcertTempoToleranceFallback() {

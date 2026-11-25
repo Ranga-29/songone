@@ -5421,12 +5421,15 @@ public final class MainActivity extends Activity {
             }
             Matcher.SignalQuality sigQuality = Matcher.evaluateSignal(snap.query, Matcher.RATE);
             double prevFloor = active.noiseFloorRms;
-            if (sigQuality.isSilence || rms < Math.max(8e-5, prevFloor * 1.4)) {
-                double rate = rms < prevFloor ? 0.25 : 0.04;
-                double nextFloor = prevFloor + rate * (rms - prevFloor);
+            if (rms < prevFloor) {
+                double nextFloor = prevFloor + 0.25 * (rms - prevFloor);
+                active.noiseFloorRms = Math.max(2e-5, Math.min(0.02, nextFloor));
+            } else if ((sigQuality.isSilence || !sigQuality.usable) && rms < Math.max(8e-5, prevFloor * 1.4)) {
+                double nextFloor = prevFloor + 0.04 * (rms - prevFloor);
                 active.noiseFloorRms = Math.max(2e-5, Math.min(0.02, nextFloor));
             }
-            boolean quiet = sigQuality.isSilence || rms < Math.max(5e-5, active.noiseFloorRms * 1.4);
+            boolean quiet = sigQuality.isSilence || rms < 4e-5
+                || (!sigQuality.usable && rms < active.noiseFloorRms * 1.25);
             boolean weakMusic = !quiet && rms < 0.015 && rms < 4.0 * active.noiseFloorRms;
             if (quiet) {
                 if (active.continuousQuietStartNs == 0L) active.continuousQuietStartNs = end;
@@ -5541,14 +5544,14 @@ public final class MainActivity extends Activity {
                                             expectedQuerySample - 12 * Matcher.RATE,
                                             expectedQuerySample + 40 * Matcher.RATE,
                                             "hint_lowvol",
-                                            0.17,
+                                            0.14,
                                             1.22);
                                         if (rangeHit == null) {
                                             rangeHit = matcher.trackNear(
                                                 snap.query,
                                                 Math.max(0, Math.min(decodedRef.matching.length - snap.query.length, expectedQuerySample)),
                                                 28 * Matcher.RATE,
-                                                0.17);
+                                                0.14);
                                         }
                                     }
                                     if (rangeHit != null) {
@@ -8350,6 +8353,10 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (playerMenuPopup != null && playerMenuPopup.isShowing()) {
+            playerMenuPopup.dismiss();
+        }
+        playerMenuPopup = null;
         AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
         if (am != null && deviceCallback != null) {
             am.unregisterAudioDeviceCallback(deviceCallback);
