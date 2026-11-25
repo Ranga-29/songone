@@ -9,35 +9,40 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-22.04, windows-latest, macos-15]
-    runs-on: ${{ matrix.os }}
+  build-windows:
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
+      - name: Configure & Build C++20 Desktop App
+        shell: msys2 {0}
+        run: |
+          cmake -S songsync -B build/desktop -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/desktop
+          ./build/desktop/song_sync_tests.exe
+          mkdir -p dist/desktop
+          cp build/desktop/song-sync.exe dist/desktop/song-sync.exe
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y python3-tk ffmpeg
-      - run: python -m pip install '.[dev,release]'
-      - run: python -m ruff check .
-      - run: python -m ruff format --check .
-      - run: python -m pytest
-      - run: python packaging/build_release.py
+      - run: |
+          python -m pip install '.[dev]'
+          python -m pytest
       - uses: actions/upload-artifact@v4
         with:
-          name: song-sync-${{ matrix.os }}
-          path: dist/*.zip
+          name: song-sync-windows-x64
+          path: dist/desktop/song-sync.exe
           if-no-files-found: error
 
   publish:
     if: github.ref_type == 'tag'
-    needs: build
+    needs: build-windows
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -50,4 +55,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" release/*.zip --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+        run: gh release create "$TAG" release/song-sync.exe --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
