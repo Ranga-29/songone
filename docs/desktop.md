@@ -1,4 +1,4 @@
-# Melodia / Song Sync Desktop Guide (v0.23.0)
+# Melodia / Song Sync Desktop Guide (v0.24.0)
 
 [Back to the project README](../README.md)
 

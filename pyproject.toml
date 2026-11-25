@@ -4,32 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "song-sync"
-version = "1.0.0"
+version = "0.24.0"
 description = "Recognize and synchronize local music using your microphone"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
-dependencies = [
-    "numpy>=1.26,<3",
-    "scipy>=1.12,<2",
-    "sounddevice>=0.5,<1",
-    "tinytag>=2,<3",
-]
+dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<10", "ruff>=0.11,<1"]
-release = ["pyinstaller>=6.12,<7"]
-online = ["shazamio==0.9.0"]
 
-[project.scripts]
-songsync = "songsync.cli:main"
-
-[project.gui-scripts]
-songsync-gui = "songsync.gui.app:main"
-
-[tool.setuptools.packages.find]
-include = ["songsync*"]
+[tool.setuptools]
+py-modules = []
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

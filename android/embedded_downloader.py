@@ -675,11 +675,13 @@ def _iter_search(
         if base_title != core_title:
             queries.append(" ".join(part for part in (base_title, lead_credit, "clean") if part))
         if lead_credit:
-            queries.extend([
-                " ".join(part for part in (core_title, lead_credit, "clean version") if part),
-                " ".join(part for part in (core_title, lead_credit, "clean") if part),
-                " ".join(part for part in (core_title, lead_credit, "radio edit") if part),
-            ])
+            queries.extend(
+                [
+                    " ".join(part for part in (core_title, lead_credit, "clean version") if part),
+                    " ".join(part for part in (core_title, lead_credit, "clean") if part),
+                    " ".join(part for part in (core_title, lead_credit, "radio edit") if part),
+                ]
+            )
             if not require_clean_tag:
                 queries.append(
                     " ".join(
@@ -687,10 +689,12 @@ def _iter_search(
                     )
                 )
         else:
-            queries.extend([
-                " ".join(part for part in (core_title, "clean version") if part),
-                " ".join(part for part in (core_title, "radio edit") if part),
-            ])
+            queries.extend(
+                [
+                    " ".join(part for part in (core_title, "clean version") if part),
+                    " ".join(part for part in (core_title, "radio edit") if part),
+                ]
+            )
             if not require_clean_tag:
                 queries.append(
                     " ".join(part for part in (core_title, album, "official audio") if part)
@@ -1208,7 +1212,12 @@ def fetch(
                             return
                 if tried and still_running():
                     download(tried[0], force_retry=True)
-                if clean_only and strict_clean_state["active"] and not winner_event.is_set() and still_running():
+                if (
+                    clean_only
+                    and strict_clean_state["active"]
+                    and not winner_event.is_set()
+                    and still_running()
+                ):
                     strict_clean_state["active"] = False
                     fallback_kwargs = dict(search_kwargs)
                     fallback_kwargs["require_clean_tag"] = False

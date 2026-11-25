@@ -1184,7 +1184,9 @@ def test_fetch_defers_direct_music_video_so_label_lyric_audio_wins(tmp_path, mon
     assert target.read_bytes() == b"lyric-audio"
 
 
-def test_fetch_defers_shortened_direct_music_video_when_studio_duration_known(tmp_path, monkeypatch):
+def test_fetch_defers_shortened_direct_music_video_when_studio_duration_known(
+    tmp_path, monkeypatch
+):
     ed = _load_embedded_downloader(monkeypatch)
     target = tmp_path / "easylover.audio"
     quickjs = tmp_path / "qjs"
@@ -1265,7 +1267,9 @@ def test_fetch_defers_shortened_direct_music_video_when_studio_duration_known(tm
     assert target.read_bytes() == b"studio-audio"
 
 
-def test_clean_mode_strips_brackets_and_falls_back_to_non_explicit_topic_audio(tmp_path, monkeypatch):
+def test_clean_mode_strips_brackets_and_falls_back_to_non_explicit_topic_audio(
+    tmp_path, monkeypatch
+):
     ed = _load_embedded_downloader(monkeypatch)
     target = tmp_path / "highest.audio"
     quickjs = tmp_path / "qjs"
