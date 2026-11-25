@@ -17,6 +17,7 @@ dev = ["pytest>=8,<10", "ruff>=0.11,<1"]
 
 [tool.setuptools]
 py-modules = []
+packages = []
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
