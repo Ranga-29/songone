@@ -1551,21 +1551,19 @@ Matcher::VersionVerdict Matcher::verify_candidate_audio(const std::vector<float>
         }
     }
 
-    Hit direct_hit;
-    bool has_direct = false;
+    std::vector<Hit> direct_hits;
     if (std::isfinite(shazam_offset_sec) && shazam_offset_sec >= 0.0) {
         int hint = static_cast<int>(std::llround(shazam_offset_sec * RATE));
-        has_direct = track_range(mic6k, hint - 12 * RATE, hint + 40 * RATE, "ver_full", direct_hit, 0.22, 1.15);
-    }
-    if (!has_direct) {
-        auto lm = locate_candidates(mic6k, 1, false);
-        if (!lm.empty()) {
-            direct_hit = lm[0];
-            has_direct = true;
+        Hit direct_hit;
+        if (track_range(mic6k, hint - 12 * RATE, hint + 40 * RATE, "ver_full", direct_hit, 0.22, 1.15)) {
+            direct_hits.push_back(direct_hit);
         }
     }
-    if (has_direct && direct_hit.score >= 0.34) {
-        return {true, "VERIFIED", "single_section_aligned", direct_hit.start, direct_hit.score, 0.0, false};
+    if (direct_hits.empty()) {
+        direct_hits = locate_candidates(mic6k, 1, false);
+    }
+    if (!direct_hits.empty() && direct_hits[0].score >= 0.34) {
+        return {true, "VERIFIED", "single_section_aligned", direct_hits[0].start, direct_hits[0].score, 0.0, false};
     }
 
     int probe_start = std::max(0, static_cast<int>(mic6k.size()) - 4 * RATE);

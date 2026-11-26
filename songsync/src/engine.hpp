@@ -70,7 +70,7 @@ private:
     std::atomic<bool> capture_active_{false};
     std::atomic<bool> online_task_active_{false};
     std::atomic<bool> paused_{false};
-    bool started_ = false;
+    std::atomic<bool> started_{false};
     bool mini_dismissed_ = false;
 
     std::string track_title_;

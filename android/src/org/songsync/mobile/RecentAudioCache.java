@@ -142,11 +142,39 @@ final class RecentAudioCache {
         while (entries.size() > MAX_ENTRIES) {
             Entry evicted = entries.remove(entries.size() - 1);
             if (evicted.file != null && !evicted.file.equals(target)) {
-                evicted.file.delete();
+                boolean inUse = false;
+                for (Entry rem : entries) {
+                    if (rem.file != null && rem.file.equals(evicted.file)) {
+                        inUse = true;
+                        break;
+                    }
+                }
+                if (!inUse) evicted.file.delete();
             }
         }
+        pruneOrphanedFiles();
         save();
         return stored;
+    }
+
+    private void pruneOrphanedFiles() {
+        if (dir == null || !dir.isDirectory()) return;
+        File[] children = dir.listFiles();
+        if (children == null) return;
+        for (File child : children) {
+            if (child.isFile() && child.getName().startsWith("cache-") && child.getName().endsWith(".audio")) {
+                boolean inUse = false;
+                for (Entry e : entries) {
+                    if (e.file != null && e.file.getName().equals(child.getName())) {
+                        inUse = true;
+                        break;
+                    }
+                }
+                if (!inUse) {
+                    child.delete();
+                }
+            }
+        }
     }
 
     synchronized boolean ownsFile(File f) {
@@ -199,8 +227,26 @@ final class RecentAudioCache {
                 dirty = true;
                 continue;
             }
+            boolean duplicate = false;
+            for (Entry ex : entries) {
+                if (ex.matches(unescape(cols[2]), unescape(cols[3]), unescape(cols[4]))) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) {
+                dirty = true;
+                continue;
+            }
             if (entries.size() >= MAX_ENTRIES) {
-                audioFile.delete();
+                boolean inUse = false;
+                for (Entry ex : entries) {
+                    if (ex.file != null && ex.file.equals(audioFile)) {
+                        inUse = true;
+                        break;
+                    }
+                }
+                if (!inUse) audioFile.delete();
                 dirty = true;
                 continue;
             }
@@ -216,6 +262,7 @@ final class RecentAudioCache {
                 audioFile,
                 parseLong(cols[10], 0L)));
         }
+        pruneOrphanedFiles();
         if (dirty) save();
     }
 

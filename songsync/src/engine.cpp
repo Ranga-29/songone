@@ -359,6 +359,8 @@ void SyncEngine::start_identify_online() {
             sync_state_str_ = "ERROR";
             status_text_ = dec_err.empty() ? "Audio decode failed" : dec_err;
             online_task_active_ = false;
+            capture_active_ = false;
+            if (capture_session_) capture_session_->stop();
             return;
         }
         online_task_active_ = false;
@@ -416,6 +418,7 @@ void SyncEngine::start_uploaded_song(const std::string& song_id) {
             sync_state_str_ = "ERROR";
             status_text_ = dec_err;
             capture_active_ = false;
+            if (capture_session_) capture_session_->stop();
             return;
         }
         fetch_lyrics_async(sid, tr.title, tr.artist, tr.album, decoded->duration_ms() / 1000, "");
@@ -476,6 +479,7 @@ void SyncEngine::play_search_candidate(const OnlineTrack& track, int duration_ms
                 status_text_ = dl.error;
                 online_task_active_ = false;
                 capture_active_ = false;
+                if (capture_session_) capture_session_->stop();
                 return;
             }
             if (cache_enabled) {
@@ -489,6 +493,8 @@ void SyncEngine::play_search_candidate(const OnlineTrack& track, int duration_ms
             sync_state_str_ = "ERROR";
             status_text_ = dec_err;
             online_task_active_ = false;
+            capture_active_ = false;
+            if (capture_session_) capture_session_->stop();
             return;
         }
         online_task_active_ = false;
@@ -517,7 +523,6 @@ void SyncEngine::start_playback_matching(uint64_t sid, std::shared_ptr<const Dec
     bool has_last = false;
     double last_pos_ms = 0.0;
     int64_t last_at_ns = 0;
-    int64_t last_real_match_ns = 0;
     int64_t unmatched_music_start_ns = 0;
     int64_t continuous_quiet_start_ns = 0;
     int64_t last_check_ns = 0;
@@ -534,12 +539,23 @@ void SyncEngine::start_playback_matching(uint64_t sid, std::shared_ptr<const Dec
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
             continue;
         }
+        if (started_.load() && player_) {
+            double cur_ms = player_->position_ms();
+            if (dur_ms > 0 && cur_ms >= dur_ms) {
+                std::lock_guard<std::mutex> lock(state_mu_);
+                sync_state_str_ = "IDLE";
+                status_text_ = "Playback completed";
+                started_ = false;
+                break;
+            }
+        }
+
         bool fast = settings_.fast_mode;
         bool short_track = PlaybackTiming::is_short_track(dur_ms);
         int64_t interval = !has_last
             ? (fast ? 150'000'000LL : 200'000'000LL)
-            : (started_ ? (fast ? PlaybackTiming::FAST_MODE_CHECK_INTERVAL_NS : PlaybackTiming::FAST_CHECK_INTERVAL_NS)
-                        : tracker.next_check_interval_ns(false, fast || short_track));
+            : (started_.load() ? (fast ? PlaybackTiming::FAST_MODE_CHECK_INTERVAL_NS : PlaybackTiming::FAST_CHECK_INTERVAL_NS)
+                               : tracker.next_check_interval_ns(false, fast || short_track));
 
         int64_t now = steady_now_ns();
         if (last_check_ns != 0 && (now - last_check_ns) < interval) {
@@ -700,7 +716,6 @@ void SyncEngine::start_playback_matching(uint64_t sid, std::shared_ptr<const Dec
             has_last = true;
             last_pos_ms = static_cast<double>(hit.start) * 1000.0 / Matcher::RATE;
             last_at_ns = at_ns;
-            last_real_match_ns = now;
             unmatched_music_start_ns = 0;
 
             std::lock_guard<std::mutex> lock(state_mu_);
@@ -714,17 +729,23 @@ void SyncEngine::start_playback_matching(uint64_t sid, std::shared_ptr<const Dec
             if (!quiet && unmatched_music_start_ns == 0) unmatched_music_start_ns = now;
             std::lock_guard<std::mutex> lock(state_mu_);
             mic_dbfs_ = dbfs;
-            if (started_ && player_) position_ms_ = player_->position_ms();
-            if (!started_) {
+            if (started_.load() && player_) position_ms_ = player_->position_ms();
+            if (!started_.load()) {
                 status_text_ = quiet ? "Listening · audio is quiet" : "Listening · aligning track…";
             }
         }
+    }
+
+    if (session_seq_ == sid) {
+        capture_active_ = false;
+        if (capture_session_) capture_session_->stop();
     }
 }
 
 nlohmann::json SyncEngine::get_state_json() const {
     std::lock_guard<std::mutex> lock(state_mu_);
-    double pos = (started_ && player_) ? player_->position_ms() : position_ms_;
+    bool is_started = started_.load();
+    double pos = (is_started && player_) ? player_->position_ms() : position_ms_;
     auto cue = LyricsService::compute_cue(lyrics_.synced, static_cast<int64_t>(pos) + lyrics_.auto_shift_ms);
 
     nlohmann::json synced_arr = nlohmann::json::array();
@@ -733,9 +754,10 @@ nlohmann::json SyncEngine::get_state_json() const {
     }
 
     return {
-        {"active", capture_active_.load() || online_task_active_.load() || started_},
+        {"active", capture_active_.load() || online_task_active_.load() || is_started},
+        {"mic_active", capture_active_.load()},
         {"identifying", online_task_active_.load()},
-        {"started", started_},
+        {"started", is_started},
         {"paused", paused_.load()},
         {"mini_dismissed", mini_dismissed_},
         {"title", track_title_},

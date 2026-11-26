@@ -374,6 +374,7 @@ public final class MainActivity extends Activity {
         volatile LyricAligner.VocalFeatures vocalFeatures;
         final Object vocalFeaturesLock = new Object();
         volatile PreCapture preCapture;
+        volatile AudioRecord activeMic;
         volatile long quietStartNs;
         volatile long quietAccumNs;
         volatile long continuousQuietStartNs;
@@ -697,7 +698,7 @@ public final class MainActivity extends Activity {
         uploadData = uploadLibrary.load();
         recentAudioCache = new RecentAudioCache(new File(getCacheDir(), "recent_sync_cache"));
         onHistoryUpdatedHook = this::refreshLibraryScreen;
-        logWriter.execute(() -> {
+        runOnLogWriter(() -> {
             deleteLegacyLibraryDir(new File(getFilesDir(), "library"));
             cleanupStaleTempAudio(getCacheDir());
             if (!cacheRecentSongsEnabled) recentAudioCache.clear();
@@ -2867,7 +2868,7 @@ public final class MainActivity extends Activity {
     }
 
     private void exportSyncLog(Uri destination) {
-        logWriter.execute(() -> {
+        runOnLogWriter(() -> {
             try (OutputStream output = getContentResolver().openOutputStream(destination)) {
                 if (output == null) throw new IOException("No output stream");
                 syncLog.export(output);
@@ -2906,7 +2907,7 @@ public final class MainActivity extends Activity {
                 synchronized (devLines) {
                     devLines.clear();
                 }
-                logWriter.execute(() -> {
+                runOnLogWriter(() -> {
                     syncLog.clear();
                     lyricsDiagStore.clear();
                     ui.post(() -> {
@@ -3073,7 +3074,7 @@ public final class MainActivity extends Activity {
         }
         final String displayName = pickedName;
         status.setText("Saving uploaded song…");
-        logWriter.execute(() -> {
+        runOnLogWriter(() -> {
             File staged = null;
             UploadLibrary.UploadedSong savedSong = null;
             try {
@@ -3455,6 +3456,11 @@ public final class MainActivity extends Activity {
                             owner.captureActive = false;
                         }
                         preRef.window.wake();
+                        synchronized (preRef.handoffLock) {
+                            if (!preRef.handedOff) {
+                                closeMic(openedMic);
+                            }
+                        }
                     }
                 }, "song-sync lookup mic");
                 pre.thread.start();
@@ -5060,6 +5066,7 @@ public final class MainActivity extends Activity {
 
     private void capture(Session active, PreCapture handed) {
         AudioRecord mic = handed != null ? handed.mic : null;
+        active.activeMic = mic;
         Thread prepareThread = null;
         Thread matcherThread = null;
         try {
@@ -5164,6 +5171,7 @@ public final class MainActivity extends Activity {
             }
             if (!useHanded) {
                 mic = openSyncMic(active);
+                active.activeMic = mic;
             }
             update(active, () -> status.setText(active.downloadedAudio
                 ? "Audio downloaded · matching the microphone…" : "Listening… Keep the source playing."));
@@ -5213,9 +5221,11 @@ public final class MainActivity extends Activity {
                 friendlyErrorMessage("Couldn’t open this recording.", error)));
         } finally {
             active.captureActive = false;
+            active.activeMic = null;
             if (handed != null) {
                 handed.active = false;
                 handed.window.wake();
+                if (handed.mic != null) closeMic(handed.mic);
                 if (handed.thread != null) {
                     try {
                         handed.thread.join(500);
@@ -5953,6 +5963,10 @@ public final class MainActivity extends Activity {
                 double shiftFromLast = observation.shiftFrom(last);
                 boolean fastDirectMethod = "track".equals(observation.method)
                     || "track_wide".equals(observation.method)
+                    || "track_lowvol".equals(observation.method)
+                    || "track_wide_lowvol".equals(observation.method)
+                    || "track_near_lowvol".equals(observation.method)
+                    || "hint_lowvol".equals(observation.method)
                     || ((fastSync || observation.score >= 0.44)
                         && ("locate".equals(observation.method)
                             || "locate_lm".equals(observation.method)
@@ -5966,7 +5980,11 @@ public final class MainActivity extends Activity {
                 if (Math.abs(shiftFromLast) > 10_000.0 && !"chroma_seek".equals(observation.method)) {
                     forcePendingJumpConfirm = true;
                 }
-                boolean directLocalNudge = ("track".equals(observation.method) || "track_wide".equals(observation.method))
+                boolean directLocalNudge = ("track".equals(observation.method)
+                    || "track_wide".equals(observation.method)
+                    || "track_lowvol".equals(observation.method)
+                    || "track_wide_lowvol".equals(observation.method)
+                    || "track_near_lowvol".equals(observation.method))
                     && !speakerOutput
                     && Math.abs(shiftFromLast) <= 400.0
                     && observation.score >= 0.34
@@ -7487,10 +7505,12 @@ public final class MainActivity extends Activity {
         calibrating = false;
         if (previous != null) {
             previous.captureActive = false;
+            closeMic(previous.activeMic);
             PreCapture pre = previous.preCapture;
             if (pre != null) {
                 pre.active = false;
                 pre.window.wake();
+                closeMic(pre.mic);
             }
             if (!previous.summaryLogged && (wasStarted || previous.totalChecks > 0 || previous.decoded != null)) {
                 previous.summaryLogged = true;
@@ -7542,7 +7562,7 @@ public final class MainActivity extends Activity {
                     summaryEvent.put("manual_advance_ms", advanceMs);
                     summaryEvent.put("end_reason", message);
                     previous.putSummaryFields(summaryEvent);
-                    logWriter.execute(() -> {
+                    runOnLogWriter(() -> {
                         try {
                             syncLog.mark(summaryEvent);
                         } catch (IOException ignored) {
@@ -7717,6 +7737,9 @@ public final class MainActivity extends Activity {
             return;
         }
         UploadLibrary.Data data = uploadData;
+        if (data == null) {
+            data = new UploadLibrary.Data(Collections.emptyList(), Collections.emptyList());
+        }
         java.util.Map<String, UploadLibrary.UploadedSong> songById = data.songMap();
         renderPlaylistsSection(UploadLibrary.filterPlaylists(data.playlists, songById, librarySearchQuery));
         renderUploadsSection(UploadLibrary.filterSongs(data.songs, librarySearchQuery));
@@ -7727,7 +7750,7 @@ public final class MainActivity extends Activity {
         libraryPlaylistsContainer.removeAllViews();
         if (playlists.isEmpty()) {
             libraryPlaylistsContainer.addView(mobile.caption(
-                uploadData.playlists.isEmpty()
+                (uploadData == null || uploadData.playlists.isEmpty())
                     ? "Create playlists from your uploaded audio files."
                     : "No playlists match your search.",
                 13, MobileUi.MUTED));
@@ -7767,7 +7790,7 @@ public final class MainActivity extends Activity {
         libraryUploadsContainer.removeAllViews();
         if (songs.isEmpty()) {
             libraryUploadsContainer.addView(mobile.caption(
-                uploadData.songs.isEmpty()
+                (uploadData == null || uploadData.songs.isEmpty())
                     ? "No uploaded songs yet. Tap + Upload audio to add files from your phone."
                     : "No uploaded songs match your search.",
                 13, MobileUi.MUTED));
@@ -7922,7 +7945,7 @@ public final class MainActivity extends Activity {
 
     private void deleteUploadedSong(UploadLibrary.UploadedSong song) {
         if (song == null || uploadLibrary == null) return;
-        logWriter.execute(() -> {
+        runOnLogWriter(() -> {
             UploadLibrary.Data next = uploadLibrary.removeUpload(song.id);
             ui.post(() -> {
                 uploadData = next;
@@ -7947,7 +7970,7 @@ public final class MainActivity extends Activity {
                 String name = nameField.input.getText() == null
                     ? "" : nameField.input.getText().toString().trim();
                 if (name.isEmpty() || uploadLibrary == null) return;
-                logWriter.execute(() -> {
+                runOnLogWriter(() -> {
                     UploadLibrary.Playlist created = uploadLibrary.createPlaylist(name);
                     if (created != null && songToAdd != null) {
                         uploadLibrary.addSongToPlaylist(created.id, songToAdd.id);
@@ -7964,7 +7987,7 @@ public final class MainActivity extends Activity {
     }
 
     private void promptAddSongToPlaylist(UploadLibrary.UploadedSong song) {
-        if (song == null) return;
+        if (song == null || uploadData == null) return;
         List<UploadLibrary.Playlist> playlists = uploadData.playlists;
         if (playlists.isEmpty()) {
             promptCreatePlaylistAndOptionallyAdd(song);
@@ -7982,7 +8005,7 @@ public final class MainActivity extends Activity {
                     promptCreatePlaylistAndOptionallyAdd(song);
                 } else {
                     String pid = playlists.get(which).id;
-                    logWriter.execute(() -> {
+                    runOnLogWriter(() -> {
                         UploadLibrary.Data next = uploadLibrary.addSongToPlaylist(pid, song.id);
                         ui.post(() -> {
                             uploadData = next;
@@ -7996,7 +8019,7 @@ public final class MainActivity extends Activity {
     }
 
     private void openPlaylistDialog(String playlistId) {
-        if (playlistId == null || uploadLibrary == null) return;
+        if (playlistId == null || uploadLibrary == null || uploadData == null) return;
         UploadLibrary.Data data = uploadData;
         UploadLibrary.Playlist found = null;
         for (UploadLibrary.Playlist p : data.playlists) {
@@ -8046,7 +8069,7 @@ public final class MainActivity extends Activity {
                     syncUploadedSong(song);
                 });
                 Button rmBtn = mobile.button("×", false, () -> {
-                    logWriter.execute(() -> {
+                    runOnLogWriter(() -> {
                         UploadLibrary.Data next = uploadLibrary.removeSongFromPlaylist(playlist.id, song.id);
                         ui.post(() -> {
                             uploadData = next;
@@ -8076,7 +8099,7 @@ public final class MainActivity extends Activity {
             .setNegativeButton("Delete list", (d, w) -> new AlertDialog.Builder(this)
                 .setTitle("Delete playlist “" + playlist.name + "”?")
                 .setMessage("Uploaded audio files will remain in your Uploaded songs list.")
-                .setPositiveButton("Delete", (d2, w2) -> logWriter.execute(() -> {
+                .setPositiveButton("Delete", (d2, w2) -> runOnLogWriter(() -> {
                     UploadLibrary.Data next = uploadLibrary.deletePlaylist(playlist.id);
                     ui.post(() -> {
                         uploadData = next;
@@ -8089,6 +8112,7 @@ public final class MainActivity extends Activity {
     }
 
     private void promptPickSongForPlaylist(UploadLibrary.Playlist playlist) {
+        if (playlist == null || uploadData == null) return;
         List<UploadLibrary.UploadedSong> all = uploadData.songs;
         List<UploadLibrary.UploadedSong> available = new ArrayList<>();
         for (UploadLibrary.UploadedSong s : all) {
@@ -8113,7 +8137,7 @@ public final class MainActivity extends Activity {
             .setTitle("Add song to “" + playlist.name + "”")
             .setItems(labels, (d, which) -> {
                 String sid = available.get(which).id;
-                logWriter.execute(() -> {
+                runOnLogWriter(() -> {
                     UploadLibrary.Data next = uploadLibrary.addSongToPlaylist(playlist.id, sid);
                     ui.post(() -> {
                         uploadData = next;
@@ -8132,7 +8156,7 @@ public final class MainActivity extends Activity {
             .setMessage("This removes all saved recognition and playback history on this device.")
             .setPositiveButton("Clear", (d, w) -> {
                 if (historyStore == null) return;
-                logWriter.execute(() -> {
+                runOnLogWriter(() -> {
                     historyStore.clear();
                     ui.post(() -> {
                         historyEntries = new ArrayList<>();

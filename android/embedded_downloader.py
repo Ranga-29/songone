@@ -298,6 +298,8 @@ def options(
 
 
 def normalized(text):
+    if not text:
+        return ""
     cleaned = re.sub(r"['’`]", "", unicodedata.normalize("NFKC", text).casefold())
     return " ".join(re.findall(r"[^\W_]+", cleaned))
 
@@ -413,6 +415,10 @@ def _merge_initials(name):
 
 
 def _has_forbidden_alternate(extra, expected_words, expected_text=""):
+    if not extra:
+        return False
+    expected_words = expected_words or set()
+    expected_text = expected_text or ""
     if ALTERNATE_ALWAYS.search(extra):
         return True
     for match in ALTERNATE_CONDITIONAL_PHRASES.finditer(extra):
@@ -440,6 +446,9 @@ def _language_penalty(extra_words, expected_langs):
 
 
 def _has_explicit_tag(text, expected_text=""):
+    if not text:
+        return False
+    expected_text = expected_text or ""
     for match in EXPLICIT_VERSION_RE.finditer(text):
         if match.group(0) not in expected_text:
             return True
@@ -447,6 +456,8 @@ def _has_explicit_tag(text, expected_text=""):
 
 
 def _has_clean_tag(text):
+    if not text:
+        return False
     return bool(CLEAN_VERSION_RE.search(text))
 
 

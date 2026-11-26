@@ -13,6 +13,7 @@ public:
 
     int start();
     void stop();
+    bool ui_connected() const;
     bool has_recent_heartbeat() const;
 
 private:

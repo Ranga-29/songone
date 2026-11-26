@@ -43,16 +43,46 @@ jobs:
   publish:
     if: github.ref_type == 'tag'
     needs: build-windows
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
+    environment: windows-release
     permissions:
       contents: write
+      id-token: write
     steps:
       - uses: actions/download-artifact@v4
         with:
+          name: song-sync-windows-x64
           path: release
-          merge-multiple: true
+      - name: Authenticate for Windows code signing
+        if: vars.WINDOWS_SIGNING_ENABLED == 'true'
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign the Windows executable
+        if: vars.WINDOWS_SIGNING_ENABLED == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+          files: ${{ github.workspace }}\release\song-sync.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Verify the Windows signature
+        if: vars.WINDOWS_SIGNING_ENABLED == 'true'
+        run: |
+          $signature = Get-AuthenticodeSignature -LiteralPath 'release/song-sync.exe'
+          if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {
+            throw "Expected a valid timestamped Authenticode signature. Status: $($signature.Status)"
+          }
+      - name: Report unsigned release
+        if: vars.WINDOWS_SIGNING_ENABLED != 'true'
+        run: Write-Host "::warning::This executable is unsigned. Configure Windows release signing to establish a publisher identity."
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" release/song-sync.exe --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+        run: gh release create "$env:TAG" release/song-sync.exe --repo "$env:GITHUB_REPOSITORY" --verify-tag --generate-notes

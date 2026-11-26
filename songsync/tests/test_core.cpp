@@ -1,6 +1,7 @@
 #include "downloader.hpp"
 #include "echo_cancel.hpp"
 #include "effects.hpp"
+#include "engine.hpp"
 #include "fingerprint.hpp"
 #include "lyrics.hpp"
 #include "matcher.hpp"
@@ -174,6 +175,27 @@ void test_storage_lru_and_library() {
     fs::remove_all(tmp, ec);
     std::cout << "test_storage_lru_and_library passed\n";
 }
+
+void test_engine_state_and_lifecycle() {
+    SyncEngine engine;
+    auto st = engine.get_state_json();
+    assert(st.contains("active") && !st["active"].get<bool>());
+    assert(st.contains("mic_active") && !st["mic_active"].get<bool>());
+    assert(st.contains("identifying") && !st["identifying"].get<bool>());
+    assert(st.contains("started") && !st["started"].get<bool>());
+    assert(st.contains("paused") && !st["paused"].get<bool>());
+    assert(st.value("sync_state", "") == "IDLE");
+
+    engine.set_volume(0.85);
+    auto st2 = engine.get_state_json();
+    assert(std::abs(st2["settings"]["volume"].get<double>() - 0.85) < 1e-4);
+
+    engine.stop_session("App closed");
+    auto st3 = engine.get_state_json();
+    assert(st3.value("status", "") == "App closed");
+    assert(!st3["active"].get<bool>());
+    std::cout << "test_engine_state_and_lifecycle passed\n";
+}
 } // namespace
 
 int main() {
@@ -182,6 +204,7 @@ int main() {
     test_effects_and_timing();
     test_lyrics_and_downloader();
     test_storage_lru_and_library();
+    test_engine_state_and_lifecycle();
     std::cout << "ALL C++20 SONG_SYNC TESTS PASSED\n";
     return 0;
 }

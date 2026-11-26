@@ -91,7 +91,7 @@ final class Matcher {
     private int[] landmarkFrames;
 
     Matcher(float[] reference) {
-        this.reference = reference;
+        this.reference = reference != null ? reference : new float[0];
         ensureStats();
     }
 
@@ -419,6 +419,7 @@ final class Matcher {
     }
 
     Hit locateLandmarksOnly(float[] query) {
+        if (query == null) return null;
         ensureLandmarkIndex();
         if (reference.length < query.length) return null;
         float[] centered = query.clone();
@@ -427,6 +428,7 @@ final class Matcher {
     }
 
     Hit locate(float[] query) {
+        if (query == null) return null;
         ensureLandmarkIndex();
         int limit = reference.length - query.length;
         if (limit < 0) return null;
@@ -478,7 +480,7 @@ final class Matcher {
     }
 
     private Hit locateByLandmarks(float[] centeredQuery, double energy) {
-        if (tableHash == null) return null;
+        if (centeredQuery == null || tableHash == null) return null;
         long[] qLandmarks = extractLandmarks(centeredQuery);
         if (qLandmarks.length == 0) return null;
 
@@ -598,6 +600,7 @@ final class Matcher {
     }
 
     private Hit alignLocal(float[] centeredQuery, double energy, int expected, int radius, String method) {
+        if (centeredQuery == null) return null;
         int low = Math.max(0, expected - radius);
         int high = Math.min(reference.length - centeredQuery.length, expected + radius);
         if (low > high) return null;
@@ -753,8 +756,8 @@ final class Matcher {
     }
 
     private static float[] highPassRumble(float[] src) {
+        if (src == null || src.length < 2) return src == null ? new float[0] : new float[src.length];
         float[] out = new float[src.length];
-        if (src.length < 2) return out;
         final float alpha = 0.80f;
         // Two cascaded ~210 Hz 1st-order stages attenuate <120 Hz room rumble strongly.
         for (int pass = 0; pass < 2; pass++) {
@@ -774,6 +777,7 @@ final class Matcher {
     }
 
     private double[] correlateRangeFiltered(float[] rawQuery, int low, int high) {
+        if (rawQuery == null) return null;
         int count = rawQuery.length;
         int range = high - low;
         if (range < 0 || count < 2 || low < 0 || high + count > reference.length) return null;
@@ -846,7 +850,7 @@ final class Matcher {
 
     Hit track(float[] query, int expected, int radius) {
         ensureIndex();
-        if (reference.length < query.length) return null;
+        if (query == null || reference.length < query.length) return null;
         float[] centered = query.clone();
         double energy = center(centered);
         if (energy < 1e-7) return null;
@@ -866,7 +870,7 @@ final class Matcher {
     /** Wide local normalized correlation over full 8s query to rescue missed checks cleanly. */
     Hit trackWide(float[] query, int expected, int radius) {
         ensureIndex();
-        if (reference.length < query.length) return null;
+        if (query == null || reference.length < query.length) return null;
         float[] centered = query.clone();
         double energy = center(centered);
         if (energy < 1e-7) return null;
@@ -893,7 +897,7 @@ final class Matcher {
 
     Hit trackNear(float[] query, int expected, int radius, double minScore) {
         ensureIndex();
-        if (reference.length < query.length) return null;
+        if (query == null || reference.length < query.length) return null;
         float[] centered = query.clone();
         double energy = center(centered);
         if (energy < 1e-7) return null;
@@ -976,6 +980,7 @@ final class Matcher {
         float[] query, int minSample, int maxSample, String method, double minScore, double minRatio
     ) {
         ensureIndex();
+        if (query == null) return null;
         int limit = reference.length - query.length;
         if (limit < 0 || query.length < RATE) return null;
         float[] centered = query.clone();
@@ -1080,6 +1085,7 @@ final class Matcher {
 
     Hit[] locateCandidates(float[] query, int maxCandidates, boolean allowCoarseFallback) {
         ensureLandmarkIndex();
+        if (query == null) return new Hit[0];
         int limit = reference.length - query.length;
         if (limit < 0 || query.length < RATE) return new Hit[0];
         float[] centered = query.clone();
@@ -1199,7 +1205,7 @@ final class Matcher {
     }
 
     Hit disambiguateCandidates(float[] nextQuery, Hit[] prior, int deltaSamples, int tolSamples) {
-        if (prior == null || prior.length == 0 || nextQuery.length < RATE) return null;
+        if (prior == null || prior.length == 0 || nextQuery == null || nextQuery.length < RATE) return null;
         boolean lowVolPrior = false;
         for (Hit cand : prior) {
             if (cand != null && (cand.score < 0.28 || "fft_lowvol".equals(cand.method)
@@ -1430,6 +1436,7 @@ final class Matcher {
 
     Hit locateBestEffort(float[] query, int expectedHintSample) {
         ensureLandmarkIndex();
+        if (query == null) return null;
         int limit = reference.length - query.length;
         if (limit < 0) return null;
         float[] centered = query.clone();
@@ -1625,7 +1632,7 @@ final class Matcher {
 
     Profile correlationProfile(float[] query, int expected, int radiusBefore, int radiusAfter) {
         ensureIndex();
-        if (reference.length < query.length) return null;
+        if (query == null || reference.length < query.length) return null;
         float[] centered = query.clone();
         double energy = center(centered);
         if (energy < 1e-7) return null;

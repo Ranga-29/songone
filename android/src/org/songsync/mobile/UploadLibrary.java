@@ -143,7 +143,7 @@ final class UploadLibrary {
                     } else {
                         dirty = true;
                     }
-                } else if ("P".equals(parts[0]) && parts.length >= 5) {
+                } else if ("P".equals(parts[0]) && parts.length >= 4) {
                     String pid = unescape(parts[1]).trim();
                     String pname = unescape(parts[2]).trim();
                     long created = parseLong(parts[3], 0L);
@@ -152,7 +152,7 @@ final class UploadLibrary {
                         continue;
                     }
                     List<String> ids = new ArrayList<>();
-                    if (!parts[4].isEmpty()) {
+                    if (parts.length >= 5 && !parts[4].isEmpty()) {
                         for (String rawSid : parts[4].split(",")) {
                             String sid = unescape(rawSid).trim();
                             if (validIds.containsKey(sid) && !ids.contains(sid)) {
@@ -393,10 +393,12 @@ final class UploadLibrary {
         try (FileOutputStream fos = new FileOutputStream(tmp)) {
             fos.write(sb.toString().getBytes(StandardCharsets.UTF_8));
             fos.flush();
-            if (indexFile.exists()) indexFile.delete();
             if (!tmp.renameTo(indexFile)) {
-                copyFile(tmp, indexFile);
-                tmp.delete();
+                if (indexFile.exists()) indexFile.delete();
+                if (!tmp.renameTo(indexFile)) {
+                    copyFile(tmp, indexFile);
+                    tmp.delete();
+                }
             }
         } catch (IOException ignored) {
             if (tmp.exists()) tmp.delete();
