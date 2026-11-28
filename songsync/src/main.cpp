@@ -37,7 +37,7 @@ std::wstring find_edge_exe() {
 HANDLE launch_edge(const std::wstring& edge, const std::wstring& url) {
     const auto profile = (songsync::path_from_utf8(songsync::app_cache_dir()) / "ui-profile").wstring();
     std::wstring cmd = L"\"" + edge + L"\" --app=" + url +
-                       L" --user-data-dir=\"" + profile + L"\" --window-size=1180,780";
+                       L" --user-data-dir=\"" + profile + L"\" --window-size=1180,780 --force-dark-mode";
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
