@@ -10,16 +10,19 @@
 
 #include <nlohmann/json.hpp>
 #include <atomic>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace songsync {
 
 class SyncEngine {
 public:
     SyncEngine();
+    SyncEngine(std::string data_dir, std::string cache_dir);
     ~SyncEngine();
 
     nlohmann::json get_state_json() const;
@@ -27,7 +30,7 @@ public:
     nlohmann::json get_devices_json() const;
 
     void start_identify_online();
-    void start_uploaded_song(const std::string& song_id);
+    bool start_uploaded_song(const std::string& song_id);
     void play_search_candidate(const OnlineTrack& track, int duration_ms);
     void stop_session(const std::string& reason = "Stopped");
     void toggle_pause();
@@ -58,6 +61,7 @@ private:
     std::string settings_path_;
 
     mutable std::mutex state_mu_;
+    std::mutex session_mu_;
     AppSettings settings_;
     UploadLibrary upload_library_;
     HistoryStore history_store_;
@@ -66,7 +70,6 @@ private:
     DeviceCalibration device_cal_;
 
     std::atomic<uint64_t> session_seq_{0};
-    uint64_t active_session_id_ = 0;
     std::atomic<bool> capture_active_{false};
     std::atomic<bool> online_task_active_{false};
     std::atomic<bool> paused_{false};
@@ -93,10 +96,10 @@ private:
     std::shared_ptr<CaptureWindow> capture_window_;
     std::unique_ptr<CaptureSession> capture_session_;
     std::unique_ptr<PcmPlayer> player_;
-    std::shared_ptr<const DecodedAudio> current_audio_;
     std::thread worker_thread_;
+    std::vector<std::future<void>> lyrics_tasks_;
 
-    void join_worker();
+    void stop_session_locked(const std::string& reason);
     void start_playback_matching(uint64_t sid, std::shared_ptr<const DecodedAudio> audio,
                                  const OnlineTrack& track, const std::string& source_label);
     void fetch_lyrics_async(uint64_t sid, std::string title, std::string artist, std::string album,

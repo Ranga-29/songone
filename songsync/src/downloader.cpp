@@ -1,5 +1,6 @@
 #include "downloader.hpp"
 #include "http_client.hpp"
+#include "utf8_path.hpp"
 #include <nlohmann/json.hpp>
 
 #ifndef NOMINMAX
@@ -199,23 +200,23 @@ std::string Downloader::ensure_ytdlp(const std::string& bin_dir, std::string* st
     GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
     fs::path exe_dir = fs::path(exe_buf).parent_path();
     fs::path beside = exe_dir / "yt-dlp.exe";
-    if (fs::exists(beside)) return beside.string();
+    if (fs::exists(beside)) return path_to_utf8(beside);
 
-    fs::path local = fs::path(bin_dir) / "yt-dlp.exe";
-    if (fs::exists(local)) return local.string();
+    fs::path local = path_from_utf8(bin_dir) / "yt-dlp.exe";
+    if (fs::exists(local)) return path_to_utf8(local);
 
     wchar_t found[MAX_PATH]{};
     if (SearchPathW(nullptr, L"yt-dlp.exe", nullptr, MAX_PATH, found, nullptr) > 0) {
-        return fs::path(found).string();
+        return path_to_utf8(found);
     }
 
     if (status_msg) *status_msg = "Setting up audio fetcher (first run)…";
     std::error_code ec;
-    fs::create_directories(bin_dir, ec);
+    fs::create_directories(local.parent_path(), ec);
     std::string err;
     if (http::download_file("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
-                            local.string(), 45000, &err)) {
-        return local.string();
+                            path_to_utf8(local), 45000, &err)) {
+        return path_to_utf8(local);
     }
     return "";
 }
@@ -266,20 +267,21 @@ Downloader::FetchResult Downloader::fetch(const std::string& direct_video_url, c
     }
     if (candidates.empty() && !direct_video_url.empty()) candidates.push_back(direct_video_url);
 
+    const auto target = path_from_utf8(target_path);
     for (const auto& url : candidates) {
         if (is_active && !is_active()) {
             res.error = "Cancelled";
             return res;
         }
         std::error_code ec;
-        fs::remove(target_path, ec);
+        fs::remove(target, ec);
         std::wstring dl_cmd = L"\"" + utf8_to_wide(ytdlp) + L"\" --no-playlist --force-ipv4 --quiet --no-warnings "
                               L"--extractor-args \"youtube:player_client=visionos,tv_samsung\" "
                               L"-f \"bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio/best\" "
                               L"--max-filesize 48M --socket-timeout 6 -o \"" + utf8_to_wide(target_path) + L"\" \"" +
                               utf8_to_wide(url) + L"\"";
         run_process_capture(dl_cmd, fast_mode ? 20000 : 32000, is_active);
-        if (fs::exists(target_path, ec) && fs::file_size(target_path, ec) > 4096) {
+        if (fs::file_size(target, ec) > 4096 && !ec) {
             res.ok = true;
             res.video_url = url;
             return res;
@@ -288,13 +290,13 @@ Downloader::FetchResult Downloader::fetch(const std::string& direct_video_url, c
             res.error = "Cancelled";
             return res;
         }
-        fs::remove(target_path, ec);
+        fs::remove(target, ec);
         std::wstring fallback_cmd = L"\"" + utf8_to_wide(ytdlp) + L"\" --no-playlist --force-ipv4 --quiet --no-warnings "
                                     L"-f \"bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio/best\" "
                                     L"--max-filesize 48M --socket-timeout 8 -o \"" + utf8_to_wide(target_path) + L"\" \"" +
                                     utf8_to_wide(url) + L"\"";
         run_process_capture(fallback_cmd, fast_mode ? 20000 : 32000, is_active);
-        if (fs::exists(target_path, ec) && fs::file_size(target_path, ec) > 4096) {
+        if (fs::file_size(target, ec) > 4096 && !ec) {
             res.ok = true;
             res.video_url = url;
             return res;

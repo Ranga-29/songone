@@ -1,4 +1,5 @@
 #include "http_client.hpp"
+#include "utf8_path.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -125,7 +126,7 @@ bool download_file(const std::string& url, const std::string& dest_path, int tim
         if (err) *err = res.error.empty() ? ("HTTP " + std::to_string(res.status)) : res.error;
         return false;
     }
-    std::ofstream out(dest_path, std::ios::binary | std::ios::trunc);
+    std::ofstream out(path_from_utf8(dest_path), std::ios::binary | std::ios::trunc);
     if (!out) {
         if (err) *err = "Failed to open destination file";
         return false;

@@ -1,3 +1,7 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+
 #include "downloader.hpp"
 #include "echo_cancel.hpp"
 #include "effects.hpp"
@@ -9,19 +13,34 @@
 #include "playback_timing.hpp"
 #include "recognition.hpp"
 #include "storage.hpp"
+#include "utf8_path.hpp"
 
+#include <barrier>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <random>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
 using namespace songsync;
 
 namespace {
+struct TestDirectory {
+    fs::path path = fs::temp_directory_path() / ("song-sync-test-" + std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count()));
+
+    TestDirectory() { fs::create_directory(path); }
+    ~TestDirectory() {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+};
+
 std::vector<float> musical_track(uint32_t seed, int seconds, int rate) {
     std::mt19937 rng(seed);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -147,15 +166,14 @@ void test_lyrics_and_downloader() {
 }
 
 void test_storage_lru_and_library() {
-    fs::path tmp = fs::temp_directory_path() / "song_sync_cpp_test";
-    std::error_code ec;
-    fs::remove_all(tmp, ec);
-    fs::create_directories(tmp, ec);
+    TestDirectory temp;
+    const auto& tmp = temp.path;
 
-    std::string dummy = (tmp / "dummy.audio").string();
-    { std::ofstream f(dummy, std::ios::binary); f << "audio-bytes"; }
+    const auto dummy_path = tmp / u8"\u0BAA\u0BBE\u0B9F\u0BB2\u0BCD.audio";
+    const auto dummy = path_to_utf8(dummy_path);
+    { std::ofstream f(dummy_path, std::ios::binary); f << "audio-bytes"; }
 
-    RecentAudioCache cache((tmp / "cache").string());
+    RecentAudioCache cache(path_to_utf8(tmp / "cache"));
     cache.put("k1", "Song 1", "A1", false, "", false, 0, dummy);
     cache.put("k2", "Song 2", "A2", false, "", false, 0, dummy);
     cache.put("k3", "Song 3", "A3", false, "", false, 0, dummy);
@@ -165,19 +183,38 @@ void test_storage_lru_and_library() {
     assert(!cache.find("k1", "Song 1", "A1", false, out));
     assert(cache.find("k4", "Song 4", "A4", false, out));
 
-    UploadLibrary lib((tmp / "uploads").string());
+    UploadLibrary lib(path_to_utf8(tmp / "uploads"));
     auto d = lib.add_upload_from_file(dummy, "My Song", "My Artist", "", 120000);
     assert(d.songs.size() == 1);
+    assert(d.songs[0].file_name == path_to_utf8(dummy_path.filename()));
+    assert(fs::exists(path_from_utf8(lib.song_file_path(d.songs[0].id))));
     auto pl = lib.create_playlist("Favs");
     d = lib.add_song_to_playlist(pl.id, d.songs[0].id);
     assert(d.playlists.size() == 1 && d.playlists[0].song_ids.size() == 1);
 
-    fs::remove_all(tmp, ec);
+    std::barrier edit_start(2);
+    auto add_playlists = [&](const std::string& name) {
+        for (int i = 0; i < 12; ++i) {
+            edit_start.arrive_and_wait();
+            lib.create_playlist(name + std::to_string(i));
+        }
+    };
+    std::thread first(add_playlists, "First ");
+    std::thread second(add_playlists, "Second ");
+    first.join();
+    second.join();
+
+    {
+        std::ofstream db(tmp / "uploads" / "uploads.db", std::ios::app);
+        db << "P\tbroken\tTruncated playlist\tinvalid\t\n";
+    }
+    assert(lib.load().playlists.size() == 25);
     std::cout << "test_storage_lru_and_library passed\n";
 }
 
 void test_engine_state_and_lifecycle() {
-    SyncEngine engine;
+    TestDirectory temp;
+    SyncEngine engine(path_to_utf8(temp.path / u8"Biblioth\u00E8que"), path_to_utf8(temp.path / "cache"));
     auto st = engine.get_state_json();
     assert(st.contains("active") && !st["active"].get<bool>());
     assert(st.contains("mic_active") && !st["mic_active"].get<bool>());
@@ -194,6 +231,31 @@ void test_engine_state_and_lifecycle() {
     auto st3 = engine.get_state_json();
     assert(st3.value("status", "") == "App closed");
     assert(!st3["active"].get<bool>());
+    assert(!engine.start_uploaded_song("missing-id"));
+
+    const auto invalid = temp.path / "invalid.wav";
+    { std::ofstream out(invalid); out << "invalid audio"; }
+    assert(!engine.upload_audio_file(path_to_utf8(invalid)).value("ok", true));
+    assert(!engine.upload_audio_file(path_to_utf8(temp.path / "missing.wav")).value("ok", true));
+    assert(engine.get_library_json("")["uploads"].empty());
+
+    const auto wav = temp.path / u8"Artist - \u0BAA\u0BBE\u0B9F\u0BB2\u0BCD.wav";
+    {
+        // One second of 48 kHz mono, 16-bit PCM.
+        const char header[] = "RIFF\x24\x77\x01\0WAVEfmt \x10\0\0\0\x01\0\x01\0"
+                              "\x80\xbb\0\0\0\x77\x01\0\x02\0\x10\0data\0\x77\x01\0";
+        std::ofstream out(wav, std::ios::binary);
+        out.write(header, sizeof(header) - 1);
+        out << std::string(96000, '\0');
+    }
+    assert(engine.upload_audio_file(path_to_utf8(wav)).value("ok", false));
+    const auto library = engine.get_library_json("");
+    const auto& uploads = library["uploads"];
+    assert(uploads.size() == 1);
+    assert(uploads[0]["title"] == path_to_utf8(wav.stem()).substr(9));
+    assert(uploads[0]["artist"] == "Artist");
+    assert(uploads[0]["duration_ms"] == 1000);
+
     std::cout << "test_engine_state_and_lifecycle passed\n";
 }
 } // namespace

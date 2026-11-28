@@ -1,6 +1,7 @@
 #include "engine.hpp"
 #include "server.hpp"
 #include "storage.hpp"
+#include "utf8_path.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -31,19 +32,11 @@ std::wstring find_edge_exe() {
     return {};
 }
 
-std::wstring utf8_to_wide(const std::string& s) {
-    if (s.empty()) return {};
-    int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(len, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), len);
-    return w;
-}
-
 HANDLE launch_edge(const std::wstring& url) {
     const std::wstring edge = find_edge_exe();
     if (edge.empty()) return nullptr;
 
-    const std::wstring profile = utf8_to_wide(songsync::app_cache_dir()) + L"\\ui-profile";
+    const auto profile = (songsync::path_from_utf8(songsync::app_cache_dir()) / "ui-profile").wstring();
     std::wstring cmd = L"\"" + edge + L"\" --app=" + url +
                        L" --user-data-dir=\"" + profile + L"\" --window-size=1180,780";
     STARTUPINFOW startup{};
@@ -85,7 +78,6 @@ int run_app() {
         if (connected && WaitForSingleObject(app_process, 0) == WAIT_TIMEOUT) {
             WaitForSingleObject(app_process, INFINITE);
             CloseHandle(app_process);
-            engine.stop_session("App closed");
             server.stop();
             return 0;
         }
@@ -96,12 +88,10 @@ int run_app() {
         const auto result = reinterpret_cast<INT_PTR>(
             ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
         if (result <= 32) {
-            engine.stop_session("App closed");
             server.stop();
             return launch_error(L"Song Sync could not open a browser. Set a default browser in Windows and try again.");
         }
         if (!wait_for_ui(server)) {
-            engine.stop_session("App closed");
             server.stop();
             return launch_error(L"The browser did not connect to Song Sync. Close its window and try again.");
         }
@@ -110,7 +100,6 @@ int run_app() {
     while (server.has_recent_heartbeat()) {
         std::this_thread::sleep_for(500ms);
     }
-    engine.stop_session("App closed");
     server.stop();
     return 0;
 }

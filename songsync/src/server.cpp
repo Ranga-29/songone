@@ -90,9 +90,9 @@ void send_http(SOCKET s, const std::string& status, const std::string& content_t
     }
 }
 
-void send_json(SOCKET s, const nlohmann::json& j) {
-    std::string body = j.dump();
-    send_http(s, "200 OK", "application/json; charset=utf-8", body.data(), body.size());
+void send_json(SOCKET s, const nlohmann::json& j, const std::string& status = "200 OK") {
+    std::string body = j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+    send_http(s, status, "application/json; charset=utf-8", body.data(), body.size());
 }
 
 struct SocketGuard {
@@ -147,6 +147,7 @@ void LocalServer::stop() {
     running_ = false;
     closesocket(static_cast<SOCKET>(listen_sock_));
     if (accept_thread_.joinable()) accept_thread_.join();
+    client_tasks_.clear();
     listen_sock_ = ~uintptr_t(0);
     WSACleanup();
 }
@@ -166,13 +167,20 @@ void LocalServer::accept_loop() {
     while (running_) {
         SOCKET cs = accept(ls, nullptr, nullptr);
         if (cs == INVALID_SOCKET) break;
-        std::thread(&LocalServer::handle_client, this, static_cast<uintptr_t>(cs)).detach();
+        std::erase_if(client_tasks_, [](const std::future<void>& task) {
+            return task.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+        });
+        client_tasks_.push_back(std::async(std::launch::async, &LocalServer::handle_client,
+                                          this, static_cast<uintptr_t>(cs)));
     }
 }
 
 void LocalServer::handle_client(uintptr_t client_sock) {
     SOCKET s = static_cast<SOCKET>(client_sock);
     SocketGuard guard{s};
+    const DWORD timeout_ms = 5000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
 
     std::string req;
     char buf[4096];
@@ -198,19 +206,22 @@ void LocalServer::handle_client(uintptr_t client_sock) {
                 }
             }
         }
-        if (hdr_end != std::string::npos && req.size() >= hdr_end + 4 + content_len) break;
+        if (hdr_end != std::string::npos && content_len <= req.size() - (hdr_end + 4)) break;
         if (req.size() > 1024 * 1024) break;
     }
 
     if (req.empty()) return;
 
-    last_heartbeat_ms_ = now_ms();
+    if (hdr_end == std::string::npos || content_len > req.size() - (hdr_end + 4)) {
+        send_json(s, {{"error", "Incomplete request"}}, "400 Bad Request");
+        return;
+    }
 
     auto sp1 = req.find(' ');
     auto sp2 = sp1 == std::string::npos ? std::string::npos : req.find(' ', sp1 + 1);
     std::string method = sp1 == std::string::npos ? "GET" : req.substr(0, sp1);
     std::string target = (sp1 != std::string::npos && sp2 != std::string::npos) ? req.substr(sp1 + 1, sp2 - sp1 - 1) : "/";
-    std::string body = (hdr_end != std::string::npos && req.size() >= hdr_end + 4) ? req.substr(hdr_end + 4) : "";
+    std::string body = req.substr(hdr_end + 4, content_len);
 
     std::string path = target;
     std::string query_str;
@@ -238,8 +249,11 @@ void LocalServer::handle_client(uintptr_t client_sock) {
             send_http(s, "200 OK", "text/css; charset=utf-8", reinterpret_cast<const char*>(UI_STYLES_CSS), UI_STYLES_CSS_LEN);
         } else if (method == "GET" && path == "/app.js") {
             send_http(s, "200 OK", "application/javascript; charset=utf-8", reinterpret_cast<const char*>(UI_APP_JS), UI_APP_JS_LEN);
+        } else if (method == "GET" && path == "/favicon.ico") {
+            send_http(s, "200 OK", "image/x-icon", reinterpret_cast<const char*>(UI_ICON_ICO), UI_ICON_ICO_LEN);
         } else if (method == "GET" && path == "/api/state") {
             send_json(s, engine_.get_state_json());
+            last_heartbeat_ms_ = now_ms();
         } else if (method == "GET" && path == "/api/library") {
             std::string q = get_query_param(query_str, "q");
             send_json(s, engine_.get_library_json(q));
@@ -281,8 +295,11 @@ void LocalServer::handle_client(uintptr_t client_sock) {
             send_json(s, {{"ok", true}});
         } else if (method == "POST" && path == "/api/play/upload") {
             auto j = parse_body();
-            engine_.start_uploaded_song(j.value("id", ""));
-            send_json(s, {{"ok", true}});
+            if (engine_.start_uploaded_song(j.value("id", ""))) {
+                send_json(s, {{"ok", true}});
+            } else {
+                send_json(s, {{"ok", false}, {"error", "Audio file is no longer in the library"}}, "404 Not Found");
+            }
         } else if (method == "POST" && path == "/api/play/search") {
             auto j = parse_body();
             OnlineTrack tr;
@@ -322,8 +339,8 @@ void LocalServer::handle_client(uintptr_t client_sock) {
         } else {
             send_http(s, "404 Not Found", "text/plain", "Not Found", 9);
         }
-    } catch (const std::exception& e) {
-        send_http(s, "500 Internal Server Error", "application/json", "{\"error\":\"internal error\"}", 26);
+    } catch (const std::exception&) {
+        send_json(s, {{"error", "Internal error"}}, "500 Internal Server Error");
     }
 }
 

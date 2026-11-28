@@ -1,4 +1,5 @@
 #include "storage.hpp"
+#include "utf8_path.hpp"
 #include <nlohmann/json.hpp>
 
 #ifndef NOMINMAX
@@ -8,11 +9,13 @@
 #include <shlobj.h>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <random>
 #include <sstream>
+#include <stdexcept>
 
 namespace fs = std::filesystem;
 
@@ -31,7 +34,7 @@ std::string sanitize_tab(std::string s) {
 }
 
 std::string random_hex_id(const std::string& prefix) {
-    static std::mt19937_64 rng{std::random_device{}()};
+    thread_local std::mt19937_64 rng{std::random_device{}()};
     char buf[32];
     std::snprintf(buf, sizeof(buf), "%s%012llx", prefix.c_str(),
                   static_cast<unsigned long long>(rng() & 0xFFFFFFFFFFFFULL));
@@ -57,45 +60,40 @@ std::vector<std::string> split_tabs(const std::string& line) {
     }
     return parts;
 }
+
+template <typename Number>
+bool read_number(const std::string& text, Number& value) {
+    const char* end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, value);
+    return result.ec == std::errc{} && result.ptr == end;
+}
+
+fs::path known_folder(REFKNOWNFOLDERID id, const fs::path& fallback) {
+    PWSTR value = nullptr;
+    if (FAILED(SHGetKnownFolderPath(id, 0, nullptr, &value)) || !value) return fallback;
+    fs::path path(value);
+    CoTaskMemFree(value);
+    return path;
+}
 } // namespace
 
 std::string app_data_dir() {
-    PWSTR p = nullptr;
-    std::string out = "song-sync-data";
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &p)) && p) {
-        int len = WideCharToMultiByte(CP_UTF8, 0, p, -1, nullptr, 0, nullptr, nullptr);
-        if (len > 1) {
-            out.resize(len - 1);
-            WideCharToMultiByte(CP_UTF8, 0, p, -1, out.data(), len, nullptr, nullptr);
-        }
-        CoTaskMemFree(p);
-    }
-    fs::path dir = fs::path(out) / "song-sync";
+    fs::path dir = known_folder(FOLDERID_RoamingAppData, "song-sync-data") / "song-sync";
     std::error_code ec;
     fs::create_directories(dir, ec);
-    return dir.string();
+    return path_to_utf8(dir);
 }
 
 std::string app_cache_dir() {
-    PWSTR p = nullptr;
-    std::string out = "song-sync-cache";
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &p)) && p) {
-        int len = WideCharToMultiByte(CP_UTF8, 0, p, -1, nullptr, 0, nullptr, nullptr);
-        if (len > 1) {
-            out.resize(len - 1);
-            WideCharToMultiByte(CP_UTF8, 0, p, -1, out.data(), len, nullptr, nullptr);
-        }
-        CoTaskMemFree(p);
-    }
-    fs::path dir = fs::path(out) / "song-sync" / "cache";
+    fs::path dir = known_folder(FOLDERID_LocalAppData, "song-sync-cache") / "song-sync" / "cache";
     std::error_code ec;
     fs::create_directories(dir, ec);
-    return dir.string();
+    return path_to_utf8(dir);
 }
 
 AppSettings AppSettings::load(const std::string& path) {
     AppSettings s;
-    std::ifstream in(path);
+    std::ifstream in(path_from_utf8(path));
     if (!in) return s;
     try {
         nlohmann::json j;
@@ -118,7 +116,7 @@ AppSettings AppSettings::load(const std::string& path) {
 
 void AppSettings::save(const std::string& path) const {
     std::error_code ec;
-    fs::create_directories(fs::path(path).parent_path(), ec);
+    fs::create_directories(path_from_utf8(path).parent_path(), ec);
     nlohmann::json j = {
         {"fast_mode", fast_mode},
         {"clean_mode", clean_mode},
@@ -133,24 +131,28 @@ void AppSettings::save(const std::string& path) const {
         {"input_device_id", input_device_id},
         {"output_device_id", output_device_id}
     };
-    std::ofstream out(path, std::ios::trunc);
+    std::ofstream out(path_from_utf8(path), std::ios::trunc);
     out << j.dump(2);
 }
 
 UploadLibrary::UploadLibrary(std::string dir) : dir_(std::move(dir)) {
     std::error_code ec;
-    fs::create_directories(dir_, ec);
+    fs::create_directories(path_from_utf8(dir_), ec);
 }
 
-std::string UploadLibrary::db_path() const { return (fs::path(dir_) / "uploads.db").string(); }
+std::string UploadLibrary::db_path() const { return path_to_utf8(path_from_utf8(dir_) / "uploads.db"); }
 std::string UploadLibrary::song_file_path(const std::string& song_id) const {
-    return (fs::path(dir_) / (song_id + ".audio")).string();
+    return path_to_utf8(path_from_utf8(dir_) / (song_id + ".audio"));
 }
 
 UploadLibrary::Data UploadLibrary::load() const {
     std::lock_guard<std::mutex> lock(mu_);
+    return load_locked();
+}
+
+UploadLibrary::Data UploadLibrary::load_locked() const {
     Data d;
-    std::ifstream in(db_path());
+    std::ifstream in(path_from_utf8(db_path()));
     if (!in) return d;
     std::string line;
     if (!std::getline(in, line)) return d;
@@ -161,11 +163,13 @@ UploadLibrary::Data UploadLibrary::load() const {
         if (p[0] == "S" && p.size() >= 9) {
             UploadedSong s;
             s.id = p[1]; s.title = p[2]; s.artist = p[3]; s.album = p[4]; s.file_name = p[5];
-            s.size_bytes = std::stoll(p[6]); s.duration_ms = std::stoi(p[7]); s.added_at_ms = std::stoll(p[8]);
+            if (!read_number(p[6], s.size_bytes) || !read_number(p[7], s.duration_ms) ||
+                !read_number(p[8], s.added_at_ms)) continue;
             d.songs.push_back(std::move(s));
         } else if (p[0] == "P" && p.size() >= 5) {
             Playlist pl;
-            pl.id = p[1]; pl.name = p[2]; pl.created_at_ms = std::stoll(p[3]);
+            pl.id = p[1]; pl.name = p[2];
+            if (!read_number(p[3], pl.created_at_ms)) continue;
             std::istringstream iss(p[4]);
             std::string sid;
             while (std::getline(iss, sid, ',')) {
@@ -178,9 +182,11 @@ UploadLibrary::Data UploadLibrary::load() const {
 }
 
 void UploadLibrary::save_locked(const Data& data) const {
-    std::error_code ec;
-    fs::create_directories(dir_, ec);
-    std::ofstream out(db_path(), std::ios::trunc);
+    const auto path = path_from_utf8(db_path());
+    auto temp = path;
+    temp += L".tmp";
+    fs::create_directories(path.parent_path());
+    std::ofstream out(temp, std::ios::trunc);
     out << "UPLOADS1\n";
     for (const auto& s : data.songs) {
         out << "S\t" << sanitize_tab(s.id) << "\t" << sanitize_tab(s.title) << "\t"
@@ -196,47 +202,64 @@ void UploadLibrary::save_locked(const Data& data) const {
         }
         out << "\n";
     }
+    out.close();
+    std::error_code error;
+    if (out) fs::rename(temp, path, error);
+    else error = std::make_error_code(std::errc::io_error);
+    if (error) {
+        std::error_code ec;
+        fs::remove(temp, ec);
+        throw fs::filesystem_error("Could not save the audio library", path, error);
+    }
 }
 
 UploadLibrary::Data UploadLibrary::add_upload_from_file(const std::string& src_path, const std::string& title,
                                                        const std::string& artist, const std::string& album, int duration_ms) {
-    Data cur = load();
     std::lock_guard<std::mutex> lock(mu_);
+    Data cur = load_locked();
+    const auto source = path_from_utf8(src_path);
     std::string id = random_hex_id("up_");
-    std::string dest = song_file_path(id);
-    std::error_code ec;
-    fs::copy_file(src_path, dest, fs::copy_options::overwrite_existing, ec);
+    const auto dest = path_from_utf8(song_file_path(id));
     UploadedSong s;
     s.id = id;
-    s.file_name = fs::path(src_path).filename().string();
-    s.title = title.empty() ? fs::path(src_path).stem().string() : title;
+    s.file_name = path_to_utf8(source.filename());
+    s.title = title.empty() ? path_to_utf8(source.stem()) : title;
     s.artist = artist;
     s.album = album;
-    s.size_bytes = fs::exists(dest, ec) ? static_cast<int64_t>(fs::file_size(dest, ec)) : 0;
+    s.size_bytes = static_cast<int64_t>(fs::file_size(source));
     s.duration_ms = duration_ms;
     s.added_at_ms = now_unix_ms();
     cur.songs.insert(cur.songs.begin(), std::move(s));
-    save_locked(cur);
+    fs::copy_file(source, dest);
+    try {
+        save_locked(cur);
+    } catch (...) {
+        std::error_code ec;
+        fs::remove(dest, ec);
+        throw;
+    }
     return cur;
 }
 
 UploadLibrary::Data UploadLibrary::remove_upload(const std::string& song_id) {
-    Data cur = load();
     std::lock_guard<std::mutex> lock(mu_);
-    cur.songs.erase(std::remove_if(cur.songs.begin(), cur.songs.end(),
-        [&](const UploadedSong& s) { return s.id == song_id; }), cur.songs.end());
+    Data cur = load_locked();
+    const auto first_removed = std::remove_if(cur.songs.begin(), cur.songs.end(),
+        [&](const UploadedSong& s) { return s.id == song_id; });
+    if (first_removed == cur.songs.end()) return cur;
+    cur.songs.erase(first_removed, cur.songs.end());
     for (auto& pl : cur.playlists) {
         pl.song_ids.erase(std::remove(pl.song_ids.begin(), pl.song_ids.end(), song_id), pl.song_ids.end());
     }
-    std::error_code ec;
-    fs::remove(song_file_path(song_id), ec);
     save_locked(cur);
+    std::error_code ec;
+    fs::remove(path_from_utf8(song_file_path(song_id)), ec);
     return cur;
 }
 
 Playlist UploadLibrary::create_playlist(const std::string& name) {
-    Data cur = load();
     std::lock_guard<std::mutex> lock(mu_);
+    Data cur = load_locked();
     Playlist pl;
     pl.id = random_hex_id("pl_");
     pl.name = name;
@@ -247,8 +270,12 @@ Playlist UploadLibrary::create_playlist(const std::string& name) {
 }
 
 UploadLibrary::Data UploadLibrary::add_song_to_playlist(const std::string& playlist_id, const std::string& song_id) {
-    Data cur = load();
     std::lock_guard<std::mutex> lock(mu_);
+    Data cur = load_locked();
+    if (std::none_of(cur.songs.begin(), cur.songs.end(),
+                     [&](const UploadedSong& song) { return song.id == song_id; })) {
+        throw std::runtime_error("Audio file is no longer in the library");
+    }
     for (auto& pl : cur.playlists) {
         if (pl.id == playlist_id && std::find(pl.song_ids.begin(), pl.song_ids.end(), song_id) == pl.song_ids.end()) {
             pl.song_ids.push_back(song_id);
@@ -259,8 +286,8 @@ UploadLibrary::Data UploadLibrary::add_song_to_playlist(const std::string& playl
 }
 
 UploadLibrary::Data UploadLibrary::remove_song_from_playlist(const std::string& playlist_id, const std::string& song_id) {
-    Data cur = load();
     std::lock_guard<std::mutex> lock(mu_);
+    Data cur = load_locked();
     for (auto& pl : cur.playlists) {
         if (pl.id == playlist_id) {
             pl.song_ids.erase(std::remove(pl.song_ids.begin(), pl.song_ids.end(), song_id), pl.song_ids.end());
@@ -271,8 +298,8 @@ UploadLibrary::Data UploadLibrary::remove_song_from_playlist(const std::string& 
 }
 
 UploadLibrary::Data UploadLibrary::delete_playlist(const std::string& playlist_id) {
-    Data cur = load();
     std::lock_guard<std::mutex> lock(mu_);
+    Data cur = load_locked();
     cur.playlists.erase(std::remove_if(cur.playlists.begin(), cur.playlists.end(),
         [&](const Playlist& pl) { return pl.id == playlist_id; }), cur.playlists.end());
     save_locked(cur);
@@ -284,7 +311,7 @@ HistoryStore::HistoryStore(std::string path) : path_(std::move(path)) {}
 std::vector<HistoryEntry> HistoryStore::load() const {
     std::lock_guard<std::mutex> lock(mu_);
     std::vector<HistoryEntry> out;
-    std::ifstream in(path_);
+    std::ifstream in(path_from_utf8(path_));
     std::string line;
     while (std::getline(in, line)) {
         if (line.empty()) continue;
@@ -309,7 +336,7 @@ std::vector<HistoryEntry> HistoryStore::load() const {
 void HistoryStore::append(const HistoryEntry& entry) {
     std::lock_guard<std::mutex> lock(mu_);
     std::error_code ec;
-    fs::create_directories(fs::path(path_).parent_path(), ec);
+    fs::create_directories(path_from_utf8(path_).parent_path(), ec);
     nlohmann::json j = {
         {"timestamp_ms", entry.timestamp_ms},
         {"type", entry.type},
@@ -320,24 +347,24 @@ void HistoryStore::append(const HistoryEntry& entry) {
         {"source", entry.source},
         {"outcome", entry.outcome}
     };
-    std::ofstream out(path_, std::ios::app);
-    out << j.dump() << "\n";
+    std::ofstream out(path_from_utf8(path_), std::ios::app);
+    out << j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << "\n";
 }
 
 void HistoryStore::clear() {
     std::lock_guard<std::mutex> lock(mu_);
     std::error_code ec;
-    fs::remove(path_, ec);
+    fs::remove(path_from_utf8(path_), ec);
 }
 
 RecentAudioCache::RecentAudioCache(std::string dir) : dir_(std::move(dir)) {
     std::error_code ec;
-    fs::create_directories(dir_, ec);
+    fs::create_directories(path_from_utf8(dir_), ec);
 }
 
 std::vector<RecentAudioCache::Entry> RecentAudioCache::load_locked() const {
     std::vector<Entry> out;
-    std::ifstream in(fs::path(dir_) / "index.db");
+    std::ifstream in(path_from_utf8(dir_) / "index.db");
     if (!in) return out;
     std::string line;
     if (!std::getline(in, line)) return out;
@@ -348,11 +375,12 @@ std::vector<RecentAudioCache::Entry> RecentAudioCache::load_locked() const {
             Entry e;
             e.id = p[1]; e.key = p[2]; e.title = p[3]; e.artist = p[4];
             e.clean = p[5] == "1"; e.video_url = p[6];
-            e.has_intro_shift = p[7] == "1"; e.intro_shift_ms = std::stoi(p[8]);
-            e.file_path = (fs::path(dir_) / p[9]).string();
-            e.last_used_ms = std::stoll(p[10]);
+            e.has_intro_shift = p[7] == "1";
+            if (!read_number(p[8], e.intro_shift_ms) || !read_number(p[10], e.last_used_ms)) continue;
+            const auto file = path_from_utf8(dir_) / path_from_utf8(p[9]);
+            e.file_path = path_to_utf8(file);
             std::error_code ec;
-            if (fs::exists(e.file_path, ec) && fs::file_size(e.file_path, ec) > 0) {
+            if (fs::file_size(file, ec) > 0 && !ec) {
                 out.push_back(std::move(e));
             }
         }
@@ -363,11 +391,12 @@ std::vector<RecentAudioCache::Entry> RecentAudioCache::load_locked() const {
 
 void RecentAudioCache::save_locked(const std::vector<Entry>& entries) const {
     std::error_code ec;
-    fs::create_directories(dir_, ec);
-    std::ofstream out(fs::path(dir_) / "index.db", std::ios::trunc);
+    const auto dir = path_from_utf8(dir_);
+    fs::create_directories(dir, ec);
+    std::ofstream out(dir / "index.db", std::ios::trunc);
     out << "CACHE1\n";
     for (const auto& e : entries) {
-        std::string fname = fs::path(e.file_path).filename().string();
+        std::string fname = path_to_utf8(path_from_utf8(e.file_path).filename());
         out << "ENTRY\t" << sanitize_tab(e.id) << "\t" << sanitize_tab(e.key) << "\t"
             << sanitize_tab(e.title) << "\t" << sanitize_tab(e.artist) << "\t"
             << (e.clean ? "1" : "0") << "\t" << sanitize_tab(e.video_url) << "\t"
@@ -398,7 +427,8 @@ void RecentAudioCache::put(const std::string& key, const std::string& title, con
                            const std::string& video_url, bool has_intro_shift, int intro_shift_ms, const std::string& src_audio_path) {
     std::lock_guard<std::mutex> lock(mu_);
     std::error_code ec;
-    if (!fs::exists(src_audio_path, ec) || fs::file_size(src_audio_path, ec) == 0) return;
+    const auto src = path_from_utf8(src_audio_path);
+    if (fs::file_size(src, ec) == 0 || ec) return;
     auto entries = load_locked();
     std::string lt = to_lower_str(title), la = to_lower_str(artist);
     entries.erase(std::remove_if(entries.begin(), entries.end(), [&](const Entry& e) {
@@ -411,12 +441,12 @@ void RecentAudioCache::put(const std::string& key, const std::string& title, con
     e.id = random_hex_id("");
     e.key = key; e.title = title; e.artist = artist; e.clean = clean;
     e.video_url = video_url; e.has_intro_shift = has_intro_shift; e.intro_shift_ms = intro_shift_ms;
-    e.file_path = (fs::path(dir_) / ("cache-" + e.id + ".audio")).string();
+    e.file_path = path_to_utf8(path_from_utf8(dir_) / ("cache-" + e.id + ".audio"));
     e.last_used_ms = now_unix_ms();
-    fs::copy_file(src_audio_path, e.file_path, fs::copy_options::overwrite_existing, ec);
+    if (!fs::copy_file(src, path_from_utf8(e.file_path), ec)) return;
     entries.insert(entries.begin(), std::move(e));
     while (static_cast<int>(entries.size()) > MAX_ENTRIES) {
-        fs::remove(entries.back().file_path, ec);
+        fs::remove(path_from_utf8(entries.back().file_path), ec);
         entries.pop_back();
     }
     save_locked(entries);
@@ -425,7 +455,7 @@ void RecentAudioCache::put(const std::string& key, const std::string& title, con
 void RecentAudioCache::clear() {
     std::lock_guard<std::mutex> lock(mu_);
     std::error_code ec;
-    for (const auto& p : fs::directory_iterator(dir_, ec)) {
+    for (const auto& p : fs::directory_iterator(path_from_utf8(dir_), ec)) {
         fs::remove(p.path(), ec);
     }
 }
@@ -440,8 +470,9 @@ SyncLog::SyncLog(std::string path) : path_(std::move(path)) {}
 void SyncLog::mark(const std::string& json_line) {
     std::lock_guard<std::mutex> lock(mu_);
     std::error_code ec;
-    fs::create_directories(fs::path(path_).parent_path(), ec);
-    std::ofstream out(path_, std::ios::app);
+    const auto path = path_from_utf8(path_);
+    fs::create_directories(path.parent_path(), ec);
+    std::ofstream out(path, std::ios::app);
     out << json_line << "\n";
 }
 

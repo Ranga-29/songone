@@ -1,7 +1,5 @@
 package org.songsync.mobile;
 
-import java.util.Arrays;
-
 /**
  * Built-in speaker sync helpers: chirp loopback calibration, played-audio circular buffer,
  * tight-window Wiener acoustic echo canceller, passive startup echo probe, and echo shift guard.

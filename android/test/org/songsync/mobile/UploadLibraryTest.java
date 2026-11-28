@@ -62,7 +62,27 @@ public class UploadLibraryTest {
             store.deletePlaylist(p1.id);
             loaded = store.load();
             check(loaded.playlists.isEmpty(), "Playlist delete must remove playlist");
-            System.out.println("UploadLibraryTest passed (uploads, dedup, playlists, search, prune).");
+
+            byte[] differentAudio = Files.readAllBytes(stageA.toPath());
+            differentAudio[0] ^= 1;
+            Files.write(stageA.toPath(), differentAudio);
+            UploadLibrary.UploadedSong version = store.addUpload(
+                stageA, "Midnight City.mp3", "Midnight City", "M83", "Hurry Up", 243_000);
+            check(version != null && !version.id.equals(s1.id),
+                "Distinct recordings with the same title and byte size must stay separate");
+
+            File uploadDir = store.audioFile(s1).getParentFile();
+            File blockedIndexWrite = new File(uploadDir, "uploads.db.tmp");
+            check(blockedIndexWrite.mkdir(), "Create an obstacle to writing the index");
+            check(store.addUpload(stageB, "Another Song.m4a", "", "", "", 218_000) == null,
+                "A failed index write must fail the upload");
+            check(store.removeUpload(s1.id).songs.size() == 2 && store.audioFile(s1).isFile(),
+                "A failed index write must preserve the audio and library entry");
+            check(uploadDir.listFiles((dir, name) -> name.endsWith(".audio")).length == 2,
+                "A failed upload must remove its copied audio");
+            check(new UploadLibrary(tmpRoot).load().songs.size() == 2,
+                "A failed index write must preserve the last saved index");
+            System.out.println("UploadLibraryTest passed (uploads, dedup, playlists, search, write failures).");
         } finally {
             deleteTree(tmpRoot);
         }

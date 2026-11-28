@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
-project(song-sync VERSION 0.25.0 LANGUAGES CXX)
+project(song-sync VERSION 0.26.0 LANGUAGES CXX)
+if (WIN32)
+    enable_language(RC)
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,6 +14,7 @@ file(MAKE_DIRECTORY "${GENERATED_DIR}")
 set(UI_HTML "${CMAKE_CURRENT_SOURCE_DIR}/ui/index.html")
 set(UI_CSS  "${CMAKE_CURRENT_SOURCE_DIR}/ui/styles.css")
 set(UI_JS   "${CMAKE_CURRENT_SOURCE_DIR}/ui/app.js")
+set(UI_ICON "${CMAKE_CURRENT_SOURCE_DIR}/ui/song-sync.ico")
 set(UI_BUNDLE_HPP "${GENERATED_DIR}/ui_bundle.hpp")
 
 add_custom_command(
@@ -19,9 +23,10 @@ add_custom_command(
         -DHTML_FILE=${UI_HTML}
         -DCSS_FILE=${UI_CSS}
         -DJS_FILE=${UI_JS}
+        -DICON_FILE=${UI_ICON}
         -DOUT_FILE=${UI_BUNDLE_HPP}
         -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_ui.cmake"
-    DEPENDS "${UI_HTML}" "${UI_CSS}" "${UI_JS}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_ui.cmake"
+    DEPENDS "${UI_HTML}" "${UI_CSS}" "${UI_JS}" "${UI_ICON}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_ui.cmake"
     COMMENT "Embedding desktop UI into ui_bundle.hpp"
 )
 
@@ -84,6 +89,10 @@ add_executable(song-sync WIN32
     src/server.cpp
     "${UI_BUNDLE_HPP}"
 )
+if (WIN32)
+    target_sources(song-sync PRIVATE src/song-sync.rc)
+    set_source_files_properties(src/song-sync.rc PROPERTIES OBJECT_DEPENDS "${UI_ICON}")
+endif()
 
 target_link_libraries(song-sync PRIVATE song_sync_core)
 if (MINGW)

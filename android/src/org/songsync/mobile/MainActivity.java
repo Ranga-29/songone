@@ -6,7 +6,6 @@ import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.content.res.ColorStateList;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
@@ -113,6 +112,9 @@ public final class MainActivity extends Activity {
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService logWriter = Executors.newSingleThreadExecutor();
+    private final Runnable notificationStop = () -> ui.post(() -> {
+        if (!isDestroyed() && this.session != null) finishSession("Stopped.");
+    });
     private volatile Session session;
     private volatile PcmPlayer pcmPlayer;
     private volatile int advanceMs;
@@ -130,6 +132,7 @@ public final class MainActivity extends Activity {
     private String selectedAlbum = "";
     private int selectedDurationMs;
     private File downloaded;
+    private int audioImportGeneration;
     private volatile OnlineService.Track cachedDownloadedTrack;
     private volatile File cachedDownloadedFile;
     private volatile AudioInput.Decoded cachedDecoded;
@@ -164,6 +167,7 @@ public final class MainActivity extends Activity {
     private ImageView lyricsMiniCover;
     private TextView lyricsMiniTitle;
     private TextView lyricsMiniArtist;
+    private TextView lyricsPlaybackStatus;
     private TextView position;
     private TextView remaining;
     private Button timing;
@@ -665,6 +669,12 @@ public final class MainActivity extends Activity {
             this.micAudioSource = micAudioSource;
             this.owner.set(initialOwner);
         }
+
+        void stop() {
+            active = false;
+            window.wake();
+            stopMic(mic);
+        }
     }
 
     @Override
@@ -706,9 +716,7 @@ public final class MainActivity extends Activity {
             if (!cacheRecentSongsEnabled) recentAudioCache.clear();
         });
         deviceCalibration.loadJsonString(prefs().getString("device_cal_profiles_v2", ""));
-        PlaybackKeepAliveService.setStopCallback(() -> ui.post(() -> {
-            if (!isDestroyed() && session != null) finishSession("Stopped.");
-        }));
+        PlaybackKeepAliveService.setStopCallback(notificationStop);
 
         mobile = new MobileUi(this, this::toggleSync);
         mobile.onMiniDismiss = this::dismissMiniTask;
@@ -947,6 +955,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showTrackDetails() {
+        if (isFinishing() || isDestroyed()) return;
         String artist = playerArtist.getText().toString();
         String title = playerTitle.getText().toString();
         String source = selected == null ? "No recording loaded"
@@ -964,6 +973,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showAudioOutput() {
+        if (isFinishing() || isDestroyed()) return;
         LinearLayout controls = mobile.column();
         controls.setPadding(mobile.dp(22), mobile.dp(4), mobile.dp(22), mobile.dp(12));
         mobile.append(controls, mobile.caption("Media volume", 14, Color.WHITE), 0);
@@ -996,11 +1006,16 @@ public final class MainActivity extends Activity {
     }
 
     private void showPlayerMenu(View anchor) {
+        if (isFinishing() || isDestroyed()) return;
         if (playerMenuPopup != null) {
-            playerMenuPopup.dismiss();
+            try {
+                playerMenuPopup.dismiss();
+            } catch (IllegalArgumentException ignored) {
+            }
             playerMenuPopup = null;
         }
         View target = anchor != null ? anchor : playerMore;
+        if (target == null || target.getWindowToken() == null) return;
         LinearLayout card = mobile.row();
         card.setGravity(Gravity.CENTER_VERTICAL);
         card.setPadding(mobile.dp(10), mobile.dp(10), mobile.dp(12), mobile.dp(10));
@@ -1057,7 +1072,11 @@ public final class MainActivity extends Activity {
             if (y + popH > screenH - mobile.dp(24)) {
                 y = Math.max(mobile.dp(24), loc[1] - popH - mobile.dp(6));
             }
-            popup.showAtLocation(target, Gravity.TOP | Gravity.START, x, y);
+            try {
+                popup.showAtLocation(target, Gravity.TOP | Gravity.START, x, y);
+            } catch (RuntimeException ignored) {
+                playerMenuPopup = null;
+            }
         }
     }
 
@@ -1124,6 +1143,10 @@ public final class MainActivity extends Activity {
         lyricsMoreHolder[0].setBackground(mobile.ripple(0x26ffffff, Color.TRANSPARENT, 18));
         lyricsTrackBar.addView(lyricsMoreHolder[0], new LinearLayout.LayoutParams(mobile.dp(36), mobile.dp(36)));
         mobile.append(lyricsCard, lyricsTrackBar, 0);
+
+        lyricsPlaybackStatus = mobile.caption("", 13, 0xd8ffffff);
+        lyricsPlaybackStatus.setVisibility(View.GONE);
+        mobile.append(lyricsCard, lyricsPlaybackStatus, 4);
 
         LinearLayout headerRow = mobile.row();
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -1366,7 +1389,7 @@ public final class MainActivity extends Activity {
         mobile.append(diagnostics, devPanel, 10);
         mobile.append(content, diagnostics, 8);
 
-        mobile.append(content, mobile.caption("Song Sync · v23 (" + versionName + ")", 12, MobileUi.MUTED), 14);
+        mobile.append(content, mobile.caption("Song Sync " + versionName, 12, MobileUi.MUTED), 14);
         status.addTextChangedListener(textWatcher(this::refreshUiStatus));
     }
 
@@ -1381,7 +1404,7 @@ public final class MainActivity extends Activity {
             ((android.view.ViewGroup) settingsPopupScroll.getParent()).removeView(settingsPopupScroll);
         }
         settingsDialog = new AlertDialog.Builder(this)
-            .setTitle("Settings · v23")
+            .setTitle("Settings")
             .setView(settingsPopupScroll)
             .setPositiveButton("Done", null)
             .create();
@@ -1424,6 +1447,8 @@ public final class MainActivity extends Activity {
             lyricsMiniArtist.setVisibility(artist.isEmpty() ? View.GONE : View.VISIBLE);
         }
         setTextIfChanged(identifyStatus, message);
+        setTextIfChanged(lyricsPlaybackStatus, message);
+        lyricsPlaybackStatus.setVisibility(TextUtils.equals(message, PLAYER_IDLE) ? View.GONE : View.VISIBLE);
         homeActivity.setVisibility(TextUtils.equals(message, PLAYER_IDLE)
             && onlineResult.getVisibility() != View.VISIBLE ? View.GONE : View.VISIBLE);
         homeFile.setEnabled(active == null);
@@ -1873,9 +1898,10 @@ public final class MainActivity extends Activity {
             if (!requestKey.equals(lyricsRequestKey)) return;
 
             Session active = session;
-            if (fetched != null && durationSec <= 0 && active != null && active.decoded != null
+            AudioInput.Decoded decoded = active == null ? null : active.decoded;
+            if (fetched != null && durationSec <= 0 && decoded != null
                 && !fetched.instrumental && (requestKey == null || !requestKey.contains(":studio"))) {
-                int effDurMs = active.decoded.durationMs();
+                int effDurMs = decoded.durationMs();
                 if (active.hasPreVerifiedIntroShift && Math.abs(active.preVerifiedIntroShiftMs) >= 1500) {
                     effDurMs = Math.max(0, effDurMs + active.preVerifiedIntroShiftMs);
                 }
@@ -2039,7 +2065,8 @@ public final class MainActivity extends Activity {
         if (active == null) return null;
         LyricAligner.VocalFeatures existing = active.vocalFeatures;
         if (existing != null) return existing;
-        AudioInput.Decoded dec = active.decoded != null ? active.decoded : active.preDecoded;
+        AudioInput.Decoded dec = active.decoded;
+        if (dec == null) dec = active.preDecoded;
         if (dec == null) return null;
         synchronized (active.vocalFeaturesLock) {
             if (active.vocalFeatures == null) {
@@ -2368,9 +2395,10 @@ public final class MainActivity extends Activity {
     ) {
         Session active = session;
         PcmPlayer player = pcmPlayer;
+        AudioInput.Decoded decoded = active == null ? null : active.decoded;
         int audioDurMs = (started && player != null)
             ? player.durationMs()
-            : (active != null && active.decoded != null ? active.decoded.durationMs() : selectedDurationMs);
+            : (decoded != null ? decoded.durationMs() : selectedDurationMs);
         JSONObject evt = new JSONObject();
         try {
             evt.put("event", "lyrics_loaded");
@@ -3064,7 +3092,7 @@ public final class MainActivity extends Activity {
             return;
         }
         if (request != AUDIO_PICKER) return;
-        clearDownload();
+        final int generation = ++audioImportGeneration;
         String pickedName = "Selected recording";
         try (Cursor cursor = getContentResolver().query(
             file, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
@@ -3133,17 +3161,13 @@ public final class MainActivity extends Activity {
             final File persisted = uploaded != null && uploadLibrary != null
                 ? uploadLibrary.audioFile(uploaded) : null;
             ui.post(() -> {
+                if (isDestroyed() || isFinishing()) return;
                 refreshLibraryScreen();
+                if (generation != audioImportGeneration || session != null) return;
                 if (uploaded != null && persisted != null && persisted.isFile()) {
                     loadUploadedIntoPlayer(uploaded, persisted, false);
                 } else {
-                    showRecording(file, displayName);
-                    status.setText("Play this recording nearby, then tap Listen.");
-                    progress.setProgress(0);
-                    resetDisplayedTime();
-                    listen.setEnabled(true);
-                    mobile.show(Tab.PLAYER);
-                    fetchLyricsForLocalUri(file, displayName);
+                    status.setText("Couldn’t save this recording to your Library. Try choosing it again.");
                 }
             });
         });
@@ -3178,11 +3202,12 @@ public final class MainActivity extends Activity {
 
     private void dismissMiniTask() {
         if (calibrating) return;
+        audioImportGeneration++;
         Session active = session;
         if (active != null) {
             finishSession(active.file == null ? "Online lookup cancelled." : "Stopped.");
         }
-        if (selected != null) {
+        if (selected != null || foundTrack != null) {
             clearDownload();
             selected = null;
             foundTrack = null;
@@ -3201,6 +3226,8 @@ public final class MainActivity extends Activity {
             if (retryActionButton != null) retryActionButton.setVisibility(View.GONE);
             lastDownloadRetry = null;
         }
+        resetLoadedLyrics();
+        setLyricsVisible(false);
         status.setText(PLAYER_IDLE);
     }
 
@@ -3289,6 +3316,7 @@ public final class MainActivity extends Activity {
     }
 
     private Session startOnlineTask(String message) {
+        audioImportGeneration++;
         requestNotificationPermissionIfNeeded();
         Session active = new Session(null);
         session = active;
@@ -3326,13 +3354,18 @@ public final class MainActivity extends Activity {
         onlineResult.setText("");
         onlineResult.setVisibility(View.GONE);
         openVideo.setVisibility(View.GONE);
+        resetLoadedLyrics();
+        if (lyricsVisible) renderLyricsNow();
+        startOnlineLookup(preRecognized == null, statusMessage, preRecognized, preClipStartNs);
+    }
+
+    private void resetLoadedLyrics() {
         lyricsRequestKey = "";
         lyricsRequestDurationSec = -1;
         activeLyrics = null;
         rawFetchedLyrics = null;
+        activeLyricsTranslation = null;
         lyricsStatusText = "";
-        if (lyricsVisible) renderLyricsNow();
-        startOnlineLookup(preRecognized == null, statusMessage, preRecognized, preClipStartNs);
     }
 
     private void startOnlineLookup(boolean waitForAudibleFirst, String initialMessage) {
@@ -3444,25 +3477,19 @@ public final class MainActivity extends Activity {
                                 }
                             }
                         }
-                    } catch (IOException error) {
-                        preRef.micError = error;
-                        captureError.compareAndSet(null, error);
+                    } catch (IOException | RuntimeException error) {
+                        IOException micError = error instanceof IOException
+                            ? (IOException) error : new IOException("Microphone recording stopped.", error);
+                        preRef.micError = micError;
+                        captureError.compareAndSet(null, micError);
                         synchronized (lookupLock) {
                             lookupDone[0] = true;
                             lookupLock.notifyAll();
                         }
                     } finally {
                         preRef.active = false;
-                        Session owner = preRef.owner.get();
-                        if (owner != null && session == owner) {
-                            owner.captureActive = false;
-                        }
                         preRef.window.wake();
-                        synchronized (preRef.handoffLock) {
-                            if (!preRef.handedOff) {
-                                closeMic(openedMic);
-                            }
-                        }
+                        closeMic(openedMic);
                     }
                 }, "song-sync lookup mic");
                 pre.thread.start();
@@ -3760,14 +3787,7 @@ public final class MainActivity extends Activity {
                     RecentAudioCache.Entry diskHit = findCachedSong(discovered);
                     if (diskHit != null) {
                         cachedFile = diskHit.file;
-                        cachedDownloadedFile = diskHit.file;
-                        cachedDownloadedTrack = discovered;
-                        cachedCleanMode = diskHit.clean;
-                        cachedDecoded = null;
-                        cachedMatcher = null;
-                        cachedHqVideoUrl = diskHit.videoUrl;
-                        cachedHasIntroShift = diskHit.hasIntroShift;
-                        cachedIntroShiftMs = diskHit.introShiftMs;
+                        adoptCachedAudio(diskHit, discovered);
                         sameCached = true;
                     }
                 }
@@ -3813,11 +3833,7 @@ public final class MainActivity extends Activity {
                         PreCapture handed = active.preCapture;
                         active.preCapture = null;
                         if (session != active) {
-                            if (handed != null && handed.handedOff) {
-                                handed.active = false;
-                                handed.window.wake();
-                                closeMic(handed.mic);
-                            }
+                            if (handed != null) handed.stop();
                             return;
                         }
                         downloaded = resolvedCachedFile;
@@ -4015,21 +4031,8 @@ public final class MainActivity extends Activity {
                     boolean keepForSession;
                     synchronized (pre.handoffLock) {
                         keepForSession = pre.handedOff || pre.owner.get() != active;
-                        if (!keepForSession) {
-                            pre.active = false;
-                        }
                     }
-                    if (!keepForSession) {
-                        pre.window.wake();
-                        if (pre.thread != null) {
-                            try {
-                                pre.thread.join(500);
-                            } catch (InterruptedException ignored) {
-                                Thread.currentThread().interrupt();
-                            }
-                        }
-                        closeMic(pre.mic);
-                    }
+                    if (!keepForSession) pre.stop();
                 }
             }
         }, "song-sync online lookup").start();
@@ -4242,6 +4245,7 @@ public final class MainActivity extends Activity {
             requestMicPermission();
             return;
         }
+        if (session != null) finishSession("Switching song…");
         OnlineService.Track cachedTrack = cachedDownloadedTrack;
         File cachedFile = cachedDownloadedFile;
         boolean sameCached = cacheRecentSongsEnabled && cachedTrack != null && picked.sameSong(cachedTrack)
@@ -4251,18 +4255,10 @@ public final class MainActivity extends Activity {
             RecentAudioCache.Entry diskHit = findCachedSong(picked);
             if (diskHit != null) {
                 cachedFile = diskHit.file;
-                cachedDownloadedFile = diskHit.file;
-                cachedDownloadedTrack = picked;
-                cachedCleanMode = diskHit.clean;
-                cachedDecoded = null;
-                cachedMatcher = null;
-                cachedHqVideoUrl = diskHit.videoUrl;
-                cachedHasIntroShift = diskHit.hasIntroShift;
-                cachedIntroShiftMs = diskHit.introShiftMs;
+                adoptCachedAudio(diskHit, picked);
                 sameCached = true;
             }
         }
-        if (session != null) finishSession("Switching song…");
         showTrack(picked);
         showTrackLabel(picked.displayName());
         foundTrack = picked;
@@ -4373,18 +4369,7 @@ public final class MainActivity extends Activity {
                 active.preCapture = null;
                 if (session != active) {
                     completed.delete();
-                    if (handed != null && handed.handedOff) {
-                        handed.active = false;
-                        handed.window.wake();
-                        if (handed.thread != null) {
-                            try {
-                                handed.thread.join(500);
-                            } catch (InterruptedException ignored) {
-                                Thread.currentThread().interrupt();
-                            }
-                        }
-                        closeMic(handed.mic);
-                    }
+                    if (handed != null) handed.stop();
                     return;
                 }
                 double hintOffset = active.shazamOffsetSec;
@@ -4476,6 +4461,20 @@ public final class MainActivity extends Activity {
         return recentAudioCache.find(track.key, track.title, track.artist, cleanModeEnabled);
     }
 
+    private void adoptCachedAudio(RecentAudioCache.Entry entry, OnlineService.Track track) {
+        cachedDecoded = null;
+        cachedMatcher = null;
+        cachedHqDecoded = null;
+        cachedHqShiftSamples6k = 0;
+        cachedHqUpgraded = false;
+        cachedHqVideoUrl = entry.videoUrl;
+        cachedHasIntroShift = entry.hasIntroShift;
+        cachedIntroShiftMs = entry.introShiftMs;
+        cachedCleanMode = entry.clean;
+        cachedDownloadedTrack = track;
+        cachedDownloadedFile = entry.file;
+    }
+
     private void clearDownload() {
         if (downloaded != null && (recentAudioCache == null || !recentAudioCache.ownsFile(downloaded))) {
             downloaded.delete();
@@ -4494,7 +4493,7 @@ public final class MainActivity extends Activity {
     }
 
     private void startSession() {
-        if (session != null) return;
+        if (session != null || selected == null) return;
         if (selected != null && "file".equalsIgnoreCase(selected.getScheme())) {
             String path = selected.getPath();
             if (path == null || !new File(path).isFile() || new File(path).length() <= 0L) {
@@ -4512,6 +4511,7 @@ public final class MainActivity extends Activity {
                 return;
             }
         }
+        audioImportGeneration++;
         restoreSelectedRecording();
         Session active = new Session(selected, downloaded != null);
         active.fastMode = fastModeEnabled;
@@ -4626,18 +4626,21 @@ public final class MainActivity extends Activity {
                 int shiftSamples6k = lagSamples[0];
                 int fastRate = fastDecoded.sampleRate;
                 int hqRate = hqDecoded.sampleRate;
-                player.upgradeAudio(hqDecoded, shiftSamples6k);
-                active.hqUpgraded = true;
-                if (active.file != null && cachedDownloadedFile != null
-                    && active.file.equals(Uri.fromFile(cachedDownloadedFile))) {
-                    cachedHqDecoded = hqDecoded;
-                    cachedHqShiftSamples6k = shiftSamples6k;
-                    cachedHqUpgraded = true;
-                }
-                devLog("hq_upgraded",
-                    String.format(Locale.ROOT, "%dHz->%dHz shift6k=%d corr=%.3f",
-                        fastRate, hqRate, shiftSamples6k, hqCorr),
-                    active, System.nanoTime(), null, hqCorr, 0L);
+                update(active, () -> {
+                    if (pcmPlayer != player || !active.captureActive) return;
+                    player.upgradeAudio(hqDecoded, shiftSamples6k);
+                    active.hqUpgraded = true;
+                    File cachedFile = cachedDownloadedFile;
+                    if (cachedFile != null && active.file.equals(Uri.fromFile(cachedFile))) {
+                        cachedHqDecoded = hqDecoded;
+                        cachedHqShiftSamples6k = shiftSamples6k;
+                        cachedHqUpgraded = true;
+                    }
+                    devLog("hq_upgraded",
+                        String.format(Locale.ROOT, "%dHz->%dHz shift6k=%d corr=%.3f",
+                            fastRate, hqRate, shiftSamples6k, hqCorr),
+                        active, System.nanoTime(), null, hqCorr, 0L);
+                });
             } catch (IOException | RuntimeException ignored) {
                 // Keep playing the initial stream smoothly if HQ upgrade fails.
             } finally {
@@ -4815,6 +4818,7 @@ public final class MainActivity extends Activity {
 
     private void startSpeakerCalibration() {
         if (session != null) return;
+        audioImportGeneration++;
         Session active = new Session(null);
         calibrating = true;
         session = active;
@@ -5071,11 +5075,11 @@ public final class MainActivity extends Activity {
     }
 
     private void capture(Session active, PreCapture handed) {
-        AudioRecord mic = handed != null ? handed.mic : null;
-        active.activeMic = mic;
+        AudioRecord mic = null;
         Thread prepareThread = null;
         Thread matcherThread = null;
         try {
+            if (session != active || !active.captureActive) return;
             AtomicReference<Matcher> preparedMatcher = new AtomicReference<>();
             AtomicReference<Throwable> prepareError = new AtomicReference<>();
             CountDownLatch prepared = new CountDownLatch(1);
@@ -5084,11 +5088,13 @@ public final class MainActivity extends Activity {
                     AudioInput.Decoded decoded = null;
                     Matcher built = null;
                     File cachedFile = cachedDownloadedFile;
+                    AudioInput.Decoded reusableAudio = cachedDecoded;
+                    Matcher reusableMatcher = cachedMatcher;
                     if (cachedFile != null && active.file != null
                         && active.file.equals(Uri.fromFile(cachedFile))
-                        && cachedDecoded != null && cachedMatcher != null) {
-                        decoded = cachedDecoded;
-                        built = cachedMatcher;
+                        && reusableAudio != null && reusableMatcher != null) {
+                        decoded = reusableAudio;
+                        built = reusableMatcher;
                     } else {
                         decoded = AudioInput.decodeAudio(this, active.file, () -> session == active);
                         if (session != active || !active.captureActive) return;
@@ -5096,14 +5102,20 @@ public final class MainActivity extends Activity {
                             throw new IOException("Choose a recording that is at least 6 seconds long.");
                         }
                         if (active.downloadedAudio && AudioInput.detectAnomalousRepeat(decoded.matching)) {
-                            clearDownload();
+                            update(active, this::clearDownload);
                             throw new IOException("Downloaded stream contained duplicated audio segments.");
                         }
                         built = new Matcher(decoded.matching);
                         if (cachedFile != null && active.file != null
                             && active.file.equals(Uri.fromFile(cachedFile))) {
-                            cachedDecoded = decoded;
-                            cachedMatcher = built;
+                            AudioInput.Decoded preparedAudio = decoded;
+                            Matcher preparedIndex = built;
+                            update(active, () -> {
+                                if (cachedFile.equals(cachedDownloadedFile)) {
+                                    cachedDecoded = preparedAudio;
+                                    cachedMatcher = preparedIndex;
+                                }
+                            });
                         }
                     }
                     active.decoded = decoded;
@@ -5132,9 +5144,9 @@ public final class MainActivity extends Activity {
                                 || Math.abs(existingLyrics.durationSec - durSec) > 4));
                     if (track != null && isSameLockedRecording(active, track)
                         && needsExactDurationRefetch && !"loading".equals(lyricsStatusText)) {
-                        fetchLyricsAsync(
+                        update(active, () -> fetchLyricsAsync(
                             "track:" + track.key + ":" + track.title + ":studio" + durSec,
-                            track.title, track.artist, track.album, durSec, track.fallbackLyrics);
+                            track.title, track.artist, track.album, durSec, track.fallbackLyrics));
                     } else {
                         String curKey = lyricsRequestKey;
                         if (curKey != null && !curKey.isEmpty() && rawFetchedLyrics != null
@@ -5161,8 +5173,7 @@ public final class MainActivity extends Activity {
                         && handed.micError == null;
                 }
                 if (!useHanded) {
-                    handed.active = false;
-                    handed.window.wake();
+                    handed.stop();
                     if (handed.thread != null) {
                         try {
                             handed.thread.join(500);
@@ -5170,15 +5181,15 @@ public final class MainActivity extends Activity {
                             Thread.currentThread().interrupt();
                         }
                     }
-                    closeMic(handed.mic);
                     handed = null;
-                    mic = null;
                 }
             }
             if (!useHanded) {
+                if (session != active || !active.captureActive) return;
                 mic = openSyncMic(active);
                 active.activeMic = mic;
             }
+            if (session != active || !active.captureActive) return;
             update(active, () -> status.setText(active.downloadedAudio
                 ? "Audio downloaded · matching the microphone…" : "Listening… Keep the source playing."));
             Window window = useHanded ? handed.window : new Window();
@@ -5227,11 +5238,8 @@ public final class MainActivity extends Activity {
                 friendlyErrorMessage("Couldn’t open this recording.", error)));
         } finally {
             active.captureActive = false;
-            active.activeMic = null;
             if (handed != null) {
-                handed.active = false;
-                handed.window.wake();
-                if (handed.mic != null) closeMic(handed.mic);
+                handed.stop();
                 if (handed.thread != null) {
                     try {
                         handed.thread.join(500);
@@ -5240,6 +5248,8 @@ public final class MainActivity extends Activity {
                     }
                 }
             }
+            closeMic(mic);
+            active.activeMic = null;
             if (prepareThread != null) prepareThread.interrupt();
             if (matcherThread != null) {
                 matcherThread.interrupt();
@@ -5249,7 +5259,6 @@ public final class MainActivity extends Activity {
                     Thread.currentThread().interrupt();
                 }
             }
-            if (mic != null) closeMic(mic);
         }
     }
 
@@ -5312,12 +5321,20 @@ public final class MainActivity extends Activity {
         return String.valueOf(source);
     }
 
+    private static void stopMic(AudioRecord mic) {
+        if (mic == null) return;
+        synchronized (mic) {
+            try {
+                if (mic.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) mic.stop();
+            } catch (IllegalStateException ignored) {
+            }
+        }
+    }
+
     private static void closeMic(AudioRecord mic) {
         if (mic == null) return;
-        try {
-            if (mic.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) mic.stop();
-        } catch (IllegalStateException ignored) {
-        } finally {
+        synchronized (mic) {
+            stopMic(mic);
             try {
                 mic.release();
             } catch (IllegalStateException ignored) {
@@ -5377,7 +5394,8 @@ public final class MainActivity extends Activity {
         long lastCheck = 0;
         long lastIdentityCheckAtMs = 0L;
         boolean wasPaused = false;
-        int durationMs = active.decoded != null ? active.decoded.durationMs() : 0;
+        AudioInput.Decoded decoded = active.decoded;
+        int durationMs = decoded != null ? decoded.durationMs() : 0;
         while (session == active && active.captureActive) {
             if (active.paused) {
                 wasPaused = true;
@@ -6571,12 +6589,13 @@ public final class MainActivity extends Activity {
     }
 
     private static MultiHypothesisTracker.ChromaIndex ensureChromaIndex(Session active) {
-        if (active == null || active.decoded == null || active.decoded.matching == null) return null;
+        AudioInput.Decoded decoded = active == null ? null : active.decoded;
+        if (decoded == null || decoded.matching == null) return null;
         MultiHypothesisTracker.ChromaIndex cached = active.chromaIndex;
         if (cached != null) return cached;
         synchronized (active) {
             if (active.chromaIndex == null) {
-                active.chromaIndex = MultiHypothesisTracker.ChromaIndex.build(active.decoded.matching);
+                active.chromaIndex = MultiHypothesisTracker.ChromaIndex.build(decoded.matching);
             }
             return active.chromaIndex;
         }
@@ -7538,15 +7557,9 @@ public final class MainActivity extends Activity {
         calibrating = false;
         if (previous != null) {
             previous.captureActive = false;
-            AudioRecord micToClose = previous.activeMic;
-            previous.activeMic = null;
-            closeMic(micToClose);
+            stopMic(previous.activeMic);
             PreCapture pre = previous.preCapture;
-            if (pre != null) {
-                pre.active = false;
-                pre.window.wake();
-                closeMic(pre.mic);
-            }
+            if (pre != null) pre.stop();
             if (!previous.summaryLogged && (wasStarted || previous.totalChecks > 0 || previous.decoded != null)) {
                 previous.summaryLogged = true;
                 OnlineService.Track endTrack = previous.discoveredTrack != null
@@ -7953,6 +7966,7 @@ public final class MainActivity extends Activity {
     }
 
     private void loadUploadedIntoPlayer(UploadLibrary.UploadedSong song, File file, boolean autoStart) {
+        audioImportGeneration++;
         if (session != null) finishSession("Switching song…");
         clearDownload();
         OnlineService.Track localTrack = new OnlineService.Track(
@@ -8054,6 +8068,7 @@ public final class MainActivity extends Activity {
     }
 
     private void openPlaylistDialog(String playlistId) {
+        if (isFinishing() || isDestroyed()) return;
         if (playlistId == null || uploadLibrary == null || uploadData == null) return;
         UploadLibrary.Data data = uploadData;
         UploadLibrary.Playlist found = null;
@@ -8413,28 +8428,31 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         if (playerMenuPopup != null && playerMenuPopup.isShowing()) {
-            playerMenuPopup.dismiss();
+            try {
+                playerMenuPopup.dismiss();
+            } catch (IllegalArgumentException ignored) {
+            }
         }
         playerMenuPopup = null;
         AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
         if (am != null && deviceCallback != null) {
-            am.unregisterAudioDeviceCallback(deviceCallback);
+            try {
+                am.unregisterAudioDeviceCallback(deviceCallback);
+            } catch (RuntimeException ignored) {
+            }
         }
-        if (isFinishing() && session != null) {
+        PlaybackKeepAliveService.clearStopCallback(notificationStop);
+        if (session != null) {
             finishSession("Listening stopped when the app was closed.");
-        } else if (session == null) {
+        } else {
             PlaybackKeepAliveService.stopService(this);
         }
         // Keep posted download cleanup callbacks, which discard results of cancelled sessions.
         ui.removeCallbacks(progressTick);
         songSearch.destroy();
-        if (isFinishing()) clearDownload();
+        resetLoadedLyrics();
+        clearDownload();
         logWriter.shutdown();
-        try {
-            logWriter.awaitTermination(500, TimeUnit.MILLISECONDS);
-        } catch (InterruptedException ignored) {
-            Thread.currentThread().interrupt();
-        }
         super.onDestroy();
     }
 }

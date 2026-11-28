@@ -1,5 +1,6 @@
 package org.songsync.mobile;
 
+import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
@@ -7,6 +8,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -165,9 +168,10 @@ final class UploadLibrary {
                     playlists.add(new Playlist(pid, pname, created, ids));
                 }
             }
-            if (dirty) saveData(songs, playlists);
         } catch (IOException ignored) {
+            return new Data(songs, playlists);
         }
+        if (dirty) saveData(songs, playlists);
         return new Data(songs, playlists);
     }
 
@@ -184,7 +188,7 @@ final class UploadLibrary {
         for (UploadedSong existing : data.songs) {
             if (existing.sizeBytes == size && existing.title.equalsIgnoreCase(cleanTitle)) {
                 File f = audioFile(existing);
-                if (f != null && f.isFile() && f.length() > 0L) {
+                if (f != null && f.isFile() && f.length() == size && sameAudio(stagedFile, f)) {
                     return existing;
                 }
             }
@@ -204,18 +208,19 @@ final class UploadLibrary {
             id, cleanTitle, artist, album, fileName, size, durationMs, System.currentTimeMillis());
         List<UploadedSong> nextSongs = new ArrayList<>(data.songs);
         nextSongs.add(0, created);
-        saveData(nextSongs, data.playlists);
-        return created;
+        if (saveData(nextSongs, data.playlists)) return created;
+        dest.delete();
+        return null;
     }
 
     synchronized Data removeUpload(String songId) {
         Data data = load();
         if (songId == null || songId.trim().isEmpty()) return data;
         List<UploadedSong> nextSongs = new ArrayList<>();
+        File removed = null;
         for (UploadedSong s : data.songs) {
             if (s.id.equals(songId)) {
-                File f = audioFile(s);
-                if (f != null && f.exists()) f.delete();
+                removed = audioFile(s);
             } else {
                 nextSongs.add(s);
             }
@@ -228,7 +233,8 @@ final class UploadLibrary {
             }
             nextPlaylists.add(p.withSongs(kept));
         }
-        saveData(nextSongs, nextPlaylists);
+        if (!saveData(nextSongs, nextPlaylists)) return data;
+        if (removed != null) removed.delete();
         return new Data(nextSongs, nextPlaylists);
     }
 
@@ -245,8 +251,7 @@ final class UploadLibrary {
         Playlist created = new Playlist(id, clean, System.currentTimeMillis(), Collections.emptyList());
         List<Playlist> nextPlaylists = new ArrayList<>(data.playlists);
         nextPlaylists.add(0, created);
-        saveData(data.songs, nextPlaylists);
-        return created;
+        return saveData(data.songs, nextPlaylists) ? created : null;
     }
 
     synchronized Data renamePlaylist(String playlistId, String newName) {
@@ -257,8 +262,7 @@ final class UploadLibrary {
         for (Playlist p : data.playlists) {
             nextPlaylists.add(p.id.equals(playlistId) ? p.withName(clean) : p);
         }
-        saveData(data.songs, nextPlaylists);
-        return new Data(data.songs, nextPlaylists);
+        return saveData(data.songs, nextPlaylists) ? new Data(data.songs, nextPlaylists) : data;
     }
 
     synchronized Data deletePlaylist(String playlistId) {
@@ -268,8 +272,7 @@ final class UploadLibrary {
         for (Playlist p : data.playlists) {
             if (!p.id.equals(playlistId)) nextPlaylists.add(p);
         }
-        saveData(data.songs, nextPlaylists);
-        return new Data(data.songs, nextPlaylists);
+        return saveData(data.songs, nextPlaylists) ? new Data(data.songs, nextPlaylists) : data;
     }
 
     synchronized Data addSongToPlaylist(String playlistId, String songId) {
@@ -293,8 +296,7 @@ final class UploadLibrary {
                 nextPlaylists.add(p);
             }
         }
-        saveData(data.songs, nextPlaylists);
-        return new Data(data.songs, nextPlaylists);
+        return saveData(data.songs, nextPlaylists) ? new Data(data.songs, nextPlaylists) : data;
     }
 
     synchronized Data removeSongFromPlaylist(String playlistId, String songId) {
@@ -312,8 +314,7 @@ final class UploadLibrary {
                 nextPlaylists.add(p);
             }
         }
-        saveData(data.songs, nextPlaylists);
-        return new Data(data.songs, nextPlaylists);
+        return saveData(data.songs, nextPlaylists) ? new Data(data.songs, nextPlaylists) : data;
     }
 
     static List<UploadedSong> filterSongs(List<UploadedSong> songs, String query) {
@@ -364,8 +365,8 @@ final class UploadLibrary {
         return dot > 0 ? trimmed.substring(0, dot).trim() : trimmed;
     }
 
-    private void saveData(List<UploadedSong> songs, List<Playlist> playlists) {
-        if (!dir.exists() && !dir.mkdirs()) return;
+    private boolean saveData(List<UploadedSong> songs, List<Playlist> playlists) {
+        if (!dir.exists() && !dir.mkdirs()) return false;
         StringBuilder sb = new StringBuilder();
         for (UploadedSong s : songs) {
             sb.append("S\t")
@@ -390,18 +391,16 @@ final class UploadLibrary {
             sb.append('\n');
         }
         File tmp = new File(dir, "uploads.db.tmp");
-        try (FileOutputStream fos = new FileOutputStream(tmp)) {
-            fos.write(sb.toString().getBytes(StandardCharsets.UTF_8));
-            fos.flush();
-            if (!tmp.renameTo(indexFile)) {
-                if (indexFile.exists()) indexFile.delete();
-                if (!tmp.renameTo(indexFile)) {
-                    copyFile(tmp, indexFile);
-                    tmp.delete();
-                }
+        try {
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                fos.write(sb.toString().getBytes(StandardCharsets.UTF_8));
             }
+            Files.move(tmp.toPath(), indexFile.toPath(),
+                StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            return true;
         } catch (IOException ignored) {
-            if (tmp.exists()) tmp.delete();
+            if (tmp.isFile()) tmp.delete();
+            return false;
         }
     }
 
@@ -444,6 +443,19 @@ final class UploadLibrary {
             return Long.parseLong(s.trim());
         } catch (RuntimeException ignored) {
             return fallback;
+        }
+    }
+
+    private static boolean sameAudio(File first, File second) {
+        try (BufferedInputStream left = new BufferedInputStream(new FileInputStream(first));
+             BufferedInputStream right = new BufferedInputStream(new FileInputStream(second))) {
+            int value;
+            while ((value = left.read()) != -1) {
+                if (value != right.read()) return false;
+            }
+            return right.read() == -1;
+        } catch (IOException ignored) {
+            return false;
         }
     }
 

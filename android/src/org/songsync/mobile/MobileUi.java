@@ -302,7 +302,7 @@ final class MobileUi {
         title.setLetterSpacing(-0.035f);
         if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
         if (tab == Tab.IDENTIFY) {
-            TextView brand = caption("SONG SYNC · v23", 12, ACCENT);
+            TextView brand = caption("SONG SYNC", 12, ACCENT);
             brand.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
             brand.setLetterSpacing(0.08f);
             homeBrand = brand;
@@ -1721,7 +1721,6 @@ final class MobileUi {
         private final Rect blurSource = new Rect();
         private final Rect blurTarget = new Rect();
         private final Path artClip = new Path();
-        private final RectF artRect = new RectF();
         private final RectF barRect = new RectF();
         private final Path wavePath = new Path();
         private final Path haloWavePath = new Path();

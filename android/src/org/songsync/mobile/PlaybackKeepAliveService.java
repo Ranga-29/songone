@@ -30,6 +30,10 @@ public final class PlaybackKeepAliveService extends Service {
         stopCallback = callback;
     }
 
+    static void clearStopCallback(Runnable callback) {
+        if (stopCallback == callback) stopCallback = null;
+    }
+
     static void startOrUpdate(Context context, String title, String statusText) {
         if (context == null) return;
         Context app = context.getApplicationContext();

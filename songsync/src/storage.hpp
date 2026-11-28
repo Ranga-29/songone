@@ -64,6 +64,7 @@ private:
     std::string dir_;
     mutable std::mutex mu_;
     std::string db_path() const;
+    Data load_locked() const;
     void save_locked(const Data& data) const;
 };
 

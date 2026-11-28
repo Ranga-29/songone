@@ -2,7 +2,9 @@
 #include "engine.hpp"
 #include <atomic>
 #include <cstdint>
+#include <future>
 #include <thread>
+#include <vector>
 
 namespace songsync {
 
@@ -22,6 +24,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<int64_t> last_heartbeat_ms_{0};
     std::thread accept_thread_;
+    std::vector<std::future<void>> client_tasks_;
 
     void accept_loop();
     void handle_client(uintptr_t client_sock);

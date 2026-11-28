@@ -1,5 +1,6 @@
 #define MINIAUDIO_IMPLEMENTATION
 #include "audio_io.hpp"
+#include "utf8_path.hpp"
 #include <miniaudio.h>
 
 #ifndef NOMINMAX
@@ -24,14 +25,6 @@ int64_t steady_now_ns() {
 }
 
 namespace {
-std::wstring utf8_to_wide(const std::string& s) {
-    if (s.empty()) return {};
-    int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(len, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), len);
-    return w;
-}
-
 std::vector<float> build_matching_6k(const std::vector<float>& stereo_48k) {
     size_t frames = stereo_48k.size() / 2;
     size_t out_n = frames / 8;
@@ -48,7 +41,7 @@ std::vector<float> build_matching_6k(const std::vector<float>& stereo_48k) {
     return out;
 }
 
-bool decode_with_mf(const std::string& path, DecodedAudio& out, std::string* err) {
+bool decode_with_mf(const std::filesystem::path& path, DecodedAudio& out, std::string* err) {
     HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     bool did_com = SUCCEEDED(hr_com);
     HRESULT hr_mf = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
@@ -59,8 +52,7 @@ bool decode_with_mf(const std::string& path, DecodedAudio& out, std::string* err
     }
 
     IMFSourceReader* reader = nullptr;
-    std::wstring wpath = utf8_to_wide(path);
-    HRESULT hr = MFCreateSourceReaderFromURL(wpath.c_str(), nullptr, &reader);
+    HRESULT hr = MFCreateSourceReaderFromURL(path.c_str(), nullptr, &reader);
     if (FAILED(hr) || !reader) {
         MFShutdown();
         if (did_com) CoUninitialize();
@@ -69,7 +61,14 @@ bool decode_with_mf(const std::string& path, DecodedAudio& out, std::string* err
     }
 
     IMFMediaType* partial = nullptr;
-    MFCreateMediaType(&partial);
+    hr = MFCreateMediaType(&partial);
+    if (FAILED(hr)) {
+        reader->Release();
+        MFShutdown();
+        if (did_com) CoUninitialize();
+        if (err) *err = "Failed to create Media Foundation audio format";
+        return false;
+    }
     partial->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
     partial->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Float);
     partial->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000);
@@ -99,11 +98,13 @@ bool decode_with_mf(const std::string& path, DecodedAudio& out, std::string* err
             if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
                 BYTE* data = nullptr;
                 DWORD len = 0;
-                if (SUCCEEDED(buf->Lock(&data, nullptr, &len)) && data && len >= 4) {
-                    size_t floats = len / sizeof(float);
-                    size_t old = pcm.size();
-                    pcm.resize(old + floats);
-                    std::memcpy(pcm.data() + old, data, floats * sizeof(float));
+                if (SUCCEEDED(buf->Lock(&data, nullptr, &len))) {
+                    if (data && len >= sizeof(float)) {
+                        size_t floats = len / sizeof(float);
+                        size_t old = pcm.size();
+                        pcm.resize(old + floats);
+                        std::memcpy(pcm.data() + old, data, floats * sizeof(float));
+                    }
                     buf->Unlock();
                 }
                 buf->Release();
@@ -117,6 +118,10 @@ bool decode_with_mf(const std::string& path, DecodedAudio& out, std::string* err
     MFShutdown();
     if (did_com) CoUninitialize();
 
+    if (FAILED(hr)) {
+        if (err) *err = "Media Foundation could not finish decoding audio";
+        return false;
+    }
     if (pcm.size() < 48000) {
         if (err) *err = "Decoded audio was too short";
         return false;
@@ -130,11 +135,12 @@ bool decode_with_mf(const std::string& path, DecodedAudio& out, std::string* err
 } // namespace
 
 bool decode_audio_file(const std::string& path, DecodedAudio& out, std::string* err) {
-    if (decode_with_mf(path, out, err)) return true;
+    const auto native_path = path_from_utf8(path);
+    if (decode_with_mf(native_path, out, err)) return true;
 
     ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, 2, 48000);
     ma_decoder decoder;
-    if (ma_decoder_init_file(path.c_str(), &cfg, &decoder) != MA_SUCCESS) {
+    if (ma_decoder_init_file_w(native_path.c_str(), &cfg, &decoder) != MA_SUCCESS) {
         return false;
     }
     std::vector<float> pcm;
@@ -145,7 +151,8 @@ bool decode_audio_file(const std::string& path, DecodedAudio& out, std::string* 
         if (read_frames > 0) {
             pcm.insert(pcm.end(), chunk, chunk + read_frames * 2);
         }
-        if (r != MA_SUCCESS || read_frames == 0) break;
+        if (r != MA_SUCCESS || read_frames == 0 ||
+            pcm.size() >= static_cast<size_t>(Matcher::MAX_SAMPLES) * 16) break;
     }
     ma_decoder_uninit(&decoder);
     if (pcm.size() < 48000) return false;
@@ -480,6 +487,7 @@ void PcmPlayer::set_rate_scale(double scale) {
 
 void PcmPlayer::set_audio_mode(AudioMode mode) {
     if (!impl_) return;
+    std::lock_guard<std::mutex> lock(impl_->mu);
     impl_->eq.set_mode(mode);
 }
 

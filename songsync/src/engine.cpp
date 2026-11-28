@@ -1,6 +1,7 @@
 #include "engine.hpp"
 #include "downloader.hpp"
 #include "fingerprint.hpp"
+#include "utf8_path.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -29,39 +30,26 @@ std::string to_lower_copy(std::string s) {
     return s;
 }
 
-std::string wide_to_utf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(len, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), len, nullptr, nullptr);
-    return s;
-}
 } // namespace
 
-SyncEngine::SyncEngine()
-    : data_dir_(app_data_dir()),
-      cache_dir_(app_cache_dir()),
-      bin_dir_((fs::path(data_dir_) / "bin").string()),
-      settings_path_((fs::path(data_dir_) / "settings.json").string()),
+SyncEngine::SyncEngine() : SyncEngine(app_data_dir(), app_cache_dir()) {}
+
+SyncEngine::SyncEngine(std::string data_dir, std::string cache_dir)
+    : data_dir_(std::move(data_dir)),
+      cache_dir_(std::move(cache_dir)),
+      bin_dir_(path_to_utf8(path_from_utf8(data_dir_) / "bin")),
+      settings_path_(path_to_utf8(path_from_utf8(data_dir_) / "settings.json")),
       settings_(AppSettings::load(settings_path_)),
-      upload_library_((fs::path(data_dir_) / "uploads").string()),
-      history_store_((fs::path(data_dir_) / "history.jsonl").string()),
-      recent_cache_((fs::path(cache_dir_) / "recent_sync_cache").string()),
-      sync_log_((fs::path(data_dir_) / "sync-log.jsonl").string()) {
+      upload_library_(path_to_utf8(path_from_utf8(data_dir_) / "uploads")),
+      history_store_(path_to_utf8(path_from_utf8(data_dir_) / "history.jsonl")),
+      recent_cache_(path_to_utf8(path_from_utf8(cache_dir_) / "recent_sync_cache")),
+      sync_log_(path_to_utf8(path_from_utf8(data_dir_) / "sync-log.jsonl")) {
     if (!settings_.cache_recent_songs) recent_cache_.clear();
 }
 
 SyncEngine::~SyncEngine() {
     stop_session("Closed");
-    join_worker();
-}
-
-void SyncEngine::join_worker() {
-    capture_active_ = false;
-    online_task_active_ = false;
-    if (worker_thread_.joinable()) {
-        worker_thread_.join();
-    }
+    lyrics_tasks_.clear();
 }
 
 void SyncEngine::record_history(const std::string& type, const OnlineTrack& track,
@@ -80,29 +68,45 @@ void SyncEngine::record_history(const std::string& type, const OnlineTrack& trac
 
 void SyncEngine::fetch_lyrics_async(uint64_t sid, std::string title, std::string artist, std::string album,
                                     int dur_sec, std::string fallback) {
-    std::thread([this, sid, title = std::move(title), artist = std::move(artist),
+    std::erase_if(lyrics_tasks_, [](const std::future<void>& task) {
+        return task.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    });
+    lyrics_tasks_.push_back(std::async(std::launch::async, [this, sid, title = std::move(title), artist = std::move(artist),
                  album = std::move(album), dur_sec, fallback = std::move(fallback)]() {
         auto data = LyricsService::fetch(title, artist, album, dur_sec, fallback);
         std::lock_guard<std::mutex> lock(state_mu_);
-        if (active_session_id_ != sid) return;
+        if (session_seq_ != sid) return;
         lyrics_ = std::move(data);
-    }).detach();
+    }));
 }
 
 void SyncEngine::stop_session(const std::string& reason) {
-    session_seq_.fetch_add(1);
-    capture_active_ = false;
-    online_task_active_ = false;
-    if (capture_session_) capture_session_->stop();
-    if (player_) player_->stop();
-    join_worker();
+    std::lock_guard<std::mutex> session_lock(session_mu_);
+    stop_session_locked(reason);
+}
+
+void SyncEngine::stop_session_locked(const std::string& reason) {
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        session_seq_.fetch_add(1);
+        capture_active_ = false;
+        online_task_active_ = false;
+        started_ = false;
+        if (capture_session_) capture_session_->stop();
+        player_.reset();
+    }
+    if (worker_thread_.joinable()) worker_thread_.join();
+    capture_session_.reset();
+    capture_window_.reset();
 
     std::lock_guard<std::mutex> lock(state_mu_);
-    started_ = false;
     paused_ = false;
     sync_state_str_ = "IDLE";
     status_text_ = reason;
     position_ms_ = 0.0;
+    duration_ms_ = 0;
+    shazam_offset_sec_ = -1.0;
+    shazam_clip_start_ns_ = 0;
 }
 
 void SyncEngine::toggle_pause() {
@@ -123,10 +127,13 @@ void SyncEngine::dismiss_mini_bar() {
 
 void SyncEngine::adjust_offset_ms(int delta_ms) {
     std::lock_guard<std::mutex> lock(state_mu_);
-    settings_.manual_offset_ms = std::max(-2000, std::min(2000, settings_.manual_offset_ms + delta_ms));
+    const int previous_offset = settings_.manual_offset_ms;
+    settings_.manual_offset_ms = static_cast<int>(std::clamp<int64_t>(
+        static_cast<int64_t>(previous_offset) + delta_ms, -2000, 2000));
+    const auto applied_delta = static_cast<int64_t>(settings_.manual_offset_ms) - previous_offset;
     settings_.save(settings_path_);
-    if (started_ && player_) {
-        player_->seek_ms(std::max(0.0, player_->position_ms() + delta_ms));
+    if (started_ && player_ && applied_delta != 0) {
+        player_->seek_ms(std::max(0.0, player_->position_ms() + applied_delta));
     }
 }
 
@@ -200,13 +207,13 @@ void SyncEngine::cycle_lyrics_alt() {
 }
 
 void SyncEngine::start_identify_online() {
-    stop_session("Listening…");
+    std::lock_guard<std::mutex> session_lock(session_mu_);
+    stop_session_locked("Listening…");
     uint64_t sid = session_seq_.fetch_add(1) + 1;
     std::string in_dev;
     bool fast_mode = true, clean_mode = false, cache_enabled = true;
     {
         std::lock_guard<std::mutex> lock(state_mu_);
-        active_session_id_ = sid;
         mini_dismissed_ = false;
         started_ = false;
         paused_ = false;
@@ -334,7 +341,7 @@ void SyncEngine::start_identify_online() {
                     track.explicit_flag = true;
                 }
             }
-            audio_path = (fs::path(cache_dir_) / ("dl-" + std::to_string(sid) + ".audio")).string();
+            audio_path = path_to_utf8(path_from_utf8(cache_dir_) / ("dl-" + std::to_string(sid) + ".audio"));
             auto dl = Downloader::fetch(track.video_url, track.title, track.artist, audio_path, bin_dir_,
                                         fast_mode, effective_clean, 0,
                                         [this, sid]() { return online_task_active_ && session_seq_ == sid; });
@@ -368,13 +375,14 @@ void SyncEngine::start_identify_online() {
     });
 }
 
-void SyncEngine::start_uploaded_song(const std::string& song_id) {
+bool SyncEngine::start_uploaded_song(const std::string& song_id) {
+    std::lock_guard<std::mutex> session_lock(session_mu_);
     auto data = upload_library_.load();
     const UploadedSong* found = nullptr;
     for (const auto& s : data.songs) {
         if (s.id == song_id) { found = &s; break; }
     }
-    if (!found) return;
+    if (!found) return false;
     OnlineTrack tr;
     tr.key = found->id;
     tr.title = found->title;
@@ -382,12 +390,11 @@ void SyncEngine::start_uploaded_song(const std::string& song_id) {
     tr.album = found->album;
     std::string path = upload_library_.song_file_path(found->id);
 
-    stop_session("Loading uploaded track…");
+    stop_session_locked("Loading uploaded track…");
     uint64_t sid = session_seq_.fetch_add(1) + 1;
     std::string in_dev;
     {
         std::lock_guard<std::mutex> lock(state_mu_);
-        active_session_id_ = sid;
         mini_dismissed_ = false;
         track_title_ = tr.title;
         track_artist_ = tr.artist;
@@ -406,7 +413,7 @@ void SyncEngine::start_uploaded_song(const std::string& song_id) {
         std::lock_guard<std::mutex> lock(state_mu_);
         sync_state_str_ = "ERROR";
         status_text_ = cap_err;
-        return;
+        return true;
     }
     capture_active_ = true;
 
@@ -424,16 +431,17 @@ void SyncEngine::start_uploaded_song(const std::string& song_id) {
         fetch_lyrics_async(sid, tr.title, tr.artist, tr.album, decoded->duration_ms() / 1000, "");
         start_playback_matching(sid, decoded, tr, "uploaded_library");
     });
+    return true;
 }
 
 void SyncEngine::play_search_candidate(const OnlineTrack& track, int duration_ms) {
-    stop_session("Fetching “" + track.title + "”…");
+    std::lock_guard<std::mutex> session_lock(session_mu_);
+    stop_session_locked("Fetching “" + track.title + "”…");
     uint64_t sid = session_seq_.fetch_add(1) + 1;
     std::string in_dev;
     bool fast_mode = true, clean_mode = false, cache_enabled = true;
     {
         std::lock_guard<std::mutex> lock(state_mu_);
-        active_session_id_ = sid;
         mini_dismissed_ = false;
         track_title_ = track.title;
         track_artist_ = track.artist;
@@ -469,7 +477,7 @@ void SyncEngine::play_search_candidate(const OnlineTrack& track, int duration_ms
             audio_path = cached.file_path;
             from_cache = true;
         } else {
-            audio_path = (fs::path(cache_dir_) / ("dl-" + std::to_string(sid) + ".audio")).string();
+            audio_path = path_to_utf8(path_from_utf8(cache_dir_) / ("dl-" + std::to_string(sid) + ".audio"));
             auto dl = Downloader::fetch(track.video_url, track.title, track.artist, audio_path, bin_dir_,
                                         fast_mode, clean_mode, duration_ms / 1000,
                                         [this, sid]() { return online_task_active_ && session_seq_ == sid; });
@@ -504,11 +512,10 @@ void SyncEngine::play_search_candidate(const OnlineTrack& track, int duration_ms
 
 void SyncEngine::start_playback_matching(uint64_t sid, std::shared_ptr<const DecodedAudio> audio,
                                          const OnlineTrack& track, const std::string& source_label) {
-    if (session_seq_ != sid || !capture_active_) return;
-    current_audio_ = audio;
     int dur_ms = audio->duration_ms();
     {
         std::lock_guard<std::mutex> lock(state_mu_);
+        if (session_seq_ != sid || !capture_active_) return;
         duration_ms_ = dur_ms;
         sync_state_str_ = "LISTENING";
         status_text_ = "Matching microphone…";
@@ -539,18 +546,21 @@ void SyncEngine::start_playback_matching(uint64_t sid, std::shared_ptr<const Dec
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
             continue;
         }
-        if (started_.load() && player_) {
-            double cur_ms = player_->position_ms();
-            if (dur_ms > 0 && cur_ms >= dur_ms) {
-                std::lock_guard<std::mutex> lock(state_mu_);
+        bool fast;
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            if (session_seq_ != sid) break;
+            if (started_ && player_ && dur_ms > 0 && player_->position_ms() >= dur_ms) {
                 sync_state_str_ = "IDLE";
                 status_text_ = "Playback completed";
+                position_ms_ = dur_ms;
                 started_ = false;
+                player_.reset();
                 break;
             }
+            fast = settings_.fast_mode;
         }
 
-        bool fast = settings_.fast_mode;
         bool short_track = PlaybackTiming::is_short_track(dur_ms);
         int64_t interval = !has_last
             ? (fast ? 150'000'000LL : 200'000'000LL)
@@ -684,19 +694,26 @@ void SyncEngine::start_playback_matching(uint64_t sid, std::shared_ptr<const Dec
         }
 
         if (has_hit) {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            if (session_seq_ != sid) break;
+            if (paused_) continue;
             double observed_pos_ms = static_cast<double>(hit.start) * 1000.0 / Matcher::RATE +
                                      static_cast<double>(now - at_ns) / 1e6 + settings_.manual_offset_ms;
             if (!started_) {
-                player_ = std::make_unique<PcmPlayer>();
+                auto player = std::make_unique<PcmPlayer>();
                 std::string pb_err;
-                if (player_->start(audio, settings_.output_device_id, observed_pos_ms,
+                if (!player->start(audio, settings_.output_device_id, observed_pos_ms,
                                    audio_mode_from_name(settings_.audio_mode),
                                    channel_routing_from_name(settings_.channel_routing),
                                    settings_.volume, &pb_err)) {
-                    started_ = true;
-                    tracker.on_playback_started(track.display_name(), now, false);
-                    record_history("sync_started", track, source_label, hit.method);
+                    sync_state_str_ = "ERROR";
+                    status_text_ = pb_err.empty() ? "Could not start playback" : pb_err;
+                    break;
                 }
+                player_ = std::move(player);
+                started_ = true;
+                tracker.on_playback_started(track.display_name(), now, false);
+                record_history("sync_started", track, source_label, hit.method);
             } else if (player_) {
                 double cur_ms = player_->position_ms();
                 double err_ms = PlaybackTiming::alignment_error_ms(observed_pos_ms, cur_ms);
@@ -718,7 +735,6 @@ void SyncEngine::start_playback_matching(uint64_t sid, std::shared_ptr<const Dec
             last_at_ns = at_ns;
             unmatched_music_start_ns = 0;
 
-            std::lock_guard<std::mutex> lock(state_mu_);
             mic_dbfs_ = dbfs;
             position_ms_ = player_ ? player_->position_ms() : observed_pos_ms;
             sync_state_str_ = PlaybackTiming::to_string(tracker.state);
@@ -736,6 +752,7 @@ void SyncEngine::start_playback_matching(uint64_t sid, std::shared_ptr<const Dec
         }
     }
 
+    std::lock_guard<std::mutex> lock(state_mu_);
     if (session_seq_ == sid) {
         capture_active_ = false;
         if (capture_session_) capture_session_->stop();
@@ -869,31 +886,42 @@ nlohmann::json SyncEngine::search_online(const std::string& query) {
 }
 
 nlohmann::json SyncEngine::upload_audio_dialog() {
-    wchar_t file_buf[MAX_PATH]{};
+    wchar_t file_buf[32768]{};
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.lpstrFilter = L"Audio Files (*.mp3;*.m4a;*.wav;*.flac;*.ogg;*.aac)\0*.mp3;*.m4a;*.wav;*.flac;*.ogg;*.aac\0All Files (*.*)\0*.*\0";
     ofn.lpstrFile = file_buf;
-    ofn.nMaxFile = MAX_PATH;
+    ofn.nMaxFile = static_cast<DWORD>(std::size(file_buf));
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetOpenFileNameW(&ofn)) {
-        return {{"cancelled", true}};
+        if (CommDlgExtendedError() == 0) return {{"cancelled", true}};
+        return {{"ok", false}, {"error", "Could not open the audio file picker."}};
     }
-    return upload_audio_file(wide_to_utf8(file_buf));
+    return upload_audio_file(path_to_utf8(file_buf));
 }
 
 nlohmann::json SyncEngine::upload_audio_file(const std::string& path) {
+    std::error_code ec;
+    const auto source = path_from_utf8(path);
+    if (!fs::is_regular_file(source, ec)) {
+        return {{"ok", false}, {"error", "The selected audio file could not be opened."}};
+    }
     DecodedAudio dec;
-    int dur_ms = 0;
-    if (decode_audio_file(path, dec)) dur_ms = dec.duration_ms();
-    std::string stem = fs::path(path).stem().string();
+    if (!decode_audio_file(path, dec)) {
+        return {{"ok", false}, {"error", "This file could not be decoded as audio."}};
+    }
+    std::string stem = path_to_utf8(source.stem());
     std::string title = stem, artist;
     auto dash = stem.find(" - ");
     if (dash != std::string::npos) {
         artist = stem.substr(0, dash);
         title = stem.substr(dash + 3);
     }
-    upload_library_.add_upload_from_file(path, title, artist, "", dur_ms);
+    try {
+        upload_library_.add_upload_from_file(path, title, artist, "", dec.duration_ms());
+    } catch (const std::exception&) {
+        return {{"ok", false}, {"error", "Could not save the audio file to your library."}};
+    }
     return {{"ok", true}};
 }
 

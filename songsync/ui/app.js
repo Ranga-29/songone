@@ -124,7 +124,7 @@ for (const button of uploadButtons) button.addEventListener('click', async (even
       if (fromHome) $('home-view-library').classList.remove('hidden');
       if (currentTab === 'library') refreshLibrary();
     } else {
-      status.textContent = result?.cancelled ? '' : 'Could not add this audio file.';
+      status.textContent = result?.cancelled ? '' : (result?.error || 'Could not add this audio file.');
     }
   } catch {
     status.textContent = 'Could not add the audio file. Try again.';
