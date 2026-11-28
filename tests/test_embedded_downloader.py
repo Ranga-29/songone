@@ -507,9 +507,14 @@ def test_fetch_surfaces_error_uses_fallback_client_and_ignores_spam_tags(tmp_pat
     assert seen_opts[0]["throttledratelimit"] == 49152
     assert seen_opts[1]["http_chunk_size"] == 1048576
     assert seen_opts[1]["source_address"] == "0.0.0.0"
-    assert seen_opts[0]["extractor_args"]["youtube"]["player_client"] == ["android_vr", "visionos"]
+    assert seen_opts[0]["extractor_args"]["youtube"]["player_client"] == [
+        "visionos",
+        "tv_samsung",
+        "android_vr",
+    ]
     assert seen_opts[1]["extractor_args"]["youtube"]["player_client"] == [
         "tv_samsung",
+        "visionos",
         "android_vr",
         "web",
     ]
@@ -1409,7 +1414,7 @@ def test_fast_mode_allows_immediate_direct_download(tmp_path, monkeypatch):
     assert target.read_bytes() == b"fast-direct-audio"
 
 
-def test_primary_options_prefers_android_vr_and_ipv4(tmp_path, monkeypatch):
+def test_primary_options_prefers_visionos_tv_samsung_and_ipv4(tmp_path, monkeypatch):
     ed = _load_embedded_downloader(monkeypatch)
     opts = ed.options(
         tmp_path,
@@ -1418,7 +1423,11 @@ def test_primary_options_prefers_android_vr_and_ipv4(tmp_path, monkeypatch):
         fast_mode=True,
     )
     assert opts["source_address"] == "0.0.0.0"
-    assert opts["extractor_args"]["youtube"]["player_client"][0] == "android_vr"
+    assert opts["extractor_args"]["youtube"]["player_client"] == [
+        "visionos",
+        "tv_samsung",
+        "android_vr",
+    ]
     assert ed.FAST_FETCH_BUDGET_S >= 18.0
 
 

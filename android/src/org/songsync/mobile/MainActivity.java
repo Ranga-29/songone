@@ -355,6 +355,8 @@ public final class MainActivity extends Activity {
         volatile double lastMicDbfs = Double.NaN;
         volatile int consecutiveMisses;
         volatile int speakerHoldStreak;
+        volatile long lastLargeJumpAtNs;
+        volatile double lastLargeJumpShiftMs;
         volatile int micSampleRate;
         volatile String micAudioSource = "";
         volatile long micTimestampDelayMs = -1;
@@ -3575,7 +3577,9 @@ public final class MainActivity extends Activity {
                                     tentative.key, tentativeOffsetSec, tentativeClipStartNs,
                                     rec.track.key, rec.offsetSeconds, usedClipStartNs)
                                 : tentative.sameSong(rec.track));
-                        if (rec.confident || agreesWithPrevious) {
+                        boolean unofficialMix = OnlineService.isLikelyUnofficialMix(
+                            rec.track.title, rec.track.artist, rec.track.album, rec.track.released);
+                        if (rec.confident || (agreesWithPrevious && (!unofficialMix || stageSec >= 8))) {
                             confirmed = rec.track;
                             confirmedOffsetSec = rec.offsetSeconds;
                             confirmedClipStartNs = usedClipStartNs;
@@ -3675,7 +3679,9 @@ public final class MainActivity extends Activity {
                                         tentative.key, tentativeOffsetSec, tentativeClipStartNs,
                                         rec.track.key, rec.offsetSeconds, freshClipStartNs)
                                     : tentative.sameSong(rec.track));
-                            if (rec.confident || agreesWithPrevious) {
+                            boolean unofficialMix = OnlineService.isLikelyUnofficialMix(
+                                rec.track.title, rec.track.artist, rec.track.album, rec.track.released);
+                            if (rec.confident || (agreesWithPrevious && (!unofficialMix || shifted.length >= 8 * MIC_RATE))) {
                                 confirmed = rec.track;
                                 confirmedOffsetSec = rec.offsetSeconds;
                                 confirmedClipStartNs = freshClipStartNs;
@@ -5307,10 +5313,15 @@ public final class MainActivity extends Activity {
     }
 
     private static void closeMic(AudioRecord mic) {
+        if (mic == null) return;
         try {
             if (mic.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) mic.stop();
+        } catch (IllegalStateException ignored) {
         } finally {
-            mic.release();
+            try {
+                mic.release();
+            } catch (IllegalStateException ignored) {
+            }
         }
     }
 
@@ -5551,8 +5562,8 @@ public final class MainActivity extends Activity {
                                         // Bounded low-volume fallback when Shazam offset is available.
                                         rangeHit = matcher.trackRange(
                                             snap.query,
-                                            expectedQuerySample - 12 * Matcher.RATE,
-                                            expectedQuerySample + 40 * Matcher.RATE,
+                                            expectedQuerySample - 15 * Matcher.RATE,
+                                            expectedQuerySample + 65 * Matcher.RATE,
                                             "hint_lowvol",
                                             0.14,
                                             1.22);
@@ -5841,7 +5852,15 @@ public final class MainActivity extends Activity {
             if (candidate != null && last != null && durationMs > 0) {
                 double shiftMs = candidate.shiftFrom(last);
                 double expectedLastMs = last.millisecondsAt(end);
-                if (expectedLastMs >= durationMs - 12_000 && shiftMs <= -15_000 && candidate.score < 0.32) {
+                if (Math.abs(shiftMs) > 10_000.0
+                    && active.lastLargeJumpAtNs > 0L
+                    && (end - active.lastLargeJumpAtNs) < 12_000_000_000L
+                    && candidate.score < 0.58
+                    && (Math.abs(shiftMs + active.lastLargeJumpShiftMs) <= 4_000.0
+                        || (end - active.lastLargeJumpAtNs) < 2_500_000_000L)) {
+                    candidate = null;
+                    endGuardRejected = true;
+                } else if (expectedLastMs >= durationMs - 12_000 && shiftMs <= -15_000 && candidate.score < 0.32) {
                     candidate = null;
                     endGuardRejected = true;
                 } else if (!PlaybackTiming.isPlausibleSeekJump(
@@ -5903,9 +5922,9 @@ public final class MainActivity extends Activity {
                 }
                 if (speakerHold) {
                     active.speakerHoldStreak++;
-                    if (active.speakerHoldStreak >= 1
+                    if (active.speakerHoldStreak >= 3
                         && !quiet && (!aecActive || residualRms >= 0.0005)
-                        && speakerHoldScore < 0.38) {
+                        && speakerHoldScore < 0.28) {
                         if (canRunSpeakerAec && !queryEchoCancelled) {
                             queryEchoCancelled = true;
                             AdaptiveEchoCanceller.Result qRes = cancelEcho6k(
@@ -5930,6 +5949,7 @@ public final class MainActivity extends Activity {
                                 seekHit.start, queryAt, end, seekHit.score, snap.timestamped, seekHit.method);
                             double seekShift = seekObs.shiftFrom(last);
                             if (Math.abs(seekShift) > 500.0
+                                && promoted.smoothedScore >= speakerHoldScore + 0.12
                                 && !SpeakerSync.isLikelySpeakerEchoShift(seekShift, advanceMs, speakerLatencyKnown)) {
                                 if (!PlaybackTiming.isPlausibleSeekJump(
                                     seekShift, seekObs.score, active.sourcePaused, last.millisecondsAt(end), durationMs)) {
@@ -5977,7 +5997,7 @@ public final class MainActivity extends Activity {
                 double minDirectScore = fastSync ? 0.36 : 0.40;
                 boolean chromaSeekConsensus = "chroma_seek".equals(observation.method)
                     && observation.score >= (fastSync ? 0.34 : 0.38);
-                if (Math.abs(shiftFromLast) > 10_000.0 && !"chroma_seek".equals(observation.method)) {
+                if (Math.abs(shiftFromLast) > 10_000.0) {
                     forcePendingJumpConfirm = true;
                 }
                 boolean directLocalNudge = ("track".equals(observation.method)
@@ -5999,6 +6019,10 @@ public final class MainActivity extends Activity {
                         fastLocalRecovery = true;
                         active.syncTracker.recordJumpCorrection(
                             end, shiftFromLast, Math.abs(shiftFromLast) >= PlaybackTiming.LARGE_ERROR_MS);
+                        if (Math.abs(shiftFromLast) > 10_000.0) {
+                            active.lastLargeJumpAtNs = end;
+                            active.lastLargeJumpShiftMs = shiftFromLast;
+                        }
                     } else {
                         long pendingAge = pending == null ? 0L : end - pending.capturedAtNs;
                         double pendingTolMs = fastSync ? 75.0 : 55.0;
@@ -6014,6 +6038,10 @@ public final class MainActivity extends Activity {
                         } else {
                             active.syncTracker.recordJumpCorrection(
                                 end, shiftFromLast, Math.abs(shiftFromLast) >= PlaybackTiming.LARGE_ERROR_MS);
+                            if (Math.abs(shiftFromLast) > 10_000.0) {
+                                active.lastLargeJumpAtNs = end;
+                                active.lastLargeJumpShiftMs = shiftFromLast;
+                            }
                         }
                     }
                 }
@@ -6464,7 +6492,11 @@ public final class MainActivity extends Activity {
                         active, System.nanoTime(), null, null, 0L, null);
                     return;
                 }
-                if (started && isSameCoreSong(rec.track, active)) {
+                if (isSameCoreSong(rec.track, active)) {
+                    if (!started && Double.isFinite(rec.offsetSeconds) && rec.offsetSeconds >= 0.0) {
+                        active.shazamOffsetSec = rec.offsetSeconds;
+                        active.shazamClipStartNs = clipStartNs;
+                    }
                     active.identityBackoffUntilMs = System.currentTimeMillis() + 7_000L;
                     if (devMode) {
                         devLogStructured("identity_version_hold", "INFO",
@@ -6556,7 +6588,8 @@ public final class MainActivity extends Activity {
         if (candTitle.isEmpty()) return false;
         if (active.discoveredTrack != null) {
             String curTitle = normalizeCoreTitle(active.discoveredTrack.title);
-            if (!curTitle.isEmpty() && candTitle.equals(curTitle)) {
+            if (!curTitle.isEmpty()) {
+                if (!candTitle.equals(curTitle)) return false;
                 String candArtist = normalizeCoreArtist(candidate.artist);
                 String curArtist = normalizeCoreArtist(active.discoveredTrack.artist);
                 return candArtist.isEmpty() || curArtist.isEmpty()
@@ -6564,7 +6597,7 @@ public final class MainActivity extends Activity {
             }
         }
         String labelNorm = normalizeCoreTitle(active.trackLabel);
-        return !labelNorm.isEmpty() && labelNorm.contains(candTitle);
+        return candTitle.length() >= 4 && !labelNorm.isEmpty() && labelNorm.contains(candTitle);
     }
 
     private static String normalizeCoreTitle(String raw) {
@@ -7505,7 +7538,9 @@ public final class MainActivity extends Activity {
         calibrating = false;
         if (previous != null) {
             previous.captureActive = false;
-            closeMic(previous.activeMic);
+            AudioRecord micToClose = previous.activeMic;
+            previous.activeMic = null;
+            closeMic(micToClose);
             PreCapture pre = previous.preCapture;
             if (pre != null) {
                 pre.active = false;

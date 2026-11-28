@@ -463,6 +463,16 @@ public final class MatcherTest {
             lowSnrQuery[i] = 0.03f * lowSnrQuery[i] + 0.08f * (rng.nextFloat() - 0.5f);
         }
         checkNear(matcher.locate(lowSnrQuery), 60 * rate + 17, 2);
+
+        // Low-volume sync with room rumble: ~-65 dBFS music + <120 Hz rumble should lock via fft_lowvol_hp.
+        float[] quietMusic = new float[8 * rate];
+        for (int i = 0; i < quietMusic.length; i++) {
+            double t = (double) i / rate;
+            double rumble = 0.008 * Math.sin(2.0 * Math.PI * 55.0 * t)
+                + 0.005 * Math.sin(2.0 * Math.PI * 88.0 * t);
+            quietMusic[i] = (float) (0.0008 * track[36 * rate + i] + rumble);
+        }
+        checkNear(matcher.locate(quietMusic), 36 * rate, 60);
     }
 
     private static float[] downsampleAll(float[] input, int inputRate) throws IOException {

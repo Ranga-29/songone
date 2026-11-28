@@ -274,11 +274,26 @@ Downloader::FetchResult Downloader::fetch(const std::string& direct_video_url, c
         std::error_code ec;
         fs::remove(target_path, ec);
         std::wstring dl_cmd = L"\"" + utf8_to_wide(ytdlp) + L"\" --no-playlist --force-ipv4 --quiet --no-warnings "
-                              L"--extractor-args \"youtube:player_client=android_vr,visionos\" "
+                              L"--extractor-args \"youtube:player_client=visionos,tv_samsung\" "
                               L"-f \"bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio/best\" "
                               L"--max-filesize 48M --socket-timeout 6 -o \"" + utf8_to_wide(target_path) + L"\" \"" +
                               utf8_to_wide(url) + L"\"";
         run_process_capture(dl_cmd, fast_mode ? 20000 : 32000, is_active);
+        if (fs::exists(target_path, ec) && fs::file_size(target_path, ec) > 4096) {
+            res.ok = true;
+            res.video_url = url;
+            return res;
+        }
+        if (is_active && !is_active()) {
+            res.error = "Cancelled";
+            return res;
+        }
+        fs::remove(target_path, ec);
+        std::wstring fallback_cmd = L"\"" + utf8_to_wide(ytdlp) + L"\" --no-playlist --force-ipv4 --quiet --no-warnings "
+                                    L"-f \"bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio/best\" "
+                                    L"--max-filesize 48M --socket-timeout 8 -o \"" + utf8_to_wide(target_path) + L"\" \"" +
+                                    utf8_to_wide(url) + L"\"";
+        run_process_capture(fallback_cmd, fast_mode ? 20000 : 32000, is_active);
         if (fs::exists(target_path, ec) && fs::file_size(target_path, ec) > 4096) {
             res.ok = true;
             res.video_url = url;

@@ -226,10 +226,10 @@ def options(
     if fallback:
         yt_args = {
             "skip": ["translated_subs"],
-            "player_client": ["tv_samsung", "android_vr", "web"],
+            "player_client": ["tv_samsung", "visionos", "android_vr", "web"],
         }
     else:
-        yt_args = {"skip": ["translated_subs"], "player_client": ["android_vr", "visionos"]}
+        yt_args = {"skip": ["translated_subs"], "player_client": ["visionos", "tv_samsung", "android_vr"]}
     base_fmt = (
         SHORT_PLAYABLE
         if (short_track and not high_quality)
@@ -649,8 +649,8 @@ def _run_search(query_text, fast_mode=False, clean_only=False, err_sink=None):
                 "no_warnings": True,
                 "logger": QuietLog(),
                 "source_address": "0.0.0.0",
-                "socket_timeout": 5 if fast_mode else 6,
-                "retries": 0,
+                "socket_timeout": 7 if fast_mode else 9,
+                "retries": 1,
                 "extractor_retries": 0,
             }
         ) as downloader:

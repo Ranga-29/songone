@@ -149,6 +149,18 @@ final class OnlineService {
         }
     }
 
+    private static final Pattern UNOFFICIAL_MIX_RE = Pattern.compile(
+        "\\b(?:mix|mashup|jukebox|nonstop|non-stop|megamix|production|productions|dj)\\b",
+        Pattern.CASE_INSENSITIVE);
+
+    static boolean isLikelyUnofficialMix(String title, String artist, String album, String released) {
+        boolean missingMeta = (album == null || album.trim().isEmpty())
+            && (released == null || released.trim().isEmpty());
+        if (!missingMeta) return false;
+        String combined = ((title == null ? "" : title) + " " + (artist == null ? "" : artist)).trim();
+        return !combined.isEmpty() && UNOFFICIAL_MIX_RE.matcher(combined).find();
+    }
+
     static boolean isConfidentMatch(int sampleMs, int matchCount, double timeSkew, double freqSkew) {
         if (matchCount < 1 || !Double.isFinite(timeSkew) || !Double.isFinite(freqSkew)) return false;
         if (sampleMs < 3500 && matchCount == 1 && timeSkew == 0.0 && freqSkew == 0.0) return false;
@@ -206,7 +218,8 @@ final class OnlineService {
                 extractFallbackLyrics(track), artwork,
                 extractMetadataValue(track, "Album"), extractMetadataValue(track, "Released"),
                 explicit);
-            boolean confident = isConfidentMatch(sampleMs, matchCount, timeSkew, freqSkew);
+            boolean confident = isConfidentMatch(sampleMs, matchCount, timeSkew, freqSkew)
+                && !(sampleMs < 7500 && isLikelyUnofficialMix(title, artist, parsed.album, parsed.released));
             return new Recognition(parsed, matchCount, timeSkew, freqSkew, confident, offsetSeconds);
         } catch (JSONException error) {
             throw new IOException("Online lookup returned an unexpected response.", error);

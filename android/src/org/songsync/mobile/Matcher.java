@@ -79,12 +79,16 @@ final class Matcher {
     private volatile boolean landmarksIndexed;
     private volatile boolean warmupStarted;
     private boolean coarseIndexed;
+    private boolean coarseHpIndexed;
     private double[] refSum;
     private double[] refSquares;
     private double[] refCoarseSum;
     private double[] refCoarseSquares;
     private int refCoarseLen;
     private float[] refCoarse;
+    private double[] refCoarseHpSum;
+    private double[] refCoarseHpSquares;
+    private float[] refCoarseHp;
     private volatile int[] tableHash;
     private int[] tableStart;
     private int[] tableCount;
@@ -122,6 +126,7 @@ final class Matcher {
         indexed = true;
         landmarksIndexed = false;
         coarseIndexed = false;
+        coarseHpIndexed = false;
 
         int len = reference.length;
         refSum = new double[len + 1];
@@ -168,6 +173,23 @@ final class Matcher {
             refCoarseSquares[i + 1] = refCoarseSquares[i] + s * s;
         }
         refCoarse = refCoarseLen > 0 ? coarse : null;
+    }
+
+    private void ensureCoarseHpIndex() {
+        ensureIndex();
+        if (coarseHpIndexed) return;
+        coarseHpIndexed = true;
+
+        float[] coarse = downsample2x(highPassRumble(reference), 0);
+        int len = coarse.length;
+        refCoarseHpSum = new double[len + 1];
+        refCoarseHpSquares = new double[len + 1];
+        for (int i = 0; i < len; i++) {
+            double s = coarse[i];
+            refCoarseHpSum[i + 1] = refCoarseHpSum[i] + s;
+            refCoarseHpSquares[i + 1] = refCoarseHpSquares[i] + s * s;
+        }
+        refCoarseHp = len > 0 ? coarse : null;
     }
 
     private void buildLandmarkIndex() {
@@ -435,7 +457,7 @@ final class Matcher {
 
         float[] centered = query.clone();
         double energy = center(centered);
-        if (energy < 1e-7) return null;
+        if (energy < 1e-9) return null;
 
         // Tier 1: Spectral landmark candidates + local FFT refinement.
         Hit landmarkHit = locateByLandmarks(centered, energy);
@@ -474,6 +496,24 @@ final class Matcher {
             if (lowVolCoarse != null) {
                 Hit refinedLow = alignLocal(centered, energy, lowVolCoarse.start, RATE / 2, "fft_lowvol");
                 if (refinedLow != null && refinedLow.score >= 0.135) return refinedLow;
+            }
+        }
+
+        // Tier 4b: Rumble-filtered whole-track coarse FFT fallback for ultra-quiet / low-rumble mic captures.
+        double[] hpScores0 = correlateCoarsePhaseFiltered(query, 0);
+        if (hpScores0 != null) {
+            double maxHp0 = 0.0;
+            for (double s : hpScores0) {
+                if (s > maxHp0) maxHp0 = s;
+            }
+            if (maxHp0 >= 0.095) {
+                double[] hpScores1 = correlateCoarsePhaseFiltered(query, 1);
+                Hit hpCoarse = evaluateCoarseScores(
+                    hpScores0, hpScores1, query.length, 0.125, 1.28, "fft_lowvol_hp");
+                if (hpCoarse != null) {
+                    Hit refinedHp = alignLocalFiltered(query, hpCoarse.start, RATE / 2, "fft_lowvol_hp");
+                    if (refinedHp != null && refinedHp.score >= 0.135) return refinedHp;
+                }
             }
         }
         return null;
@@ -620,15 +660,58 @@ final class Matcher {
         return bestScore >= 1.20 * competitor ? new Hit(low + bestRel, bestScore, method) : null;
     }
 
+    private Hit alignLocalFiltered(float[] rawQuery, int expected, int radius, String method) {
+        if (rawQuery == null) return null;
+        int low = Math.max(0, expected - radius);
+        int high = Math.min(reference.length - rawQuery.length, expected + radius);
+        if (low > high) return null;
+
+        double[] scores = correlateRangeFiltered(rawQuery, low, high);
+        if (scores == null || scores.length == 0) return null;
+        int bestRel = 0;
+        for (int rel = 1; rel < scores.length; rel++) {
+            if (scores[rel] > scores[bestRel]) bestRel = rel;
+        }
+        double bestScore = scores[bestRel];
+        double competitor = 0;
+        for (int rel = 0; rel < scores.length; rel++) {
+            if (Math.abs(rel - bestRel) > RATE / 3) {
+                competitor = Math.max(competitor, scores[rel]);
+            }
+        }
+        return bestScore >= 1.20 * competitor ? new Hit(low + bestRel, bestScore, method) : null;
+    }
+
     private double[] correlateCoarsePhase(float[] rawQuery, int phase) {
         ensureCoarseIndex();
-        float[] coarseQuery = downsample2x(rawQuery, phase);
+        return correlateCoarseBuffer(
+            downsample2x(rawQuery, phase), refCoarse, refCoarseLen, refCoarseSum, refCoarseSquares);
+    }
+
+    private double[] correlateCoarsePhaseFiltered(float[] rawQuery, int phase) {
+        ensureCoarseHpIndex();
+        if (refCoarseHp == null) return null;
+        return correlateCoarseBuffer(
+            downsample2x(highPassRumble(rawQuery), phase),
+            refCoarseHp,
+            refCoarseHp.length,
+            refCoarseHpSum,
+            refCoarseHpSquares);
+    }
+
+    private static double[] correlateCoarseBuffer(
+        float[] coarseQuery,
+        float[] coarseRef,
+        int coarseRefLen,
+        double[] coarseRefSum,
+        double[] coarseRefSquares
+    ) {
         int count = coarseQuery.length;
-        int limit = refCoarseLen - count;
-        if (limit < 0 || count == 0 || refCoarse == null) return null;
+        int limit = coarseRefLen - count;
+        if (limit < 0 || count == 0 || coarseRef == null) return null;
 
         double energy = center(coarseQuery);
-        if (energy < 1e-7) return null;
+        if (energy < 1e-9) return null;
 
         // Overlap-save segmented FFT keeps transient working memory constant (~1 MB for 8s queries)
         // instead of multi-million-sample whole-track FFT arrays that saturate Android's 512 MB heap.
@@ -643,9 +726,9 @@ final class Matcher {
         double[] scores = new double[limit + 1];
         int validPerChunk = chunkSize - count + 1;
         for (int blockStart = 0; blockStart <= limit; blockStart += validPerChunk) {
-            int segLen = Math.min(chunkSize, refCoarseLen - blockStart);
+            int segLen = Math.min(chunkSize, coarseRefLen - blockStart);
             int validCount = Math.min(validPerChunk, limit + 1 - blockStart);
-            System.arraycopy(refCoarse, blockStart, pr, 0, segLen);
+            System.arraycopy(coarseRef, blockStart, pr, 0, segLen);
             if (segLen < chunkSize) Arrays.fill(pr, segLen, chunkSize, 0f);
             Arrays.fill(pi, 0, chunkSize, 0f);
             fft(pr, pi, false);
@@ -660,8 +743,8 @@ final class Matcher {
 
             for (int rel = 0; rel < validCount; rel++) {
                 int offset = blockStart + rel;
-                double sum = refCoarseSum[offset + count] - refCoarseSum[offset];
-                double squares = refCoarseSquares[offset + count] - refCoarseSquares[offset];
+                double sum = coarseRefSum[offset + count] - coarseRefSum[offset];
+                double squares = coarseRefSquares[offset + count] - coarseRefSquares[offset];
                 scores[offset] = score(pr[rel] / chunkSize, energy, sum, squares, count);
             }
         }
@@ -783,7 +866,7 @@ final class Matcher {
         if (range < 0 || count < 2 || low < 0 || high + count > reference.length) return null;
         float[] hpQuery = highPassRumble(rawQuery);
         double energy = center(hpQuery);
-        if (energy < 1e-7) return null;
+        if (energy < 1e-9) return null;
         float[] hpRef = highPassRumble(Arrays.copyOfRange(reference, low, high + count));
         int refLen = hpRef.length;
         double[] hpSum = new double[refLen + 1];
@@ -853,7 +936,7 @@ final class Matcher {
         if (query == null || reference.length < query.length) return null;
         float[] centered = query.clone();
         double energy = center(centered);
-        if (energy < 1e-7) return null;
+        if (energy < 1e-9) return null;
 
         int low = Math.max(0, expected - radius);
         int high = Math.min(reference.length - query.length, expected + radius);
@@ -873,7 +956,7 @@ final class Matcher {
         if (query == null || reference.length < query.length) return null;
         float[] centered = query.clone();
         double energy = center(centered);
-        if (energy < 1e-7) return null;
+        if (energy < 1e-9) return null;
 
         int low = Math.max(0, expected - radius);
         int high = Math.min(reference.length - query.length, expected + radius);
@@ -900,7 +983,7 @@ final class Matcher {
         if (query == null || reference.length < query.length) return null;
         float[] centered = query.clone();
         double energy = center(centered);
-        if (energy < 1e-7) return null;
+        if (energy < 1e-9) return null;
 
         int low = Math.max(0, expected - radius);
         int high = Math.min(reference.length - query.length, expected + radius);
@@ -985,7 +1068,7 @@ final class Matcher {
         if (limit < 0 || query.length < RATE) return null;
         float[] centered = query.clone();
         double energy = center(centered);
-        if (energy < 1e-7) return null;
+        if (energy < 1e-9) return null;
         int low = Math.max(0, minSample);
         int high = Math.min(limit, maxSample);
         if (low > high) return null;
@@ -1441,7 +1524,7 @@ final class Matcher {
         if (limit < 0) return null;
         float[] centered = query.clone();
         double energy = center(centered);
-        if (energy < 1e-7) return null;
+        if (energy < 1e-9) return null;
 
         boolean hasHint = expectedHintSample >= 0 && expectedHintSample <= limit + 24 * RATE;
         Hit best = null;
@@ -1541,14 +1624,34 @@ final class Matcher {
             if (hintedLow != null) return new Hit(hintedLow.start, hintedLow.score, "loop_hint");
         }
 
-        double[] scores0 = correlateCoarsePhase(query, 0);
+        Hit bestCoarse = locateBestEffortFromCoarse(
+            query, centered, energy, limit, expectedHintSample, hasHint, false);
+        if (bestCoarse != null) return bestCoarse;
+        return locateBestEffortFromCoarse(
+            query, centered, energy, limit, expectedHintSample, hasHint, true);
+    }
+
+    private Hit locateBestEffortFromCoarse(
+        float[] query,
+        float[] centered,
+        double energy,
+        int limit,
+        int expectedHintSample,
+        boolean hasHint,
+        boolean filtered
+    ) {
+        double[] scores0 = filtered
+            ? correlateCoarsePhaseFiltered(query, 0)
+            : correlateCoarsePhase(query, 0);
         if (scores0 == null) return null;
         double maxCoarse0 = 0.0;
         for (int k = 0; k < scores0.length; k++) {
             if (scores0[k] > maxCoarse0) maxCoarse0 = scores0[k];
         }
         if (maxCoarse0 < 0.115) return null;
-        double[] scores1 = correlateCoarsePhase(query, 1);
+        double[] scores1 = filtered
+            ? correlateCoarsePhaseFiltered(query, 1)
+            : correlateCoarsePhase(query, 1);
         double maxCoarse = maxCoarse0;
         if (scores1 != null) {
             for (int k = 1; k < scores1.length; k++) {
@@ -1604,13 +1707,16 @@ final class Matcher {
         for (int i = 0; i < peakCount; i++) {
             int low = Math.max(0, peakPos[i] - RATE / 2);
             int high = Math.min(limit, peakPos[i] + RATE / 2);
-            double[] local = correlateRange(centered, energy, low, high);
+            double[] local = filtered
+                ? correlateRangeFiltered(query, low, high)
+                : correlateRange(centered, energy, low, high);
+            if (local == null || local.length == 0) continue;
             int bestRel = 0;
             for (int rel = 1; rel < local.length; rel++) {
                 if (local[rel] > local[bestRel]) bestRel = rel;
             }
             if (local[bestRel] >= 0.17) {
-                refined[i] = new Hit(low + bestRel, local[bestRel], "loop_fft");
+                refined[i] = new Hit(low + bestRel, local[bestRel], filtered ? "loop_fft_hp" : "loop_fft");
                 if (local[bestRel] > topFull) topFull = local[bestRel];
             }
         }
@@ -1635,7 +1741,7 @@ final class Matcher {
         if (query == null || reference.length < query.length) return null;
         float[] centered = query.clone();
         double energy = center(centered);
-        if (energy < 1e-7) return null;
+        if (energy < 1e-9) return null;
 
         int low = Math.max(0, expected - radiusBefore);
         int high = Math.min(reference.length - query.length, expected + radiusAfter);

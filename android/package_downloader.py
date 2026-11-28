@@ -25,11 +25,11 @@ PINS = {
         f"{TERMUX}/quickjs-ng_0.18.0_x86_64.deb",
         "a0c564bd7173c8d6a4b17120afe478e21e1a7afbfc58261337f89cd991a7c259",
     ),
-    "yt_dlp-2026.10.26-py3-none-any.whl": (
-        "https://files.pythonhosted.org/packages/7f/3d/"
-        "16ea7d5638cf585991f2c5705e8083688dde633d32d0871f2404e0f4d827/"
-        "yt_dlp-2026.10.26-py3-none-any.whl",
-        "a05c5b5d8562f7e8a62f5334348b406af4930d56d3a65f8021d14af0e22339ae",
+    "yt_dlp-2026.11.23-py3-none-any.whl": (
+        "https://files.pythonhosted.org/packages/30/1e/"
+        "f4bf64ca733135e609696c6df77a6c22c6d4909b6e293e4563ae51ea335c/"
+        "yt_dlp-2026.11.23-py3-none-any.whl",
+        "e9188e0c559905f7ee05acc1ba0b6fb3f310e7565bf6dea5f62b5300e0775e35",
     ),
     "yt_dlp_ejs-0.8.0-py3-none-any.whl": (
         "https://files.pythonhosted.org/packages/e3/bd/"
