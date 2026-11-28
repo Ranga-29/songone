@@ -329,8 +329,8 @@ final class OnlineService {
             URI endpoint = URI.create("https://cdn.shazam.com/video/v3/-/" + deviceCountry()
                 + "/iphone/" + id + "/youtube/video?q=" + query);
             HttpURLConnection connection = connect(endpoint);
-            connection.setConnectTimeout(5000);
-            connection.setReadTimeout(6000);
+            connection.setConnectTimeout(7000);
+            connection.setReadTimeout(8000);
             try {
                 JSONArray actions = readJson(connection).optJSONArray("actions");
                 if (actions == null) return null;

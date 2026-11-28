@@ -504,7 +504,7 @@ def test_fetch_surfaces_error_uses_fallback_client_and_ignores_spam_tags(tmp_pat
     assert json.loads(raw) == {"video": "https://www.youtube.com/watch?v=styp0000001"}
     assert len(seen_opts) == 2
     assert "http_chunk_size" not in seen_opts[0]
-    assert seen_opts[0]["throttledratelimit"] == 49152
+    assert seen_opts[0]["throttledratelimit"] == 24576
     assert seen_opts[1]["http_chunk_size"] == 1048576
     assert seen_opts[1]["source_address"] == "0.0.0.0"
     assert seen_opts[0]["extractor_args"]["youtube"]["player_client"] == [
@@ -804,17 +804,17 @@ def test_fast_mode_options_and_fetch_budget(tmp_path, monkeypatch):
     ed = _load_embedded_downloader(monkeypatch)
     fast_opts = ed.options(tmp_path, tmp_path / "qjs", lambda _p: None, fast_mode=True)
     assert fast_opts["format"] == ed.FAST_PLAYABLE
-    assert fast_opts["socket_timeout"] == 5
-    assert fast_opts["retries"] == 1
-    assert fast_opts["throttledratelimit"] == 49152
+    assert fast_opts["socket_timeout"] == 7
+    assert fast_opts["retries"] == 2
+    assert fast_opts["throttledratelimit"] == 24576
     assert ed.FAST_FETCH_BUDGET_S < ed.MAX_FETCH_BUDGET_S
 
     short_opts = ed.options(
         tmp_path, tmp_path / "qjs", lambda _p: None, fast_mode=True, short_track=True
     )
     assert short_opts["format"] == ed.SHORT_PLAYABLE
-    assert short_opts["socket_timeout"] == 4
-    assert short_opts["throttledratelimit"] == 49152
+    assert short_opts["socket_timeout"] == 6
+    assert short_opts["throttledratelimit"] == 24576
     assert ed.SHORT_DURATION_S == 140
     assert ed.SHORT_FETCH_BUDGET_S < ed.FAST_FETCH_BUDGET_S
 

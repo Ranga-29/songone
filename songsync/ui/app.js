@@ -1,5 +1,10 @@
 const $ = (id) => document.getElementById(id);
 
+const desktopWindow = new URLSearchParams(window.location.search).get('desktop_window');
+if (/^\d{1,5}$/.test(desktopWindow)) {
+  document.title = `Song Sync (${desktopWindow})`;
+}
+
 let currentState = null;
 let lyricsVisible = false;
 let currentTab = 'home';
@@ -839,6 +844,7 @@ async function pollState() {
   polling = true;
   try {
     const st = await api('/api/state');
+    if (st.desktop_window_ready && document.title !== 'Song Sync') document.title = 'Song Sync';
     failedPolls = 0;
     currentState = st;
     const sessionActive = Boolean(st.active || st.identifying || st.started);

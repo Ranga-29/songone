@@ -8,8 +8,11 @@
 #include <winhttp.h>
 
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
+
+namespace fs = std::filesystem;
 
 namespace songsync::http {
 namespace {
@@ -23,7 +26,8 @@ std::wstring to_wide(const std::string& s) {
 }
 
 Response request_impl(const std::wstring& method, const std::string& url, const std::string* body,
-                      int timeout_ms, const std::vector<std::pair<std::string, std::string>>& headers) {
+                      int timeout_ms, const std::vector<std::pair<std::string, std::string>>& headers,
+                      size_t max_bytes = 24 * 1024 * 1024) {
     Response res;
     std::wstring wurl = to_wide(url);
     URL_COMPONENTS uc{};
@@ -95,8 +99,16 @@ Response request_impl(const std::wstring& method, const std::string& url, const 
         std::string chunk(avail, '\0');
         DWORD read_bytes = 0;
         if (WinHttpReadData(hRequest, chunk.data(), avail, &read_bytes) && read_bytes > 0) {
+            if (res.body.size() + read_bytes > max_bytes) {
+                res.error = "Response exceeded maximum allowed size";
+                res.status = 0;
+                res.body.clear();
+                WinHttpCloseHandle(hRequest);
+                WinHttpCloseHandle(hConnect);
+                WinHttpCloseHandle(hSession);
+                return res;
+            }
             res.body.append(chunk.data(), read_bytes);
-            if (res.body.size() > 24 * 1024 * 1024) break;
         } else {
             break;
         }
@@ -121,18 +133,38 @@ Response post_json(const std::string& url, const std::string& json_body, int tim
 }
 
 bool download_file(const std::string& url, const std::string& dest_path, int timeout_ms, std::string* err) {
-    auto res = get(url, timeout_ms);
+    auto res = request_impl(L"GET", url, nullptr, timeout_ms, {}, 80 * 1024 * 1024);
     if (!res.ok()) {
         if (err) *err = res.error.empty() ? ("HTTP " + std::to_string(res.status)) : res.error;
         return false;
     }
-    std::ofstream out(path_from_utf8(dest_path), std::ios::binary | std::ios::trunc);
-    if (!out) {
-        if (err) *err = "Failed to open destination file";
+    const fs::path dest = path_from_utf8(dest_path);
+    const fs::path part = path_from_utf8(dest_path + ".part");
+    std::error_code ec;
+    fs::remove(part, ec);
+    {
+        std::ofstream out(part, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            if (err) *err = "Failed to open destination file";
+            return false;
+        }
+        out.write(res.body.data(), static_cast<std::streamsize>(res.body.size()));
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            fs::remove(part, ec);
+            if (err) *err = "Failed to write destination file";
+            return false;
+        }
+    }
+    fs::remove(dest, ec);
+    fs::rename(part, dest, ec);
+    if (ec) {
+        fs::remove(part, ec);
+        if (err) *err = "Failed to finalize downloaded file";
         return false;
     }
-    out.write(res.body.data(), static_cast<std::streamsize>(res.body.size()));
-    return out.good();
+    return true;
 }
 
 std::string url_encode(const std::string& s) {

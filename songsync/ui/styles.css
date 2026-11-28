@@ -45,20 +45,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
 }
 .brand { display: flex; align-items: center; gap: 11px; margin-inline: 6px; font-weight: 700; font-size: 1.08rem; }
 .brand-glyph {
-  width: 35px;
-  height: 35px;
-  border-radius: 10px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 2px;
-  background: var(--accent);
-  color: #fff;
+  flex-shrink: 0;
 }
-.brand-glyph i { width: 2px; height: 9px; border-radius: 2px; background: currentColor; }
-.brand-glyph i:nth-child(2) { height: 16px; }
-.brand-glyph i:nth-child(3) { height: 12px; }
-.brand-glyph i:nth-child(4) { height: 7px; }
 .nav { display: grid; gap: 6px; }
 .nav-btn {
   display: flex;

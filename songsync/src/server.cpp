@@ -138,6 +138,7 @@ int LocalServer::start() {
     listen_sock_ = static_cast<uintptr_t>(sock);
     running_ = true;
     last_heartbeat_ms_ = 0;
+    desktop_window_ready_ = false;
     accept_thread_ = std::thread(&LocalServer::accept_loop, this);
     return port;
 }
@@ -154,6 +155,10 @@ void LocalServer::stop() {
 
 bool LocalServer::ui_connected() const {
     return last_heartbeat_ms_.load() != 0;
+}
+
+void LocalServer::set_desktop_window_ready() {
+    desktop_window_ready_ = true;
 }
 
 bool LocalServer::has_recent_heartbeat() const {
@@ -252,7 +257,9 @@ void LocalServer::handle_client(uintptr_t client_sock) {
         } else if (method == "GET" && path == "/favicon.ico") {
             send_http(s, "200 OK", "image/x-icon", reinterpret_cast<const char*>(UI_ICON_ICO), UI_ICON_ICO_LEN);
         } else if (method == "GET" && path == "/api/state") {
-            send_json(s, engine_.get_state_json());
+            auto state = engine_.get_state_json();
+            state["desktop_window_ready"] = desktop_window_ready_.load();
+            send_json(s, state);
             last_heartbeat_ms_ = now_ms();
         } else if (method == "GET" && path == "/api/library") {
             std::string q = get_query_param(query_str, "q");

@@ -24,10 +24,10 @@ ALTERNATE_ALWAYS = re.compile(
     r"stage performance|audio launch|success meet|jukebox|1 hour|slowed reverb|"
     r"teaser|promo|trailer|ringtone)\b"
 )
-MAX_FETCH_BUDGET_S = 40.0
-FAST_FETCH_BUDGET_S = 20.0
+MAX_FETCH_BUDGET_S = 45.0
+FAST_FETCH_BUDGET_S = 25.0
 SHORT_DURATION_S = 140
-SHORT_FETCH_BUDGET_S = 10.0
+SHORT_FETCH_BUDGET_S = 15.0
 EXPLICIT_VERSION_RE = re.compile(r"\b(?:explicit|dirty|uncensored|nsfw|parental advisory)\b")
 CLEAN_VERSION_RE = re.compile(
     r"\b(?:clean(?:\s+(?:version|edit|mix|audio|lyrics|video))?|radio\s+(?:edit|version|mix)|censored|edited\s+version|sfw|no\s+swear(?:ing)?)\b"
@@ -229,7 +229,10 @@ def options(
             "player_client": ["tv_samsung", "visionos", "android_vr", "web"],
         }
     else:
-        yt_args = {"skip": ["translated_subs"], "player_client": ["visionos", "tv_samsung", "android_vr"]}
+        yt_args = {
+            "skip": ["translated_subs"],
+            "player_client": ["visionos", "tv_samsung", "android_vr"],
+        }
     base_fmt = (
         SHORT_PLAYABLE
         if (short_track and not high_quality)
@@ -240,7 +243,6 @@ def options(
         if high_quality
         else (f"{base_fmt}/bestaudio/best[filesize<=?48M]" if fallback else base_fmt)
     )
-    compact = fast_mode or short_track
     opts = {
         "format": fmt,
         "source_address": "0.0.0.0",
@@ -265,17 +267,17 @@ def options(
         "concurrent_fragment_downloads": 1,
         "max_filesize": MAX_BYTES,
         "socket_timeout": (
-            12
+            15
             if high_quality
             else (
-                (5 if short_track else (6 if fast_mode else 8))
+                (8 if short_track else (9 if fast_mode else 12))
                 if fallback
-                else (4 if short_track else (5 if fast_mode else 6))
+                else (6 if short_track else (7 if fast_mode else 9))
             )
         ),
-        "retries": 3 if high_quality else (1 if compact else (2 if fallback else 1)),
-        "extractor_retries": 3 if high_quality else (1 if compact else (2 if fallback else 1)),
-        "fragment_retries": 3 if high_quality else (1 if compact else (2 if fallback else 1)),
+        "retries": 3 if high_quality else (2 if fallback else (1 if short_track else 2)),
+        "extractor_retries": 3 if high_quality else (2 if fallback else (1 if short_track else 2)),
+        "fragment_retries": 3 if high_quality else (2 if fallback else (1 if short_track else 2)),
         "continuedl": True,
         "retry_sleep_functions": {
             "http": _retry_sleep,
@@ -291,7 +293,7 @@ def options(
     }
     if not high_quality and not fallback:
         # Keep primary single-stream (avoids per-MB Range reconnect stalls on mobile/VPN) and bail fast if throttled.
-        opts["throttledratelimit"] = 49152
+        opts["throttledratelimit"] = 24576
     elif fallback:
         opts["http_chunk_size"] = 1048576
     return opts
@@ -745,11 +747,15 @@ def _iter_search(
                 break
             if index == 2 and not clean_only and (fast_mode or short_track or len(seen) >= 2):
                 break
-            entries = (
-                parallel_futures[index].result()
-                if index in parallel_futures
-                else _run_search(query, **run_kwargs)
-            )
+            if index in parallel_futures:
+                try:
+                    entries = parallel_futures[index].result(timeout=12.0)
+                except concurrent.futures.TimeoutError:
+                    if err_sink is not None:
+                        err_sink("Search timed out")
+                    entries = []
+            else:
+                entries = _run_search(query, **run_kwargs)
             ranked = (
                 ranked_videos(
                     title,
@@ -1084,12 +1090,12 @@ def fetch(
                             stall_state["bytes"] = done
                             stall_state["at"] = now
                         elif now - stall_state["at"] >= (
-                            (4.5 if force_retry else 3.0)
+                            (6.5 if force_retry else 4.5)
                             if short_state["active"]
                             else (
-                                (6.0 if force_retry else 4.5)
+                                (8.5 if force_retry else 6.0)
                                 if fast_mode
-                                else (10.0 if force_retry else 8.0)
+                                else (14.0 if force_retry else 10.0)
                             )
                         ):
                             raise DownloadError(
@@ -1254,7 +1260,7 @@ def fetch(
     if high_quality:
         if still_running() and url and CANONICAL_VIDEO.fullmatch(url):
             with _quickjs_env(quickjs.parent, target.parent):
-                if download(url):
+                if download(url) or (still_running() and download(url, force_retry=True)):
                     return json.dumps({"video": url})
         return json.dumps({"error": "HQ stream unavailable."}) if active.isActive() else None
 

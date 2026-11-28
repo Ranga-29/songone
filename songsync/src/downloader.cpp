@@ -62,12 +62,14 @@ std::string run_process_capture(const std::wstring& cmdline, int timeout_ms, con
     while (true) {
         if (is_active && !is_active()) {
             TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 1000);
             break;
         }
         auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - start).count();
         if (elapsed > timeout_ms) {
             TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 1000);
             break;
         }
         DWORD avail = 0;
@@ -203,7 +205,11 @@ std::string Downloader::ensure_ytdlp(const std::string& bin_dir, std::string* st
     if (fs::exists(beside)) return path_to_utf8(beside);
 
     fs::path local = path_from_utf8(bin_dir) / "yt-dlp.exe";
-    if (fs::exists(local)) return path_to_utf8(local);
+    std::error_code ec;
+    if (fs::exists(local, ec)) {
+        if (fs::file_size(local, ec) > 65536 && !ec) return path_to_utf8(local);
+        fs::remove(local, ec);
+    }
 
     wchar_t found[MAX_PATH]{};
     if (SearchPathW(nullptr, L"yt-dlp.exe", nullptr, MAX_PATH, found, nullptr) > 0) {
@@ -211,7 +217,6 @@ std::string Downloader::ensure_ytdlp(const std::string& bin_dir, std::string* st
     }
 
     if (status_msg) *status_msg = "Setting up audio fetcher (first run)…";
-    std::error_code ec;
     fs::create_directories(local.parent_path(), ec);
     std::string err;
     if (http::download_file("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
@@ -239,9 +244,9 @@ Downloader::FetchResult Downloader::fetch(const std::string& direct_video_url, c
 
     std::string q = title + (artist.empty() ? "" : (" " + artist)) + (clean_mode ? " clean version" : " official audio");
     std::wstring search_cmd = L"\"" + utf8_to_wide(ytdlp) + L"\" --dump-json --flat-playlist --no-warnings --force-ipv4 "
-                              L"--socket-timeout " + std::to_wstring(fast_mode ? 5 : 6) + L" \"ytsearch" +
+                              L"--socket-timeout " + std::to_wstring(fast_mode ? 8 : 10) + L" --retries 1 \"ytsearch" +
                               std::to_wstring(clean_mode ? 6 : (fast_mode ? 4 : 8)) + L":" + utf8_to_wide(q) + L"\"";
-    std::string raw_search = run_process_capture(search_cmd, fast_mode ? 10000 : 14000, is_active);
+    std::string raw_search = run_process_capture(search_cmd, fast_mode ? 14000 : 18000, is_active);
     std::vector<SearchEntry> entries;
     std::istringstream iss(raw_search);
     std::string line;
@@ -268,6 +273,7 @@ Downloader::FetchResult Downloader::fetch(const std::string& direct_video_url, c
     if (candidates.empty() && !direct_video_url.empty()) candidates.push_back(direct_video_url);
 
     const auto target = path_from_utf8(target_path);
+    const auto target_part = path_from_utf8(target_path + ".part");
     for (const auto& url : candidates) {
         if (is_active && !is_active()) {
             res.error = "Cancelled";
@@ -275,12 +281,13 @@ Downloader::FetchResult Downloader::fetch(const std::string& direct_video_url, c
         }
         std::error_code ec;
         fs::remove(target, ec);
+        fs::remove(target_part, ec);
         std::wstring dl_cmd = L"\"" + utf8_to_wide(ytdlp) + L"\" --no-playlist --force-ipv4 --quiet --no-warnings "
                               L"--extractor-args \"youtube:player_client=visionos,tv_samsung\" "
                               L"-f \"bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio/best\" "
-                              L"--max-filesize 48M --socket-timeout 6 -o \"" + utf8_to_wide(target_path) + L"\" \"" +
-                              utf8_to_wide(url) + L"\"";
-        run_process_capture(dl_cmd, fast_mode ? 20000 : 32000, is_active);
+                              L"--max-filesize 48M --socket-timeout 9 --retries 2 --fragment-retries 2 -o \"" +
+                              utf8_to_wide(target_path) + L"\" \"" + utf8_to_wide(url) + L"\"";
+        run_process_capture(dl_cmd, fast_mode ? 26000 : 42000, is_active);
         if (fs::file_size(target, ec) > 4096 && !ec) {
             res.ok = true;
             res.video_url = url;
@@ -291,11 +298,12 @@ Downloader::FetchResult Downloader::fetch(const std::string& direct_video_url, c
             return res;
         }
         fs::remove(target, ec);
+        fs::remove(target_part, ec);
         std::wstring fallback_cmd = L"\"" + utf8_to_wide(ytdlp) + L"\" --no-playlist --force-ipv4 --quiet --no-warnings "
                                     L"-f \"bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio/best\" "
-                                    L"--max-filesize 48M --socket-timeout 8 -o \"" + utf8_to_wide(target_path) + L"\" \"" +
-                                    utf8_to_wide(url) + L"\"";
-        run_process_capture(fallback_cmd, fast_mode ? 20000 : 32000, is_active);
+                                    L"--max-filesize 48M --socket-timeout 12 --retries 2 --fragment-retries 2 -o \"" +
+                                    utf8_to_wide(target_path) + L"\" \"" + utf8_to_wide(url) + L"\"";
+        run_process_capture(fallback_cmd, fast_mode ? 26000 : 42000, is_active);
         if (fs::file_size(target, ec) > 4096 && !ec) {
             res.ok = true;
             res.video_url = url;

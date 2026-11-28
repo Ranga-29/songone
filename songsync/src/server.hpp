@@ -17,12 +17,14 @@ public:
     void stop();
     bool ui_connected() const;
     bool has_recent_heartbeat() const;
+    void set_desktop_window_ready();
 
 private:
     SyncEngine& engine_;
     uintptr_t listen_sock_ = ~uintptr_t(0);
     std::atomic<bool> running_{false};
     std::atomic<int64_t> last_heartbeat_ms_{0};
+    std::atomic<bool> desktop_window_ready_{false};
     std::thread accept_thread_;
     std::vector<std::future<void>> client_tasks_;
 

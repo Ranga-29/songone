@@ -87,6 +87,7 @@ endif()
 add_executable(song-sync WIN32
     src/main.cpp
     src/server.cpp
+    src/window_icon.cpp
     "${UI_BUNDLE_HPP}"
 )
 if (WIN32)

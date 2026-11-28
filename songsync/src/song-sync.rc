@@ -1,1 +1,8 @@
-1 ICON "../ui/song-sync.ico"
+#include "resource.h"
+
+IDI_SONG_SYNC ICON "../ui/song-sync.ico"
+
+STRINGTABLE
+BEGIN
+    IDS_SONG_SYNC "Song Sync"
+END
