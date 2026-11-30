@@ -888,7 +888,9 @@ def test_stream_first_reuses_the_extracted_source_for_a_file_fallback(tmp_path, 
         assert calls == expected_calls
 
 
-def test_stream_first_checks_direct_music_video_while_studio_search_is_pending(tmp_path, monkeypatch):
+def test_stream_first_checks_direct_music_video_while_studio_search_is_pending(
+    tmp_path, monkeypatch
+):
     ed = _load_embedded_downloader(monkeypatch)
     url = "https://www.youtube.com/watch?v=04tYkKUPPv4"
     release_search = threading.Event()
@@ -960,8 +962,16 @@ def test_stream_first_checks_direct_music_video_while_studio_search_is_pending(t
         state = State(accepts_stream)
         target = tmp_path / f"fast-direct-{accepts_stream}.audio"
         try:
-            result = ed.fetch(url, "Song", "Artist", target, tmp_path / "qjs", state,
-                expected_duration_s=214, stream_first=True)
+            result = ed.fetch(
+                url,
+                "Song",
+                "Artist",
+                target,
+                tmp_path / "qjs",
+                state,
+                expected_duration_s=214,
+                stream_first=True,
+            )
             assert len(state.reports) == 1
             report = state.reports[0]
             phases = report["workers"]["direct"]
@@ -1028,15 +1038,21 @@ def test_stream_first_skips_a_recording_rejected_by_the_file_matcher(tmp_path, m
             return "reject:no_matching_audio_section"
 
     monkeypatch.setattr(ed, "YoutubeDL", YoutubeDL)
-    monkeypatch.setattr(ed, "_iter_search", lambda *_args, **_kwargs: iter([wrong, wrong, wrong, correct]))
+    monkeypatch.setattr(
+        ed, "_iter_search", lambda *_args, **_kwargs: iter([wrong, wrong, wrong, correct])
+    )
     state = State()
     target = tmp_path / "alternate.audio"
-    result = ed.fetch(None, "Song", "Artist", target, tmp_path / "qjs", state, fast_mode=True, stream_first=True)
+    result = ed.fetch(
+        None, "Song", "Artist", target, tmp_path / "qjs", state, fast_mode=True, stream_first=True
+    )
     assert json.loads(result) == {"video": correct, "streamed": True}
     assert attempts == [wrong, correct]
     assert not target.exists()
 
-    retry = ed.fetch(wrong, "Song", "Artist", target, tmp_path / "qjs", state, fast_mode=True, stream_first=True)
+    retry = ed.fetch(
+        wrong, "Song", "Artist", target, tmp_path / "qjs", state, fast_mode=True, stream_first=True
+    )
     assert json.loads(retry) == {"video": correct, "streamed": True}
     assert attempts == [wrong, correct, correct]
 

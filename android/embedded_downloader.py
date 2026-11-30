@@ -976,7 +976,9 @@ def fetch(
                 per_worker[phase] = per_worker.get(phase, 0.0) + now - since
             info = {
                 "elapsed_ms": round((now - start_time) * 1000),
-                "outcome": ("stream" if winner.get("streamed") else "download") if winner else "failed",
+                "outcome": ("stream" if winner.get("streamed") else "download")
+                if winner
+                else "failed",
                 "workers": {
                     worker: {phase: round(seconds * 1000) for phase, seconds in totals.items()}
                     for worker, totals in phase_totals.items()
@@ -1264,8 +1266,12 @@ def fetch(
                             # Let the studio search finish or hand off a verified stream while
                             # reusing the already-extracted direct source as a bounded fallback.
                             set_phase("prefer_studio")
-                            search_done.wait(timeout=min(STREAM_FILE_FALLBACK_HEAD_START_S,
-                                max(0.0, deadline_ref[0] - time.monotonic())))
+                            search_done.wait(
+                                timeout=min(
+                                    STREAM_FILE_FALLBACK_HEAD_START_S,
+                                    max(0.0, deadline_ref[0] - time.monotonic()),
+                                )
+                            )
                         if not still_running():
                             return False
                         set_phase(f"dl:{vid}:download")
@@ -1372,7 +1378,9 @@ def fetch(
                 for link in candidates:
                     if not still_running() or len(tried) >= max_tries:
                         break
-                    if link in tried or (candidate_allowed is not None and not candidate_allowed(link)):
+                    if link in tried or (
+                        candidate_allowed is not None and not candidate_allowed(link)
+                    ):
                         continue
                     with winner_lock:
                         if link in rejected_candidates or link in access_blocked:
@@ -1478,7 +1486,9 @@ def fetch(
                     )
                 )
             detail_suffix = f" ({detail})" if detail else ""
-            result = {"error": f"No matching video supplied playable audio{detail_suffix}. Try a link or file."}
+            result = {
+                "error": f"No matching video supplied playable audio{detail_suffix}. Try a link or file."
+            }
             if retryable and not quick_recovery:
                 result["retryable"] = True
 
