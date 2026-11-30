@@ -1395,9 +1395,27 @@ final class Matcher {
         return out;
     }
 
+    Hit trackHintedSections(float[] query, int expected, int earliest, String method) {
+        int min = Math.max(earliest, expected - 5 * RATE);
+        int max = expected + 5 * RATE;
+        Hit candidate = trackRange(query, min, max, method + "_initial", 0.22, 1.22);
+        if (candidate != null && candidate.score >= 0.32) return candidate;
+        int half = query.length / 2;
+        if (half < 2 * RATE) return null;
+        int tolerance = RATE / 8;
+        float[] firstSection = Arrays.copyOfRange(query, 0, half);
+        Hit first = candidate == null
+            ? trackRange(firstSection, min, max, method + "_section", 0.26, 1.26)
+            : trackNear(firstSection, candidate.start, tolerance, 0.23);
+        if (first == null) return null;
+        Hit second = trackNear(Arrays.copyOfRange(query, half, query.length),
+            first.start + half, tolerance, 0.25);
+        if (second == null || Math.abs(second.start - first.start - half) > RATE / 20) return null;
+        return new Hit(first.start, Math.min(first.score, second.score), method + "_sections");
+    }
+
     /** Multi-section + tempo-mismatch verification of a candidate recording against captured mic audio. */
     VersionVerdict verifyCandidateAudio(float[] mic6k, double shazamOffsetSec, String versionKind) {
-        ensureIndex();
         if (mic6k == null || mic6k.length < 3 * RATE || reference.length < mic6k.length) {
             return new VersionVerdict(false, "UNVERIFIED", "insufficient_audio", 0, 0.0, Double.MAX_VALUE, false);
         }
@@ -1412,6 +1430,17 @@ final class Matcher {
             Hit[] candsB;
             if (Double.isFinite(shazamOffsetSec) && shazamOffsetSec >= 0.0) {
                 int hintSample = (int) Math.round(shazamOffsetSec * RATE);
+                Hit near = trackRange(mic6k, hintSample - 3 * RATE, hintSample + 3 * RATE,
+                    "ver_hint", 0.40, 1.22);
+                if (near != null) {
+                    Hit first = trackNear(partA, near.start, RATE / 6, 0.30);
+                    Hit second = trackNear(partB, near.start + half, RATE / 6, 0.30);
+                    if (first != null && second != null
+                        && Math.abs((second.start - first.start) - half) <= (60 * RATE) / 1000) {
+                        return new VersionVerdict(true, "VERIFIED", "hinted_sections_aligned",
+                            near.start, Math.min(first.score, second.score), 0.0, false);
+                    }
+                }
                 Hit nearA = trackRange(partA, hintSample - 12 * RATE, hintSample + 40 * RATE, "ver_a", 0.20, 1.15);
                 Hit nearB = trackRange(partB, hintSample + half - 12 * RATE, hintSample + half + 40 * RATE, "ver_b", 0.20, 1.15);
                 int maxHintDiff = (140 * RATE) / 1000;

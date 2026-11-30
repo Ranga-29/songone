@@ -13,8 +13,12 @@ import org.json.JSONObject;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.URI;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 public final class EmbeddedDownloader {
@@ -22,22 +26,30 @@ public final class EmbeddedDownloader {
         String verify(File candidateFile, String link, String versionKind, String title);
     }
 
+    interface StreamVerifier {
+        boolean verify(String video, HttpRangeAudioSource source);
+    }
+
     public static final class DownloadState {
         private final BooleanSupplier active;
         private final Consumer<String> stages;
         private final Supplier<String> videoLookup;
         private final CandidateVerifier verifier;
+        private final StreamVerifier streamVerifier;
+        private final Predicate<String> candidateAllowed;
 
         DownloadState(
             BooleanSupplier active,
             Consumer<String> stages,
             Supplier<String> videoLookup,
-            CandidateVerifier verifier
+            CandidateVerifier verifier, StreamVerifier streamVerifier, Predicate<String> candidateAllowed
         ) {
             this.active = active;
             this.stages = stages;
             this.videoLookup = videoLookup;
             this.verifier = verifier;
+            this.streamVerifier = streamVerifier;
+            this.candidateAllowed = candidateAllowed;
         }
 
         public boolean isActive() {
@@ -52,9 +64,28 @@ public final class EmbeddedDownloader {
             return videoLookup == null ? null : videoLookup.get();
         }
 
+        public boolean allowsCandidate(String video) {
+            return candidateAllowed == null || candidateAllowed.test(video);
+        }
+
         public String verifyCandidate(String filePath, String link, String versionKind, String title) {
             if (verifier == null || filePath == null) return "ok";
             return verifier.verify(new File(filePath), link, versionKind, title);
+        }
+
+        public boolean verifyStream(String video, String url, String headersJson) {
+            if (streamVerifier == null || !isActive()) return false;
+            try {
+                JSONObject suppliedHeaders = new JSONObject(headersJson);
+                Map<String, String> headers = new LinkedHashMap<>();
+                for (String name : new String[]{"User-Agent", "Referer", "Origin"}) {
+                    String value = suppliedHeaders.optString(name);
+                    if (!value.isEmpty()) headers.put(name, value);
+                }
+                return streamVerifier.verify(video, new HttpRangeAudioSource(URI.create(url), headers));
+            } catch (JSONException | IllegalArgumentException error) {
+                return false;
+            }
         }
     }
 
@@ -126,9 +157,19 @@ public final class EmbeddedDownloader {
         boolean cleanOnly, boolean trackIsExplicit, boolean fastMode, boolean shortTrack,
         int expectedDurationSec
     ) throws IOException {
+        return fetch(context, track, target, active, stages, videoLookup, verifier,
+            cleanOnly, trackIsExplicit, fastMode, shortTrack, expectedDurationSec, null, null);
+    }
+
+    static String fetch(
+        Context context, OnlineService.Track track, File target, BooleanSupplier active,
+        Consumer<String> stages, Supplier<String> videoLookup, CandidateVerifier verifier,
+        boolean cleanOnly, boolean trackIsExplicit, boolean fastMode, boolean shortTrack,
+        int expectedDurationSec, StreamVerifier streamVerifier, Predicate<String> candidateAllowed
+    ) throws IOException {
         return runPythonFetch(context, false, track.video, track.title, track.artist,
             target, active, stages, videoLookup, verifier, cleanOnly, trackIsExplicit,
-            fastMode, shortTrack, expectedDurationSec);
+            fastMode, shortTrack, expectedDurationSec, streamVerifier, candidateAllowed);
     }
 
     static boolean fetchHQ(
@@ -145,7 +186,7 @@ public final class EmbeddedDownloader {
         if (videoUrl == null || videoUrl.isEmpty() || !active.getAsBoolean()) return false;
         try {
             String video = runPythonFetch(context, true, videoUrl, title, artist,
-                target, active, ignored -> { }, null, null, cleanOnly, trackIsExplicit, false, false, 0);
+                target, active, ignored -> { }, null, null, cleanOnly, trackIsExplicit, false, false, 0, null, null);
             return video != null && target.isFile() && target.length() > 0;
         } catch (IOException ignored) {
             return false;
@@ -156,7 +197,7 @@ public final class EmbeddedDownloader {
         Context context, boolean highQuality, String videoUrl, String title, String artist,
         File target, BooleanSupplier active, Consumer<String> stages, Supplier<String> videoLookup,
         CandidateVerifier verifier, boolean cleanOnly, boolean trackIsExplicit, boolean fastMode,
-        boolean shortTrack, int expectedDurationSec
+        boolean shortTrack, int expectedDurationSec, StreamVerifier streamVerifier, Predicate<String> candidateAllowed
     ) throws IOException {
         if (!active.getAsBoolean()) return null;
         Context app = context.getApplicationContext();
@@ -169,7 +210,7 @@ public final class EmbeddedDownloader {
                 if (!Python.isStarted()) Python.start(new AndroidPlatform(app));
             }
             if (!active.getAsBoolean()) return null;
-            DownloadState state = new DownloadState(active, stages, videoLookup, verifier);
+            DownloadState state = new DownloadState(active, stages, videoLookup, verifier, streamVerifier, candidateAllowed);
             PyObject mod = Python.getInstance().getModule("embedded_downloader");
             PyObject result = highQuality
                 ? mod.callAttr("fetch_hq", videoUrl, title, artist,
@@ -179,14 +220,14 @@ public final class EmbeddedDownloader {
                     target.getAbsolutePath(), engine.getAbsolutePath(), state,
                     Boolean.FALSE, Boolean.valueOf(cleanOnly), Boolean.valueOf(trackIsExplicit),
                     Boolean.valueOf(fastMode), Boolean.valueOf(shortTrack),
-                    Integer.valueOf(Math.max(0, expectedDurationSec)));
+                    Integer.valueOf(Math.max(0, expectedDurationSec)), Boolean.valueOf(streamVerifier != null));
             if (!active.getAsBoolean()) return null;
             if (result == null) throw new IOException("The downloader stopped before returning audio.");
             JSONObject outcome = new JSONObject(result.toString());
             String error = outcome.optString("error");
             if (!error.isEmpty()) throw new IOException(error);
             String video = OnlineService.canonicalVideo(outcome.optString("video"));
-            if (video == null || target.length() == 0) {
+            if (video == null || (target.length() == 0 && !(streamVerifier != null && outcome.optBoolean("streamed")))) {
                 throw new IOException("The video didn’t supply playable audio.");
             }
             return video;

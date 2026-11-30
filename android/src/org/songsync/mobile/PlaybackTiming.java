@@ -665,6 +665,21 @@ final class PlaybackTiming {
         return durationMs > 0 && durationMs < SHORT_TRACK_MS;
     }
 
+    static boolean confirmWeakInitialMatch(long ageNs, double shiftMs) {
+        return ageNs >= 450_000_000L && ageNs <= 4_000_000_000L && Math.abs(shiftMs) <= 150.0;
+    }
+
+    static boolean shouldAutoScanAfterSyncLoss(
+        long msSinceRealMatch, long msUnmatchedMusic, long msQuietSinceReal,
+        boolean fastMode, boolean shortTrack, boolean speakerOutput, boolean sameRecordingRecently
+    ) {
+        if (sameRecordingRecently) return false;
+        // With speaker output, unmatched sound can be our own playback. Give the matcher
+        // and background identity check time to recover or confirm a different recording.
+        return shouldAutoScanNextSong(
+            msSinceRealMatch, msUnmatchedMusic, msQuietSinceReal, fastMode && !speakerOutput, shortTrack);
+    }
+
     static boolean shouldAutoScanNextSong(
         long msSinceRealMatch, long msUnmatchedMusic, long msQuietSinceReal, boolean fastMode
     ) {

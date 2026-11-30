@@ -805,7 +805,7 @@ def test_fast_mode_options_and_fetch_budget(tmp_path, monkeypatch):
     fast_opts = ed.options(tmp_path, tmp_path / "qjs", lambda _p: None, fast_mode=True)
     assert fast_opts["format"] == ed.FAST_PLAYABLE
     assert fast_opts["socket_timeout"] == 7
-    assert fast_opts["retries"] == 2
+    assert fast_opts["retries"] == 1
     assert fast_opts["throttledratelimit"] == 24576
     assert ed.FAST_FETCH_BUDGET_S < ed.MAX_FETCH_BUDGET_S
 
@@ -817,6 +817,210 @@ def test_fast_mode_options_and_fetch_budget(tmp_path, monkeypatch):
     assert short_opts["throttledratelimit"] == 24576
     assert ed.SHORT_DURATION_S == 140
     assert ed.SHORT_FETCH_BUDGET_S < ed.FAST_FETCH_BUDGET_S
+
+
+def test_stream_first_reuses_the_extracted_source_for_a_file_fallback(tmp_path, monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    url = "https://www.youtube.com/watch?v=stream00001"
+    media = "https://example.org/fixture.m4a"
+    calls = []
+
+    class YoutubeDL:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def extract_info(self, link, download):
+            calls.append(("extract", link, download))
+            return {
+                "title": "Song",
+                "url": media,
+                "protocol": "https",
+                "ext": "m4a",
+                "vcodec": "none",
+                "http_headers": {"User-Agent": "fixture", "Cookie": "excluded"},
+            }
+
+        def process_info(self, info):
+            calls.append(("download", info["url"]))
+            Path(self.opts["outtmpl"].replace("%(ext)s", "m4a")).write_bytes(b"fallback-audio")
+
+    monkeypatch.setattr(ed, "YoutubeDL", YoutubeDL)
+    monkeypatch.setattr(ed, "_iter_search", lambda *_args, **_kwargs: iter([]))
+
+    class State(_FakeState):
+        def __init__(self, accepts_stream):
+            super().__init__()
+            self.accepts_stream = accepts_stream
+
+        def verifyStream(self, video, url, headers):
+            calls.append(("stream", video, url, json.loads(headers)))
+            return self.accepts_stream
+
+    for accepts_stream in (True, False):
+        calls.clear()
+        destination = tmp_path / f"recording-{accepts_stream}.audio"
+        result = ed.fetch(
+            url,
+            "Song",
+            "Artist",
+            destination,
+            tmp_path / "qjs",
+            State(accepts_stream),
+            stream_first=True,
+        )
+        expected_calls = [
+            ("extract", url, False),
+            ("stream", url, media, {"User-Agent": "fixture"}),
+        ]
+        if accepts_stream:
+            assert json.loads(result) == {"video": url, "streamed": True}
+            assert not destination.exists()
+        else:
+            assert json.loads(result) == {"video": url}
+            assert destination.read_bytes() == b"fallback-audio"
+            expected_calls.append(("download", media))
+        assert calls == expected_calls
+
+
+def test_stream_first_skips_a_recording_rejected_by_the_file_matcher(tmp_path, monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    wrong = "https://www.youtube.com/watch?v=wrong000001"
+    correct = "https://www.youtube.com/watch?v=right000001"
+    attempts = []
+
+    class YoutubeDL:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def extract_info(self, link, download):
+            attempts.append(link)
+            return {
+                "title": "Song",
+                "url": f"https://example.org/{link.split('=')[-1]}.m4a",
+                "protocol": "https",
+                "ext": "m4a",
+                "vcodec": "none",
+            }
+
+        def process_info(self, _info):
+            Path(self.opts["outtmpl"].replace("%(ext)s", "m4a")).write_bytes(b"candidate")
+
+    class State(_FakeState):
+        def __init__(self):
+            super().__init__()
+            self.rejected = set()
+
+        def allowsCandidate(self, video):
+            return video not in self.rejected
+
+        def verifyStream(self, video, *_args):
+            return video == correct
+
+        def verifyCandidate(self, _path, video, *_args):
+            assert video == wrong
+            self.rejected.add(video)
+            return "reject:no_matching_audio_section"
+
+    monkeypatch.setattr(ed, "YoutubeDL", YoutubeDL)
+    monkeypatch.setattr(ed, "_iter_search", lambda *_args, **_kwargs: iter([wrong, correct]))
+    state = State()
+    target = tmp_path / "alternate.audio"
+    result = ed.fetch(None, "Song", "Artist", target, tmp_path / "qjs", state, stream_first=True)
+    assert json.loads(result) == {"video": correct, "streamed": True}
+    assert attempts == [wrong, correct]
+    assert not target.exists()
+
+    retry = ed.fetch(wrong, "Song", "Artist", target, tmp_path / "qjs", state, stream_first=True)
+    assert json.loads(retry) == {"video": correct, "streamed": True}
+    assert attempts == [wrong, correct, correct]
+
+
+def test_search_tries_another_video_before_retrying_a_forbidden_stream(tmp_path, monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    forbidden = "https://www.youtube.com/watch?v=blocked0001"
+    alternate = "https://www.youtube.com/watch?v=sources0001"
+    attempts = []
+
+    class YoutubeDL:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def download(self, links):
+            attempts.append(links[0])
+            if links[0] == forbidden:
+                raise RuntimeError("HTTP Error 403: Forbidden")
+            Path(self.opts["outtmpl"].replace("%(ext)s", "m4a")).write_bytes(b"alternate-audio")
+
+    monkeypatch.setattr(ed, "YoutubeDL", YoutubeDL)
+    monkeypatch.setattr(ed, "_iter_search", lambda *_args, **_kwargs: iter([forbidden, alternate]))
+    target = tmp_path / "alternate.audio"
+    raw = ed.fetch(None, "Song", "Artist", target, tmp_path / "qjs", _FakeState(), fast_mode=True)
+    assert json.loads(raw) == {"video": alternate}
+    assert attempts == [forbidden, alternate]
+    assert target.read_bytes() == b"alternate-audio"
+
+
+def test_fetch_does_not_publish_a_candidate_after_verification_times_out(tmp_path, monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    monkeypatch.setattr(ed, "FAST_FETCH_BUDGET_S", 0.2)
+    monkeypatch.setattr(ed, "VERIFY_GRACE_S", 0.1)
+    target = tmp_path / "late.audio"
+    released = threading.Event()
+    worker_done = threading.Event()
+
+    class State(_FakeState):
+        def verifyCandidate(self, _path, _link, _kind, _title):
+            released.wait(timeout=2.0)
+            return "ok"
+
+    class YoutubeDL:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def download(self, _links):
+            Path(self.opts["outtmpl"].replace("%(ext)s", "m4a")).write_bytes(b"delayed-audio")
+
+    original_move = ed.shutil.move
+
+    def reject_late_move(*args, **kwargs):
+        worker_done.set()
+        return original_move(*args, **kwargs)
+
+    monkeypatch.setattr(ed.shutil, "move", reject_late_move)
+    monkeypatch.setattr(ed, "YoutubeDL", YoutubeDL)
+    monkeypatch.setattr(ed, "_iter_search", lambda *_args, **_kwargs: iter([]))
+    url = "https://www.youtube.com/watch?v=verify00001"
+    try:
+        raw = ed.fetch(url, "Song", "Artist", target, tmp_path / "qjs", State(), fast_mode=True)
+        assert "timed out at verify:verify00001" in json.loads(raw)["error"]
+    finally:
+        released.set()
+    assert not worker_done.wait(timeout=0.2)
+    assert not target.exists()
 
 
 def test_fetch_does_not_abort_during_post_download_verification(tmp_path, monkeypatch):

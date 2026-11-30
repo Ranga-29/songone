@@ -24,8 +24,9 @@ ALTERNATE_ALWAYS = re.compile(
     r"stage performance|audio launch|success meet|jukebox|1 hour|slowed reverb|"
     r"teaser|promo|trailer|ringtone)\b"
 )
-MAX_FETCH_BUDGET_S = 45.0
-FAST_FETCH_BUDGET_S = 25.0
+MAX_FETCH_BUDGET_S = 36.0
+FAST_FETCH_BUDGET_S = 20.0
+VERIFY_GRACE_S = 8.0
 SHORT_DURATION_S = 140
 SHORT_FETCH_BUDGET_S = 15.0
 EXPLICIT_VERSION_RE = re.compile(r"\b(?:explicit|dirty|uncensored|nsfw|parental advisory)\b")
@@ -243,6 +244,7 @@ def options(
         if high_quality
         else (f"{base_fmt}/bestaudio/best[filesize<=?48M]" if fallback else base_fmt)
     )
+    retries = 3 if high_quality else (1 if fast_mode or short_track else 2)
     opts = {
         "format": fmt,
         "source_address": "0.0.0.0",
@@ -275,9 +277,9 @@ def options(
                 else (6 if short_track else (7 if fast_mode else 9))
             )
         ),
-        "retries": 3 if high_quality else (2 if fallback else (1 if short_track else 2)),
-        "extractor_retries": 3 if high_quality else (2 if fallback else (1 if short_track else 2)),
-        "fragment_retries": 3 if high_quality else (2 if fallback else (1 if short_track else 2)),
+        "retries": retries,
+        "extractor_retries": retries,
+        "fragment_retries": retries,
         "continuedl": True,
         "retry_sleep_functions": {
             "http": _retry_sleep,
@@ -876,6 +878,7 @@ def fetch(
     fast_mode=False,
     short_track=False,
     expected_duration_s=0,
+    stream_first=False,
 ):
     if not active.isActive():
         return None
@@ -896,11 +899,14 @@ def fetch(
     winner_event = threading.Event()
     search_done = threading.Event()
     winner = {}
-    rejected_candidates = []
+    rejected_candidates = set()
+    access_blocked = set()
     last_errors = []
+    fetch_closed = threading.Event()
     active_phases = {}
     phase_state = threading.local()
     attempted = set()
+    primary_finished = set()
     skip_direct = bool(clean_only and track_is_explicit)
     strict_clean_state = {"active": bool(clean_only and track_is_explicit)}
     remaining = [1 if skip_direct else 2]
@@ -917,8 +923,10 @@ def fetch(
     )
     deadline_ref = [start_time + budget_s]
     verifying_count = [0]
+    stream_attempts = [0]
 
     last_meta = {}
+    candidate_allowed = getattr(active, "allowsCandidate", None)
 
     def set_phase(label):
         worker = getattr(phase_state, "worker", None)
@@ -937,10 +945,20 @@ def fetch(
         with winner_lock:
             if cleaned not in last_errors:
                 last_errors.append(cleaned)
+            link = getattr(phase_state, "link", None)
+            if link and (
+                "confirm you" in cleaned.lower()
+                and "bot" in cleaned.lower()
+                or "sign in to confirm" in cleaned.lower()
+            ):
+                access_blocked.add(link)
 
     def still_running():
         return (
-            not winner_event.is_set() and active.isActive() and time.monotonic() < deadline_ref[0]
+            not fetch_closed.is_set()
+            and not winner_event.is_set()
+            and active.isActive()
+            and time.monotonic() < deadline_ref[0]
         )
 
     def url_filter(info, *, incomplete=False):
@@ -1016,6 +1034,7 @@ def fetch(
                 and isinstance(dur, (int, float))
                 and (dur > expected_duration_s * 1.25 or dur < expected_duration_s * 0.96)
             ):
+                phase_state.deferred = True
                 record_error("Preferring studio/lyric audio over music video.")
                 return "Preferring studio/lyric audio over music video."
         if _language_penalty(set(video_title.split()), expected_langs) is None:
@@ -1052,17 +1071,80 @@ def fetch(
             raise DownloadError("Audio exceeds 48 MB")
 
     def claim_url(link, force_retry=False):
+        if candidate_allowed is not None and not candidate_allowed(link):
+            return False
         with winner_lock:
             if not still_running():
                 return False
-            if not force_retry and link in attempted:
+            attempt = (link, force_retry)
+            if attempt in attempted or link in rejected_candidates or link in access_blocked:
                 return False
-            attempted.add(link)
+            if force_retry and link not in primary_finished:
+                return False
+            attempted.add(attempt)
             return True
+
+    def publish(audio, link, verified=False):
+        with winner_lock:
+            deadline = deadline_ref[0] + (VERIFY_GRACE_S if verified else 0.0)
+            if (
+                fetch_closed.is_set()
+                or winner_event.is_set()
+                or not active.isActive()
+                or time.monotonic() >= deadline
+            ):
+                return False
+            shutil.move(audio, target)
+            winner["video"] = link
+            winner_event.set()
+            done_cond.notify_all()
+            return True
+
+    def try_stream(info, link, vid):
+        media_url = info.get("url") or ""
+        if (
+            not media_url.startswith("https://")
+            or info.get("protocol") != "https"
+            or info.get("ext") not in {"m4a", "webm"}
+            or info.get("vcodec") != "none"
+        ):
+            return False
+        headers = info.get("http_headers") or {}
+        with verify_lock:
+            with winner_lock:
+                if not still_running() or stream_attempts[0] >= 2:
+                    return False
+                stream_attempts[0] += 1
+                verifying_count[0] += 1
+            set_phase(f"buffer:{vid}")
+            try:
+                accepted = active.verifyStream(
+                    link,
+                    media_url,
+                    json.dumps(
+                        {
+                            name: headers[name]
+                            for name in ("User-Agent", "Referer", "Origin")
+                            if name in headers
+                        }
+                    ),
+                )
+                with winner_lock:
+                    if not accepted or fetch_closed.is_set() or not active.isActive():
+                        return False
+                    winner.update(video=link, streamed=True)
+                    winner_event.set()
+                    done_cond.notify_all()
+                    return True
+            finally:
+                with winner_lock:
+                    verifying_count[0] -= 1
+                    done_cond.notify_all()
 
     def download(link, force_retry=False):
         if not claim_url(link, force_retry=force_retry):
             return False
+        phase_state.link = link
         vid = link.rsplit("v=", 1)[-1][:11]
         set_phase(f"dl:{vid}:extract")
         try:
@@ -1102,20 +1184,30 @@ def fetch(
                                 f"Stream stalled at {min(100, int(done * 100 / total)) if total > 0 else 0}%"
                             )
 
-                with YoutubeDL(
-                    options(
-                        folder,
-                        quickjs,
-                        _progress,
-                        base_filter=url_filter,
-                        high_quality=high_quality,
-                        fallback=force_retry,
-                        err_sink=record_error,
-                        fast_mode=fast_mode,
-                        short_track=short_state["active"],
-                    )
-                ) as downloader:
-                    downloader.download([link])
+                opts = options(
+                    folder,
+                    quickjs,
+                    _progress,
+                    base_filter=url_filter,
+                    high_quality=high_quality,
+                    fallback=force_retry,
+                    err_sink=record_error,
+                    fast_mode=fast_mode,
+                    short_track=short_state["active"],
+                )
+                with YoutubeDL(opts) as downloader:
+                    if stream_first:
+                        info = downloader.extract_info(link, download=False)
+                        if not info or url_filter(info):
+                            return False
+                        if try_stream(info, link, vid):
+                            return True
+                        if not still_running():
+                            return False
+                        set_phase(f"dl:{vid}:download")
+                        downloader.process_info(info)
+                    else:
+                        downloader.download([link])
                 audio = _find_downloaded_audio(folder)
                 if audio is None:
                     record_error("Downloaded file missing or unsupported media header.")
@@ -1131,40 +1223,35 @@ def fetch(
                 )
                 verifier = getattr(active, "verifyCandidate", None)
                 if verifier is not None and not high_quality:
-                    # Serialize audio decode + Matcher verification across worker threads to avoid heap/CPU contention.
                     with verify_lock:
-                        if not still_running():
-                            return False
                         with winner_lock:
+                            if not still_running():
+                                return False
                             verifying_count[0] += 1
                         set_phase(f"verify:{vid}")
                         try:
                             verdict = str(
                                 verifier(str(audio), link, version_kind, cand_title) or ""
                             )
-                        except Exception:
-                            verdict = ""
+                            if verdict.startswith("reject:"):
+                                with winner_lock:
+                                    rejected_candidates.add(link)
+                                record_error(verdict)
+                                return False
+                            return publish(audio, link, verified=True)
                         finally:
                             with winner_lock:
-                                verifying_count[0] = max(0, verifying_count[0] - 1)
+                                verifying_count[0] -= 1
                                 done_cond.notify_all()
-                    if verdict.startswith("reject:"):
-                        reason = f"{link} -> {verdict}"
-                        with winner_lock:
-                            rejected_candidates.append(reason)
-                        record_error(verdict)
-                        return False
-                with winner_lock:
-                    if winner_event.is_set() or not active.isActive():
-                        return False
-                    shutil.move(audio, target)
-                    winner["video"] = link
-                    winner_event.set()
-                    done_cond.notify_all()
-                    return True
+                return publish(audio, link)
         except Exception as exc:
             record_error(exc)
             return False
+        finally:
+            if not force_retry:
+                with winner_lock:
+                    primary_finished.add(link)
+            phase_state.link = None
 
     def run_direct():
         phase_state.worker = "direct"
@@ -1177,9 +1264,9 @@ def fetch(
                     direct_url = lookup() if lookup is not None else None
                 if still_running() and direct_url and CANONICAL_VIDEO.fullmatch(direct_url):
                     if not download(direct_url) and still_running():
-                        # If direct was deferred because it was a music video while search ran,
-                        # wait for search to finish before falling back to the music video.
-                        if not search_done.is_set():
+                        # A transport failure can use the fallback immediately. A video deferred
+                        # in favor of studio audio still waits for the search.
+                        if getattr(phase_state, "deferred", False) and not search_done.is_set():
                             remaining_s = max(0.0, deadline_ref[0] - time.monotonic())
                             search_done.wait(timeout=remaining_s)
                         if still_running():
@@ -1220,15 +1307,11 @@ def fetch(
                     tried.append(link)
                     if download(link):
                         return
-                    if len(tried) == 1 and still_running():
-                        with winner_lock:
-                            was_verified_reject = any(
-                                item.startswith(f"{link} ->") for item in rejected_candidates
-                            )
-                        if not was_verified_reject and download(link, force_retry=True):
-                            return
-                if tried and still_running():
-                    download(tried[0], force_retry=True)
+                for link in tried:
+                    if not still_running():
+                        break
+                    if download(link, force_retry=True):
+                        return
                 if (
                     clean_only
                     and strict_clean_state["active"]
@@ -1265,7 +1348,9 @@ def fetch(
         return json.dumps({"error": "HQ stream unavailable."}) if active.isActive() else None
 
     active.stage(
-        "Searching for a clean version… Keep the source playing."
+        "Finding a seekable audio stream… Keep the source playing."
+        if stream_first
+        else "Searching for a clean version… Keep the source playing."
         if clean_only
         else "Fetching audio from both sources… Keep the source playing."
     )
@@ -1282,20 +1367,29 @@ def fetch(
             not winner_event.is_set()
             and active.isActive()
             and remaining[0] > 0
-            and time.monotonic() < (deadline_ref[0] + (15.0 if verifying_count[0] > 0 else 0.0))
+            and time.monotonic()
+            < (deadline_ref[0] + (VERIFY_GRACE_S if verifying_count[0] > 0 else 0.0))
         ):
             done_cond.wait(timeout=0.1)
+        fetch_closed.set()
         if winner_event.is_set():
-            return json.dumps({"video": winner["video"]})
+            return json.dumps(winner)
         if not active.isActive():
             return None
         phase_summary = ", ".join(active_phases.values())
         timeout_note = f"timed out at {phase_summary}" if phase_summary else "timed out"
-        detail = (
-            last_errors[-1]
-            if last_errors
-            else (timeout_note if time.monotonic() >= deadline_ref[0] else "")
-        )
+        if active_phases and time.monotonic() >= deadline_ref[0]:
+            detail = timeout_note
+        else:
+            transport_error = next(
+                (
+                    err
+                    for err in reversed(last_errors)
+                    if "403" in err or "sign in to confirm" in err.lower()
+                ),
+                "",
+            )
+            detail = transport_error or (last_errors[-1] if last_errors else "")
     if detail:
         return json.dumps(
             {"error": f"No matching video supplied playable audio ({detail}). Try a link or file."}

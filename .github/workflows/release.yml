@@ -40,9 +40,43 @@ jobs:
           path: dist/desktop/song-sync.exe
           if-no-files-found: error
 
+  build-android:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install Android SDK Platform 35 & Build-Tools 35.0.1
+        run: |
+          $sdkmanager = Join-Path $env:ANDROID_HOME 'cmdline-tools/latest/bin/sdkmanager.bat'
+          if (-not (Test-Path $sdkmanager)) {
+            $found = Get-ChildItem $env:ANDROID_HOME -Filter sdkmanager.bat -Recurse -File | Select-Object -First 1
+            if (-not $found) { throw 'sdkmanager.bat not found under ANDROID_HOME' }
+            $sdkmanager = $found.FullName
+          }
+          ("y`n" * 10) | & $sdkmanager --licenses | Out-Null
+          & $sdkmanager "platforms;android-35" "build-tools;35.0.1"
+          if ($LASTEXITCODE -ne 0) { throw "sdkmanager failed ($LASTEXITCODE)" }
+      - name: Run Android JVM Tests
+        run: pwsh -NoProfile -File scripts/run_android_tests.ps1
+      - name: Build Android APK
+        run: pwsh -NoProfile -File android/build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: song-sync-android-apk
+          path: dist/android/song-sync-preview.apk
+          if-no-files-found: error
+
   publish:
     if: github.ref_type == 'tag'
-    needs: build-windows
+    needs: [build-windows, build-android]
     runs-on: windows-latest
     environment: windows-release
     permissions:
@@ -52,6 +86,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: song-sync-windows-x64
+          path: release
+      - uses: actions/download-artifact@v4
+        with:
+          name: song-sync-android-apk
           path: release
       - name: Authenticate for Windows code signing
         if: vars.WINDOWS_SIGNING_ENABLED == 'true'
@@ -85,4 +123,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$env:TAG" release/song-sync.exe --repo "$env:GITHUB_REPOSITORY" --verify-tag --generate-notes
+        run: gh release create "$env:TAG" release/song-sync.exe release/song-sync-preview.apk --repo "$env:GITHUB_REPOSITORY" --verify-tag --generate-notes

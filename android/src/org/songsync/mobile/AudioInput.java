@@ -3,6 +3,7 @@ package org.songsync.mobile;
 import android.content.Context;
 import android.media.AudioFormat;
 import android.media.MediaCodec;
+import android.media.MediaDataSource;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
 import android.net.Uri;
@@ -13,6 +14,7 @@ import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
 final class AudioInput {
@@ -27,24 +29,131 @@ final class AudioInput {
         final int sampleRate;
         final int channels;
         final int totalFrames;
+        final int firstFrame;
+        private final int mediaDurationMs;
 
         Decoded(float[] matching, short[][] pcmChunks, int sampleRate, int channels, int totalFrames) {
+            this(matching, pcmChunks, sampleRate, channels, totalFrames, 0, 0);
+        }
+
+        Decoded(float[] matching, short[][] pcmChunks, int sampleRate, int channels,
+            int totalFrames, int firstFrame, int mediaDurationMs) {
             this.matching = matching;
             this.pcmChunks = pcmChunks;
             this.sampleRate = sampleRate;
             this.channels = channels;
             this.totalFrames = totalFrames;
+            this.firstFrame = firstFrame;
+            this.mediaDurationMs = mediaDurationMs;
         }
 
         int durationMs() {
+            return mediaDurationMs > 0 ? mediaDurationMs : bufferedEndMs();
+        }
+
+        int bufferedEndMs() {
             return sampleRate <= 0 ? 0 : (int) Math.round(1000.0 * totalFrames / sampleRate);
         }
 
         short sampleAt(int frame, int channel) {
-            if (frame < 0 || frame >= totalFrames) return 0;
-            int chunk = frame / CHUNK_FRAMES;
-            int offset = (frame % CHUNK_FRAMES) * channels + (channels == 1 ? 0 : channel);
+            if (frame < firstFrame || frame >= totalFrames) return 0;
+            int localFrame = frame - firstFrame;
+            int chunk = localFrame / CHUNK_FRAMES;
+            int offset = (localFrame % CHUNK_FRAMES) * channels + (channels == 1 ? 0 : channel);
             return pcmChunks[chunk][offset];
+        }
+    }
+
+    static final class Stream {
+        private final MediaDataSource source;
+        private volatile boolean closed;
+        private volatile int requestedEndMs;
+        volatile Decoded audio;
+        volatile boolean done;
+        volatile IOException error;
+        volatile String phase = "opening";
+
+        Stream(MediaDataSource source, long startUs) {
+            this.source = source;
+            this.requestedEndMs = (int) (startUs / 1000L) + 14_000;
+            Thread worker = new Thread(() -> decode(startUs), "song-sync stream decoder");
+            worker.setDaemon(true);
+            worker.start();
+        }
+
+        private void decode(long startUs) {
+            MediaExtractor extractor = new MediaExtractor();
+            try {
+                extractor.setDataSource(source);
+                phase = "seeking";
+                AudioInput.decode(extractor, () -> !closed, startUs, this);
+                if (source instanceof HttpRangeAudioSource) {
+                    error = ((HttpRangeAudioSource) source).failure();
+                }
+            } catch (IOException | RuntimeException failure) {
+                IOException transport = source instanceof HttpRangeAudioSource
+                    ? ((HttpRangeAudioSource) source).failure() : null;
+                error = transport != null ? transport : new IOException("Audio streaming was interrupted.", failure);
+            } finally {
+                try {
+                    extractor.release();
+                } finally {
+                    close();
+                    synchronized (this) {
+                        done = true;
+                        notifyAll();
+                    }
+                }
+            }
+        }
+
+        synchronized Decoded awaitBuffer(int minimumEndMs, long deadlineNs, BooleanSupplier active)
+            throws IOException {
+            requestThrough(minimumEndMs);
+            while (active.getAsBoolean() && !done && System.nanoTime() < deadlineNs) {
+                if (error != null) throw error;
+                if (audio != null && audio.bufferedEndMs() >= minimumEndMs) return audio;
+                awaitUpdate();
+            }
+            if (error != null) throw error;
+            return active.getAsBoolean() ? audio : null;
+        }
+
+        void requestThrough(int positionMs) {
+            if (positionMs > requestedEndMs) requestedEndMs = positionMs;
+        }
+
+        boolean hasEnoughBuffered(int bufferedEndMs, int durationMs) {
+            return bufferedEndMs >= requestedEndMs && durationMs - bufferedEndMs > 300;
+        }
+
+        synchronized void awaitDemand(int bufferedEndMs, int durationMs) throws IOException {
+            while (!closed && requestedEndMs < durationMs && requestedEndMs - bufferedEndMs < 2500) {
+                awaitUpdate();
+            }
+        }
+
+        synchronized void awaitUpdate() throws IOException {
+            try {
+                wait(40L);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Audio streaming was cancelled.", interrupted);
+            }
+        }
+
+        synchronized void publish(Decoded decoded) {
+            if (closed) return;
+            audio = decoded;
+            notifyAll();
+        }
+
+        void close() {
+            closed = true;
+            try {
+                source.close();
+            } catch (IOException ignored) {
+            }
         }
     }
 
@@ -219,11 +328,12 @@ final class AudioInput {
             }
         }
 
-        short[][] finish() {
+        short[][] snapshot() {
+            short[][] snapshot = chunks.toArray(new short[chunks.size() + (chunkFrames > 0 ? 1 : 0)][]);
             if (chunkFrames > 0) {
-                chunks.add(Arrays.copyOf(current, chunkFrames * channels));
+                snapshot[snapshot.length - 1] = Arrays.copyOf(current, chunkFrames * channels);
             }
-            return chunks.toArray(new short[0][]);
+            return snapshot;
         }
     }
 
@@ -253,9 +363,18 @@ final class AudioInput {
 
     static Decoded decodeAudio(Context context, Uri uri, BooleanSupplier active) throws IOException {
         MediaExtractor extractor = new MediaExtractor();
-        MediaCodec codec = null;
         try {
             extractor.setDataSource(context, uri, null);
+            return decode(extractor, active, 0L, null);
+        } finally {
+            extractor.release();
+        }
+    }
+
+    private static Decoded decode(MediaExtractor extractor, BooleanSupplier active, long startUs, Stream stream)
+        throws IOException {
+        MediaCodec codec = null;
+        try {
             MediaFormat format = null;
             String mime = null;
             for (int i = 0; i < extractor.getTrackCount(); i++) {
@@ -269,13 +388,33 @@ final class AudioInput {
                 }
             }
             if (format == null) throw new IOException("This file has no playable audio.");
+            long durationUs = format.containsKey(MediaFormat.KEY_DURATION) ? format.getLong(MediaFormat.KEY_DURATION) : 0L;
+            if (stream != null) {
+                if (durationUs <= 0 || durationUs > 720_000_000L || startUs >= durationUs) {
+                    throw new IOException("The audio stream has an unsupported duration.");
+                }
+                if (startUs > 0) extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
+            }
             codec = MediaCodec.createDecoderByType(mime);
             codec.configure(format, null, null, 0);
             codec.start();
-            return decodeFrames(extractor, codec, format, active);
+            AtomicReference<IOException> feedFailure = new AtomicReference<>();
+            if (stream != null) stream.phase = "decoding";
+            Thread feeder = stream == null ? null : feedStreamInput(extractor, codec, active, feedFailure);
+            try {
+                return decodeFrames(extractor, codec, format, active, stream, (int) (durationUs / 1000L), feedFailure);
+            } finally {
+                if (feeder != null && feeder.isAlive()) {
+                    stream.close();
+                    try {
+                        feeder.join(4000L);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
         } finally {
             if (codec != null) codec.release();
-            extractor.release();
         }
     }
 
@@ -285,12 +424,46 @@ final class AudioInput {
         return (short) Math.round(clamped * 32767.0f);
     }
 
+    private static boolean queueSample(MediaExtractor extractor, MediaCodec codec, int index) throws IOException {
+        ByteBuffer input = codec.getInputBuffer(index);
+        if (input == null) throw new IOException("Audio decoder input is unavailable.");
+        int bytes = extractor.readSampleData(input, 0);
+        if (bytes < 0) {
+            codec.queueInputBuffer(index, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+            return false;
+        }
+        codec.queueInputBuffer(index, 0, bytes, extractor.getSampleTime(), 0);
+        extractor.advance();
+        return true;
+    }
+
+    private static Thread feedStreamInput(
+        MediaExtractor extractor, MediaCodec codec, BooleanSupplier active, AtomicReference<IOException> failure
+    ) {
+        Thread feeder = new Thread(() -> {
+            try {
+                while (active.getAsBoolean()) {
+                    int index = codec.dequeueInputBuffer(10_000L);
+                    if (index >= 0 && !queueSample(extractor, codec, index)) return;
+                }
+            } catch (IOException | RuntimeException error) {
+                if (active.getAsBoolean()) failure.set(new IOException("Audio stream input stopped.", error));
+            }
+        }, "song-sync stream input");
+        feeder.setDaemon(true);
+        feeder.start();
+        return feeder;
+    }
+
     private static Decoded decodeFrames(
-        MediaExtractor extractor, MediaCodec codec, MediaFormat format, BooleanSupplier active
+        MediaExtractor extractor, MediaCodec codec, MediaFormat format, BooleanSupplier active,
+        Stream stream, int mediaDurationMs, AtomicReference<IOException> feedFailure
     ) throws IOException {
         Reference reference = new Reference();
         int sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE);
         int channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+        int firstFrame = 0;
+        int lastPublished = 0;
         if (channels < 1) throw new IOException("This audio file has no channels.");
         int encoding = format.containsKey(MediaFormat.KEY_PCM_ENCODING)
             ? format.getInteger(MediaFormat.KEY_PCM_ENCODING)
@@ -308,25 +481,18 @@ final class AudioInput {
         short[] shortBuf = new short[4096];
         float[] floatBuf = new float[4096];
         while (active.getAsBoolean() && !outputDone) {
+            IOException inputError = feedFailure.get();
+            if (inputError != null) throw inputError;
             boolean queuedAny = false;
-            while (!inputDone) {
+            while (stream == null && !inputDone) {
                 int inIdx = codec.dequeueInputBuffer(0);
                 if (inIdx < 0) break;
                 queuedAny = true;
-                ByteBuffer input = codec.getInputBuffer(inIdx);
-                if (input == null) throw new IOException("Audio decoder input is unavailable.");
-                int bytes = extractor.readSampleData(input, 0);
-                if (bytes < 0) {
-                    codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
-                    inputDone = true;
-                } else {
-                    codec.queueInputBuffer(inIdx, 0, bytes, extractor.getSampleTime(), 0);
-                    extractor.advance();
-                }
+                inputDone = !queueSample(extractor, codec, inIdx);
             }
             boolean drainedAny = false;
             while (active.getAsBoolean()) {
-                long timeoutUs = (!queuedAny && !drainedAny) ? 2000L : 0L;
+                long timeoutUs = (!queuedAny && !drainedAny) ? (stream != null ? 10_000L : 2000L) : 0L;
                 int index = codec.dequeueOutputBuffer(info, timeoutUs);
                 if (index == MediaCodec.INFO_TRY_AGAIN_LATER) {
                     break;
@@ -357,6 +523,9 @@ final class AudioInput {
                 ByteBuffer output = codec.getOutputBuffer(index);
                 if (output != null && info.size > 0
                     && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                    if (stream != null && pcm.totalFrames == 0) {
+                        firstFrame = (int) Math.round(Math.max(0, info.presentationTimeUs) * pcm.sampleRate / 1_000_000.0);
+                    }
                     output.order(ByteOrder.nativeOrder());
                     output.position(info.offset);
                     output.limit(info.offset + info.size);
@@ -425,6 +594,16 @@ final class AudioInput {
                     }
                 }
                 codec.releaseOutputBuffer(index, false);
+                if (stream != null && pcm.totalFrames > lastPublished) {
+                    int bufferedEndMs = (int) Math.round(1000.0 * (firstFrame + pcm.totalFrames) / pcm.sampleRate);
+                    boolean enough = stream.hasEnoughBuffered(bufferedEndMs, mediaDurationMs);
+                    if (enough || pcm.totalFrames - lastPublished >= pcm.sampleRate * (lastPublished == 0 ? 14 : 3)) {
+                        stream.publish(snapshot(reference, pcm, firstFrame, mediaDurationMs));
+                        lastPublished = pcm.totalFrames;
+                    }
+                    if (enough) stream.awaitDemand(bufferedEndMs, mediaDurationMs);
+                }
+                lastOutput = System.nanoTime();
                 if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                     outputDone = true;
                     break;
@@ -434,13 +613,40 @@ final class AudioInput {
                 throw new IOException("Audio decoding stalled.");
             }
         }
-        return new Decoded(
-            Arrays.copyOf(reference.samples, reference.size),
-            pcm.finish(),
-            pcm.sampleRate,
-            pcm.channels,
-            pcm.totalFrames
-        );
+        Decoded decoded = snapshot(reference, pcm, firstFrame, stream == null ? 0 : mediaDurationMs);
+        if (stream != null) stream.publish(decoded);
+        return decoded;
+    }
+
+    private static Decoded snapshot(Reference reference, PcmAccumulator pcm, int firstFrame, int mediaDurationMs) {
+        int firstSample = (int) Math.round(firstFrame * (double) Matcher.RATE / pcm.sampleRate);
+        float[] matching = new float[firstSample + reference.size];
+        System.arraycopy(reference.samples, 0, matching, firstSample, reference.size);
+        return new Decoded(matching, pcm.snapshot(), pcm.sampleRate, pcm.channels,
+            firstFrame + pcm.totalFrames, firstFrame, mediaDurationMs);
+    }
+
+    static Matcher.Hit findStreamingLock(Decoded audio, Matcher matcher, float[] query, double hintedSec) {
+        int origin = (int) Math.round(audio.firstFrame * (double) Matcher.RATE / audio.sampleRate);
+        return matcher.trackHintedSections(query, (int) Math.round(hintedSec * Matcher.RATE), origin, "stream");
+    }
+
+    static float[] matchingPcm16k(short[] samples) throws IOException {
+        Reference reference = new Reference();
+        Downsampler downsampler = new Downsampler(OnlineFingerprint.RATE);
+        for (short sample : samples) downsampler.feedReference(sample / 32768f, reference);
+        return Arrays.copyOf(reference.samples, reference.size);
+    }
+    static double captureDbfs(float[] samples) {
+        if (samples == null || samples.length == 0) return -180.0;
+        double energy = 0.0;
+        for (float sample : samples) energy += (double) sample * sample;
+        return 10.0 * Math.log10(Math.max(energy / samples.length, 1e-18));
+    }
+
+    static boolean hasStreamingHeadroom(Decoded audio, double positionMs) {
+        double startMs = audio.firstFrame * 1000.0 / audio.sampleRate;
+        return positionMs >= startMs && audio.bufferedEndMs() - positionMs >= 1500.0;
     }
 
     /**

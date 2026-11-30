@@ -9,6 +9,11 @@ public class RecognitionStateTest {
         }
         check(RecognitionState.Phase.values().length == 9, "Expected 9 recognition phases");
 
+        int rate = 16_000;
+        check(RecognitionState.lookupWindowStart(6 * rate, rate, true) == 0, "Early probes use all captured audio");
+        check(RecognitionState.lookupWindowStart(13 * rate, rate, true) == 5 * rate, "Fast probes use fresh audio");
+        check(RecognitionState.lookupWindowStart(18 * rate, rate, false) == 6 * rate, "Normal probes preserve longer clips");
+
         // Evidence agreement validates both key and monotonic timeline continuity.
         check(RecognitionState.RecognitionEvidence.agrees(
             "k1", 10.0, 1_000_000_000L,

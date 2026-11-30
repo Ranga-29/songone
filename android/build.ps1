@@ -2,7 +2,9 @@ param(
     [string] $AndroidJar,
     [string] $BuildTools,
     [string] $Jdk,
-    [string] $Python
+    [string] $Python,
+    [switch] $StreamingPreview,
+    [switch] $StreamingQa
 )
 
 $ErrorActionPreference = 'Stop'
@@ -65,7 +67,22 @@ $resources = Join-Path $stage 'resources.zip'
 $packer = Join-Path $PSScriptRoot 'pack_apk.py'
 $unsigned = Join-Path $stage 'unsigned.apk'
 $aligned = Join-Path $stage 'aligned.apk'
+$manifest = Join-Path $PSScriptRoot 'AndroidManifest.xml'
 $apk = Join-Path $output 'song-sync-preview.apk'
+if ($StreamingPreview -or $StreamingQa) {
+    $apk = Join-Path $output $(if ($StreamingQa) { 'song-sync-streaming-qa.apk' } else { 'song-sync-streaming-preview.apk' })
+    $previewManifest = Join-Path $stage 'AndroidManifest.xml'
+    [xml] $preview = Get-Content -LiteralPath $manifest -Raw
+    $androidNs = 'http://schemas.android.com/apk/res/android'
+    $preview.manifest.SetAttribute('package', $(if ($StreamingQa) { 'org.songsync.mobile.streaming.qa' } else { 'org.songsync.mobile.streaming' }))
+    [void] $preview.manifest.SetAttribute('versionCode', $androidNs, '48')
+    [void] $preview.manifest.SetAttribute('versionName', $androidNs, '0.26.4-streaming')
+    [void] $preview.manifest.application.SetAttribute('label', $androidNs, $(if ($StreamingQa) { 'Song Sync Streaming Test' } else { 'Song Sync Streaming' }))
+    [void] $preview.manifest.application.activity.SetAttribute('name', $androidNs, 'org.songsync.mobile.MainActivity')
+    [void] $preview.manifest.application.service.SetAttribute('name', $androidNs, 'org.songsync.mobile.PlaybackKeepAliveService')
+    $preview.Save($previewManifest)
+    $manifest = $previewManifest
+}
 $sources = (Get-ChildItem (Join-Path $PSScriptRoot 'src') -Recurse -Filter '*.java' -File).FullName
 $java = Join-Path $Jdk 'bin/java.exe'
 
@@ -77,7 +94,7 @@ Run-Native $java (@('-cp', (Join-Path $BuildTools 'lib/d8.jar'), 'com.android.to
 $aapt = Join-Path $BuildTools 'aapt2.exe'
 Run-Native $aapt @('compile', '--dir', (Join-Path $PSScriptRoot 'res'), '-o', $resources)
 Run-Native $aapt @('link', '-I', $AndroidJar,
-    '--manifest', (Join-Path $PSScriptRoot 'AndroidManifest.xml'), '-o', $compiled, $resources)
+    '--manifest', $manifest, '-o', $compiled, $resources)
 Run-Native $Python @($packer, 'pack', $compiled, $stage, $unsigned)
 Run-Native (Join-Path $BuildTools 'zipalign.exe') @('-P', '16', '-f', '4', $unsigned, $aligned)
 

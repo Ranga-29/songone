@@ -19,11 +19,15 @@ public final class MatcherTest {
         }
         check(matcher.locate(query), offset);
         check(matcher.track(Arrays.copyOf(query, 3 * rate), offset - 149, Matcher.TRACK_RADIUS * 2), offset);
+        check(matcher.trackHintedSections(query, offset + 2 * rate, 0, "hint"), offset);
 
         float[] unrelated = new float[6 * rate];
         for (int i = 0; i < unrelated.length; i++) unrelated[i] = random.nextFloat() - 0.5f;
         if (matcher.locate(unrelated) != null || matcher.locate(new float[6 * rate]) != null) {
             throw new AssertionError("Noise or silence was accepted.");
+        }
+        if (matcher.trackHintedSections(unrelated, offset, 0, "hint") != null) {
+            throw new AssertionError("Unrelated audio aligned to a recognition hint.");
         }
         System.arraycopy(track, offset, track, 18 * rate, 6 * rate);
         if (matcher.locate(query) != null) throw new AssertionError("Ambiguous position was accepted.");

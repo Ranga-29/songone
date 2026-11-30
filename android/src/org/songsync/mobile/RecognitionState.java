@@ -5,6 +5,10 @@ package org.songsync.mobile;
  * and adaptive low-volume normalization with soft limiting.
  */
 final class RecognitionState {
+    static int lookupWindowStart(int capturedSamples, int captureRate, boolean fast) {
+        return Math.max(0, capturedSamples - (fast ? 8 : 12) * captureRate);
+    }
+
     enum Phase {
         LISTENING,
         IDENTIFYING,

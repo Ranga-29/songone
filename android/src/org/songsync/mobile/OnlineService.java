@@ -176,6 +176,10 @@ final class OnlineService {
     }
 
     static Recognition recognizeDetails(short[] samples, BooleanSupplier active) throws IOException {
+        return recognizeDetails(samples, active, Long.MAX_VALUE);
+    }
+
+    static Recognition recognizeDetails(short[] samples, BooleanSupplier active, long deadlineNs) throws IOException {
         String fingerprint = OnlineFingerprint.encode(samples);
         if (fingerprint == null || !active.getAsBoolean()) return null;
         try {
@@ -187,7 +191,8 @@ final class OnlineService {
                 .put("timestamp", System.currentTimeMillis())
                 .put("timezone", tz == null || tz.isEmpty() ? "UTC" : tz)
                 .put("context", new JSONObject()).put("geolocation", new JSONObject());
-            JSONObject answer = tag(payload);
+            JSONObject answer = tag(payload, deadlineNs);
+            if (!active.getAsBoolean()) return null;
             JSONObject track = answer.optJSONObject("track");
             if (track == null) return null;
             String title = track.optString("title").trim();
@@ -295,7 +300,7 @@ final class OnlineService {
     }
 
     // Discovery request format follows the MIT ShazamIO client. No credential is required.
-    static JSONObject tag(JSONObject payload) throws IOException, JSONException {
+    private static JSONObject tag(JSONObject payload, long deadlineNs) throws IOException, JSONException {
         String id = UUID.randomUUID().toString().toUpperCase(Locale.ROOT);
         String requestId = UUID.randomUUID().toString().toUpperCase(Locale.ROOT);
         String endpoint = "https://amp.shazam.com/discovery/v5/en-US/" + deviceCountry()
@@ -304,6 +309,12 @@ final class OnlineService {
             + "&shazamapiversion=v3&sharehub=true&hubv5minorversion=v5.1&hidelb=true&video=v3";
         HttpURLConnection connection = connect(URI.create(endpoint));
         try {
+            if (deadlineNs != Long.MAX_VALUE) {
+                int remainingMs = (int) ((deadlineNs - System.nanoTime()) / 1_000_000L);
+                if (remainingMs <= 0) throw new java.net.SocketTimeoutException("Recognition deadline elapsed.");
+                connection.setConnectTimeout(Math.min(3000, Math.max(1, remainingMs / 2)));
+                connection.setReadTimeout(Math.min(4000, Math.max(1, remainingMs / 2)));
+            }
             connection.setRequestMethod("POST");
             connection.setRequestProperty("Content-Type", "application/json");
             connection.setRequestProperty("X-Shazam-Platform", "IPHONE");

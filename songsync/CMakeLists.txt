@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(song-sync VERSION 0.26.0 LANGUAGES CXX)
+project(song-sync VERSION 0.27.0 LANGUAGES CXX)
 if (WIN32)
     enable_language(RC)
 endif()
