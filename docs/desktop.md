@@ -1,10 +1,10 @@
-# songsync Desktop Guide
+# songone Desktop Guide
 
 [Back to the project README](../README.md)
 
 ## Download & Run (Zero Setup)
 
-The Windows desktop app ships as one executable (`song-sync.exe`). It opens in a dedicated Microsoft Edge app window, or in your default browser if the Edge window cannot open. The interface connects to Song Sync on your own PC.
+The Windows desktop app ships as one executable (`song-sync.exe`). It opens in a dedicated Microsoft Edge app window, or in your default browser if the Edge window cannot open. The interface connects to songone on your own PC.
 
 1. Download `song-sync.exe` from [GitHub Releases](https://github.com/Ranga-29/songsync/releases).
 2. Double-click `song-sync.exe`.

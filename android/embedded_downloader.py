@@ -26,9 +26,11 @@ ALTERNATE_ALWAYS = re.compile(
 )
 MAX_FETCH_BUDGET_S = 36.0
 FAST_FETCH_BUDGET_S = 20.0
+RECOVERY_FETCH_BUDGET_S = 12.0
 VERIFY_GRACE_S = 8.0
 SHORT_DURATION_S = 140
 SHORT_FETCH_BUDGET_S = 15.0
+STREAM_FILE_FALLBACK_HEAD_START_S = 2.0
 EXPLICIT_VERSION_RE = re.compile(r"\b(?:explicit|dirty|uncensored|nsfw|parental advisory)\b")
 CLEAN_VERSION_RE = re.compile(
     r"\b(?:clean(?:\s+(?:version|edit|mix|audio|lyrics|video))?|radio\s+(?:edit|version|mix)|censored|edited\s+version|sfw|no\s+swear(?:ing)?)\b"
@@ -879,6 +881,7 @@ def fetch(
     short_track=False,
     expected_duration_s=0,
     stream_first=False,
+    quick_recovery=False,
 ):
     if not active.isActive():
         return None
@@ -904,6 +907,8 @@ def fetch(
     last_errors = []
     fetch_closed = threading.Event()
     active_phases = {}
+    phase_clocks = {}
+    phase_totals = {}
     phase_state = threading.local()
     attempted = set()
     primary_finished = set()
@@ -921,22 +926,67 @@ def fetch(
             else (FAST_FETCH_BUDGET_S if fast_mode else MAX_FETCH_BUDGET_S)
         )
     )
+    if quick_recovery and not high_quality:
+        budget_s = min(budget_s, RECOVERY_FETCH_BUDGET_S)
+    verify_grace_s = min(VERIFY_GRACE_S, 3.0) if quick_recovery else VERIFY_GRACE_S
     deadline_ref = [start_time + budget_s]
     verifying_count = [0]
     stream_attempts = [0]
 
     last_meta = {}
     candidate_allowed = getattr(active, "allowsCandidate", None)
+    report_timings = getattr(active, "fetchTimings", None) if not high_quality else None
 
     def set_phase(label):
         worker = getattr(phase_state, "worker", None)
         if not worker:
             return
         with winner_lock:
+            if fetch_closed.is_set():
+                return
+            if report_timings is not None:
+                phase = label.split(":", 1)[0] if label else None
+                if phase == "dl":
+                    phase = "extract" if label.endswith(":extract") else "transfer"
+                elif label == "direct:lookup":
+                    phase = "lookup"
+                elif phase == "queue":
+                    phase = label.replace(":", "_", 1)
+                previous = phase_clocks.get(worker)
+                if previous is None or phase != previous[0]:
+                    now = time.monotonic()
+                    if previous is not None:
+                        old_phase, since = previous
+                        per_worker = phase_totals.setdefault(worker, {})
+                        per_worker[old_phase] = per_worker.get(old_phase, 0.0) + now - since
+                    if phase is None:
+                        phase_clocks.pop(worker, None)
+                    else:
+                        phase_clocks[worker] = (phase, now)
             if label:
                 active_phases[worker] = label
             else:
                 active_phases.pop(worker, None)
+
+    def finish_timing_report():
+        with winner_lock:
+            now = time.monotonic()
+            for worker, (phase, since) in phase_clocks.items():
+                per_worker = phase_totals.setdefault(worker, {})
+                per_worker[phase] = per_worker.get(phase, 0.0) + now - since
+            info = {
+                "elapsed_ms": round((now - start_time) * 1000),
+                "outcome": ("stream" if winner.get("streamed") else "download") if winner else "failed",
+                "workers": {
+                    worker: {phase: round(seconds * 1000) for phase, seconds in totals.items()}
+                    for worker, totals in phase_totals.items()
+                },
+            }
+        try:
+            report_timings(json.dumps(info, separators=(",", ":")))
+        except Exception:
+            # Diagnostics cannot turn a successful transfer into a retry.
+            pass
 
     def record_error(reason):
         cleaned = _clean_error(reason)
@@ -959,6 +1009,26 @@ def fetch(
             and not winner_event.is_set()
             and active.isActive()
             and time.monotonic() < deadline_ref[0]
+        )
+
+    def prefer_studio(info):
+        if (
+            high_quality
+            or fast_mode
+            or getattr(phase_state, "worker", None) != "direct"
+            or search_done.is_set()
+        ):
+            return False
+        kind = classify_version_kind(
+            info.get("title") or "",
+            info.get("channel") or info.get("uploader") or "",
+            info.get("tags") or (),
+        )
+        duration = info.get("duration")
+        return kind in {"movie_version", "music_video"} or (
+            expected_duration_s >= 120
+            and isinstance(duration, (int, float))
+            and (duration > expected_duration_s * 1.25 or duration < expected_duration_s * 0.96)
         )
 
     def url_filter(info, *, incomplete=False):
@@ -1020,23 +1090,10 @@ def fetch(
         ):
             record_error("Skipping truncated or partial clip.")
             return "Skipping truncated or partial clip."
-        if (
-            not high_quality
-            and not fast_mode
-            and getattr(phase_state, "worker", None) == "direct"
-            and not search_done.is_set()
-        ):
-            cand_kind = classify_version_kind(
-                info.get("title") or "", channel, info.get("tags") or ()
-            )
-            if cand_kind in {"movie_version", "music_video"} or (
-                expected_duration_s >= 120
-                and isinstance(dur, (int, float))
-                and (dur > expected_duration_s * 1.25 or dur < expected_duration_s * 0.96)
-            ):
-                phase_state.deferred = True
-                record_error("Preferring studio/lyric audio over music video.")
-                return "Preferring studio/lyric audio over music video."
+        if not stream_first and prefer_studio(info):
+            phase_state.deferred = True
+            record_error("Preferring studio/lyric audio over music video.")
+            return "Preferring studio/lyric audio over music video."
         if _language_penalty(set(video_title.split()), expected_langs) is None:
             record_error("Skipping mismatched language version.")
             return "Skipping mismatched language version."
@@ -1086,7 +1143,7 @@ def fetch(
 
     def publish(audio, link, verified=False):
         with winner_lock:
-            deadline = deadline_ref[0] + (VERIFY_GRACE_S if verified else 0.0)
+            deadline = deadline_ref[0] + (verify_grace_s if verified else 0.0)
             if (
                 fetch_closed.is_set()
                 or winner_event.is_set()
@@ -1110,6 +1167,7 @@ def fetch(
         ):
             return False
         headers = info.get("http_headers") or {}
+        set_phase("queue:buffer")
         with verify_lock:
             with winner_lock:
                 if not still_running() or stream_attempts[0] >= 2:
@@ -1202,6 +1260,12 @@ def fetch(
                             return False
                         if try_stream(info, link, vid):
                             return True
+                        if still_running() and prefer_studio(info):
+                            # Let the studio search finish or hand off a verified stream while
+                            # reusing the already-extracted direct source as a bounded fallback.
+                            set_phase("prefer_studio")
+                            search_done.wait(timeout=min(STREAM_FILE_FALLBACK_HEAD_START_S,
+                                max(0.0, deadline_ref[0] - time.monotonic())))
                         if not still_running():
                             return False
                         set_phase(f"dl:{vid}:download")
@@ -1223,6 +1287,7 @@ def fetch(
                 )
                 verifier = getattr(active, "verifyCandidate", None)
                 if verifier is not None and not high_quality:
+                    set_phase("queue:verify")
                     with verify_lock:
                         with winner_lock:
                             if not still_running():
@@ -1252,6 +1317,8 @@ def fetch(
                 with winner_lock:
                     primary_finished.add(link)
             phase_state.link = None
+            if not winner_event.is_set():
+                set_phase("search" if getattr(phase_state, "worker", None) == "search" else None)
 
     def run_direct():
         phase_state.worker = "direct"
@@ -1267,6 +1334,7 @@ def fetch(
                         # A transport failure can use the fallback immediately. A video deferred
                         # in favor of studio audio still waits for the search.
                         if getattr(phase_state, "deferred", False) and not search_done.is_set():
+                            set_phase("prefer_studio")
                             remaining_s = max(0.0, deadline_ref[0] - time.monotonic())
                             search_done.wait(timeout=remaining_s)
                         if still_running():
@@ -1304,6 +1372,11 @@ def fetch(
                 for link in candidates:
                     if not still_running() or len(tried) >= max_tries:
                         break
+                    if link in tried or (candidate_allowed is not None and not candidate_allowed(link)):
+                        continue
+                    with winner_lock:
+                        if link in rejected_candidates or link in access_blocked:
+                            continue
                     tried.append(link)
                     if download(link):
                         return
@@ -1368,33 +1441,50 @@ def fetch(
             and active.isActive()
             and remaining[0] > 0
             and time.monotonic()
-            < (deadline_ref[0] + (VERIFY_GRACE_S if verifying_count[0] > 0 else 0.0))
+            < (deadline_ref[0] + (verify_grace_s if verifying_count[0] > 0 else 0.0))
         ):
             done_cond.wait(timeout=0.1)
         fetch_closed.set()
         if winner_event.is_set():
-            return json.dumps(winner)
-        if not active.isActive():
+            result = winner
+        elif not active.isActive():
             return None
-        phase_summary = ", ".join(active_phases.values())
-        timeout_note = f"timed out at {phase_summary}" if phase_summary else "timed out"
-        if active_phases and time.monotonic() >= deadline_ref[0]:
-            detail = timeout_note
         else:
-            transport_error = next(
-                (
-                    err
-                    for err in reversed(last_errors)
-                    if "403" in err or "sign in to confirm" in err.lower()
-                ),
-                "",
-            )
-            detail = transport_error or (last_errors[-1] if last_errors else "")
-    if detail:
-        return json.dumps(
-            {"error": f"No matching video supplied playable audio ({detail}). Try a link or file."}
-        )
-    return json.dumps({"error": "No matching video supplied playable audio. Try a link or file."})
+            phase_summary = ", ".join(active_phases.values())
+            timeout_note = f"timed out at {phase_summary}" if phase_summary else "timed out"
+            if active_phases and time.monotonic() >= deadline_ref[0]:
+                detail = timeout_note
+                retryable = any(
+                    phase.startswith("dl:") or phase in {"search", "direct:lookup"}
+                    for phase in active_phases.values()
+                )
+            else:
+                transport_error = next(
+                    (
+                        err
+                        for err in reversed(last_errors)
+                        if "403" in err or "sign in to confirm" in err.lower()
+                    ),
+                    "",
+                )
+                detail = transport_error or (last_errors[-1] if last_errors else "")
+                retryable = bool(
+                    re.search(
+                        r"timed out|timeout|connection reset|connection abort|unable to resolve|"
+                        r"temporary failure in name resolution|network is unreachable|stream stalled at|"
+                        r"http(?: error)? (?:500|502|503|504)\b",
+                        detail,
+                        re.IGNORECASE,
+                    )
+                )
+            detail_suffix = f" ({detail})" if detail else ""
+            result = {"error": f"No matching video supplied playable audio{detail_suffix}. Try a link or file."}
+            if retryable and not quick_recovery:
+                result["retryable"] = True
+
+    if report_timings is not None and active.isActive():
+        finish_timing_report()
+    return json.dumps(result)
 
 
 def fetch_hq(

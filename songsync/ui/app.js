@@ -2,7 +2,7 @@ const $ = (id) => document.getElementById(id);
 
 const desktopWindow = new URLSearchParams(window.location.search).get('desktop_window');
 if (/^\d{1,5}$/.test(desktopWindow)) {
-  document.title = `Song Sync (${desktopWindow})`;
+  document.title = `songone (${desktopWindow})`;
 }
 
 let currentState = null;
@@ -17,7 +17,7 @@ async function api(path, method = 'GET', body = null) {
     opts.body = JSON.stringify(body);
   }
   const res = await fetch(path, opts);
-  if (!res.ok) throw new Error(`Song Sync returned ${res.status}`);
+  if (!res.ok) throw new Error(`songone returned ${res.status}`);
   return res.json();
 }
 
@@ -383,7 +383,7 @@ function openTimingModal() {
   openModal('Sync timing', (body) => {
     const off = currentState?.settings?.manual_offset_ms || 0;
     body.innerHTML = `
-      <p class="modal-copy">If Song Sync sounds ahead of the nearby music, delay playback. If it sounds behind, advance playback.</p>
+      <p class="modal-copy">If songone sounds ahead of the nearby music, delay playback. If it sounds behind, advance playback.</p>
       <div class="setting-row">
         <span>Current offset</span>
         <strong id="modal-offset-val">${off >= 0 ? '+' : ''}${off} ms</strong>
@@ -679,7 +679,7 @@ async function refreshLibrary() {
       });
     });
     row.querySelector('[data-act=delete]').onclick = () => confirmLibraryChange(
-      'Delete playlist?', `Remove the playlist “${pl.name}” and its song list from Song Sync.`,
+      'Delete playlist?', `Remove the playlist “${pl.name}” and its song list from songone.`,
       'Delete playlist', '/api/playlist/delete', { playlist_id: pl.id },
     );
     plEl.appendChild(row);
@@ -747,7 +747,7 @@ async function refreshLibrary() {
       });
     });
     row.querySelector('[data-act="del"]').onclick = () => confirmLibraryChange(
-      'Remove audio file?', `Remove “${s.title}” and its playlist entries from Song Sync.`,
+      'Remove audio file?', `Remove “${s.title}” and its playlist entries from songone.`,
       'Remove file', '/api/upload/delete', { id: s.id },
     );
     upEl.appendChild(row);
@@ -844,7 +844,7 @@ async function pollState() {
   polling = true;
   try {
     const st = await api('/api/state');
-    if (st.desktop_window_ready && document.title !== 'Song Sync') document.title = 'Song Sync';
+    if (st.desktop_window_ready && document.title !== 'songone') document.title = 'songone';
     failedPolls = 0;
     currentState = st;
     const sessionActive = Boolean(st.active || st.identifying || st.started);
@@ -926,7 +926,7 @@ async function pollState() {
       document.querySelector('.mic-pill .status-dot').classList.remove('live');
       $('player-status-row').classList.remove('hidden');
       $('player-status-dot').classList.remove('live');
-      $('player-status').textContent = 'Connection lost. Reopen Song Sync.';
+      $('player-status').textContent = 'Connection lost. Reopen songone.';
     }
   } finally {
     polling = false;

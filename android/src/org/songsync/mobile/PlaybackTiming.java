@@ -571,6 +571,10 @@ final class PlaybackTiming {
         return anchorMs + (nowNs - anchorNs) / 1_000_000.0 * rate;
     }
 
+    static int samplesBeforeTrackStart(double positionMs, int querySamples, int sampleRate) {
+        return (int) Math.min(querySamples, Math.max(0, Math.ceil(-positionMs * sampleRate / 1000.0)));
+    }
+
     static long captureEnd(long timestampNs, long timestampFrame, long frames, int rate) {
         return timestampNs + (frames - timestampFrame) * 1_000_000_000L / rate;
     }

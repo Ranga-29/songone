@@ -4,5 +4,5 @@ IDI_SONG_SYNC ICON "../ui/song-sync.ico"
 
 STRINGTABLE
 BEGIN
-    IDS_SONG_SYNC "Song Sync"
+    IDS_SONG_SYNC "songone"
 END

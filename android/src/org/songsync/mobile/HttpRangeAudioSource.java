@@ -9,6 +9,7 @@ import java.net.HttpURLConnection;
 import java.net.URI;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -35,6 +36,7 @@ final class HttpRangeAudioSource extends MediaDataSource {
 
     @Override
     public synchronized long getSize() throws IOException {
+        if (closed) throw new IOException("Audio stream closed.");
         if (length < 0) block(0);
         return length;
     }
@@ -56,6 +58,34 @@ final class HttpRangeAudioSource extends MediaDataSource {
     private byte[] block(long start) throws IOException {
         byte[] existing = blocks.get(start);
         if (existing != null) return existing;
+        try {
+            byte[] data = readRangeWithRetry(() -> fetchBlock(start), () -> !closed);
+            blocks.put(start, data);
+            if (blocks.size() > 4) blocks.remove(blocks.keySet().iterator().next());
+            return data;
+        } catch (IOException error) {
+            failure = error;
+            throw error;
+        }
+    }
+
+    interface RangeRead {
+        byte[] read() throws IOException;
+    }
+
+    static byte[] readRangeWithRetry(RangeRead request, BooleanSupplier active) throws IOException {
+        try {
+            return request.read();
+        } catch (IOException error) {
+            if (!active.getAsBoolean() || (!(error instanceof EOFException) && !DownloadRetry.isNetworkFailure(error))) {
+                throw error;
+            }
+            return request.read();
+        }
+    }
+
+    private byte[] fetchBlock(long start) throws IOException {
+        if (closed) throw new IOException("Audio stream closed.");
         long requestedEnd = start + BLOCK_BYTES - 1;
         HttpURLConnection connection = (HttpURLConnection) uri.toURL().openConnection();
         connection.setInstanceFollowRedirects(false);
@@ -83,12 +113,7 @@ final class HttpRangeAudioSource extends MediaDataSource {
                 }
             }
             length = size;
-            blocks.put(start, data);
-            if (blocks.size() > 4) blocks.remove(blocks.keySet().iterator().next());
             return data;
-        } catch (IOException error) {
-            failure = error;
-            throw error;
         } finally {
             connection.disconnect();
         }

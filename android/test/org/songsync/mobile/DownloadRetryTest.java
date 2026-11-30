@@ -38,6 +38,27 @@ public class DownloadRetryTest {
         check(waits.size() == 2 && waits.get(0) == 2_000L && waits.get(1) == 4_000L,
             "Expected 2s then 4s backoff waits");
 
+        calls[0] = 0;
+        waits.clear();
+        DownloadRetry.runWithRetry(5, () -> true, ms -> {
+            throw new AssertionError("A recoverable fetch should retry immediately");
+        }, attempt -> {
+            calls[0]++;
+            if (attempt == 1) throw new DownloadRetry.RecoverableFetchError("source timed out");
+        }, (attempt, max, delay, error) -> waits.add(delay));
+        check(calls[0] == 2 && waits.size() == 1 && waits.get(0) == 0L,
+            "A fresh connection recovered the first fetch failure");
+        calls[0] = 0;
+        try {
+            DownloadRetry.runWithRetry(5, () -> true, attempt -> {
+                calls[0]++;
+                throw new DownloadRetry.RecoverableFetchError("source timed out");
+            }, null);
+            throw new AssertionError("Expected failure after the recovery attempt");
+        } catch (DownloadRetry.RecoverableFetchError expected) {
+            check(calls[0] == 2, "A failed recovery must not restart the downloader again");
+        }
+
         // Cancels cleanly without throwing when active becomes false.
         final AtomicBoolean active = new AtomicBoolean(true);
         calls[0] = 0;

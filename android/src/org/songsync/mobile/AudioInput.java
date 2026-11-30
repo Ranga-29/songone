@@ -407,7 +407,7 @@ final class AudioInput {
                 if (feeder != null && feeder.isAlive()) {
                     stream.close();
                     try {
-                        feeder.join(4000L);
+                        feeder.join(7000L);
                     } catch (InterruptedException interrupted) {
                         Thread.currentThread().interrupt();
                     }
@@ -609,7 +609,8 @@ final class AudioInput {
                     break;
                 }
             }
-            if (!outputDone && !drainedAny && System.nanoTime() - lastOutput > 5_000_000_000L) {
+            long stallLimitNs = stream == null ? 5_000_000_000L : 14_000_000_000L;
+            if (!outputDone && !drainedAny && System.nanoTime() - lastOutput > stallLimitNs) {
                 throw new IOException("Audio decoding stalled.");
             }
         }

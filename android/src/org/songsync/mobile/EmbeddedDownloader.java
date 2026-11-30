@@ -37,12 +37,14 @@ public final class EmbeddedDownloader {
         private final CandidateVerifier verifier;
         private final StreamVerifier streamVerifier;
         private final Predicate<String> candidateAllowed;
+        private final Consumer<String> timings;
 
         DownloadState(
             BooleanSupplier active,
             Consumer<String> stages,
             Supplier<String> videoLookup,
-            CandidateVerifier verifier, StreamVerifier streamVerifier, Predicate<String> candidateAllowed
+            CandidateVerifier verifier, StreamVerifier streamVerifier, Predicate<String> candidateAllowed,
+            Consumer<String> timings
         ) {
             this.active = active;
             this.stages = stages;
@@ -50,6 +52,7 @@ public final class EmbeddedDownloader {
             this.verifier = verifier;
             this.streamVerifier = streamVerifier;
             this.candidateAllowed = candidateAllowed;
+            this.timings = timings;
         }
 
         public boolean isActive() {
@@ -58,6 +61,10 @@ public final class EmbeddedDownloader {
 
         public void stage(String message) {
             stages.accept(message);
+        }
+
+        public void fetchTimings(String json) {
+            if (timings != null && isActive()) timings.accept(json);
         }
 
         public String lookupVideo() {
@@ -158,18 +165,19 @@ public final class EmbeddedDownloader {
         int expectedDurationSec
     ) throws IOException {
         return fetch(context, track, target, active, stages, videoLookup, verifier,
-            cleanOnly, trackIsExplicit, fastMode, shortTrack, expectedDurationSec, null, null);
+            cleanOnly, trackIsExplicit, fastMode, shortTrack, expectedDurationSec, null, null, false, null);
     }
 
     static String fetch(
         Context context, OnlineService.Track track, File target, BooleanSupplier active,
         Consumer<String> stages, Supplier<String> videoLookup, CandidateVerifier verifier,
         boolean cleanOnly, boolean trackIsExplicit, boolean fastMode, boolean shortTrack,
-        int expectedDurationSec, StreamVerifier streamVerifier, Predicate<String> candidateAllowed
+        int expectedDurationSec, StreamVerifier streamVerifier, Predicate<String> candidateAllowed,
+        boolean quickRecovery, Consumer<String> timings
     ) throws IOException {
         return runPythonFetch(context, false, track.video, track.title, track.artist,
             target, active, stages, videoLookup, verifier, cleanOnly, trackIsExplicit,
-            fastMode, shortTrack, expectedDurationSec, streamVerifier, candidateAllowed);
+            fastMode, shortTrack, expectedDurationSec, streamVerifier, candidateAllowed, quickRecovery, timings);
     }
 
     static boolean fetchHQ(
@@ -186,7 +194,7 @@ public final class EmbeddedDownloader {
         if (videoUrl == null || videoUrl.isEmpty() || !active.getAsBoolean()) return false;
         try {
             String video = runPythonFetch(context, true, videoUrl, title, artist,
-                target, active, ignored -> { }, null, null, cleanOnly, trackIsExplicit, false, false, 0, null, null);
+                target, active, ignored -> { }, null, null, cleanOnly, trackIsExplicit, false, false, 0, null, null, false, null);
             return video != null && target.isFile() && target.length() > 0;
         } catch (IOException ignored) {
             return false;
@@ -197,7 +205,8 @@ public final class EmbeddedDownloader {
         Context context, boolean highQuality, String videoUrl, String title, String artist,
         File target, BooleanSupplier active, Consumer<String> stages, Supplier<String> videoLookup,
         CandidateVerifier verifier, boolean cleanOnly, boolean trackIsExplicit, boolean fastMode,
-        boolean shortTrack, int expectedDurationSec, StreamVerifier streamVerifier, Predicate<String> candidateAllowed
+        boolean shortTrack, int expectedDurationSec, StreamVerifier streamVerifier, Predicate<String> candidateAllowed,
+        boolean quickRecovery, Consumer<String> timings
     ) throws IOException {
         if (!active.getAsBoolean()) return null;
         Context app = context.getApplicationContext();
@@ -210,7 +219,7 @@ public final class EmbeddedDownloader {
                 if (!Python.isStarted()) Python.start(new AndroidPlatform(app));
             }
             if (!active.getAsBoolean()) return null;
-            DownloadState state = new DownloadState(active, stages, videoLookup, verifier, streamVerifier, candidateAllowed);
+            DownloadState state = new DownloadState(active, stages, videoLookup, verifier, streamVerifier, candidateAllowed, timings);
             PyObject mod = Python.getInstance().getModule("embedded_downloader");
             PyObject result = highQuality
                 ? mod.callAttr("fetch_hq", videoUrl, title, artist,
@@ -220,11 +229,13 @@ public final class EmbeddedDownloader {
                     target.getAbsolutePath(), engine.getAbsolutePath(), state,
                     Boolean.FALSE, Boolean.valueOf(cleanOnly), Boolean.valueOf(trackIsExplicit),
                     Boolean.valueOf(fastMode), Boolean.valueOf(shortTrack),
-                    Integer.valueOf(Math.max(0, expectedDurationSec)), Boolean.valueOf(streamVerifier != null));
+                    Integer.valueOf(Math.max(0, expectedDurationSec)), Boolean.valueOf(streamVerifier != null),
+                    Boolean.valueOf(quickRecovery));
             if (!active.getAsBoolean()) return null;
             if (result == null) throw new IOException("The downloader stopped before returning audio.");
             JSONObject outcome = new JSONObject(result.toString());
             String error = outcome.optString("error");
+            if (!error.isEmpty() && outcome.optBoolean("retryable")) throw new DownloadRetry.RecoverableFetchError(error);
             if (!error.isEmpty()) throw new IOException(error);
             String video = OnlineService.canonicalVideo(outcome.optString("video"));
             if (video == null || (target.length() == 0 && !(streamVerifier != null && outcome.optBoolean("streamed")))) {

@@ -302,7 +302,7 @@ final class MobileUi {
         title.setLetterSpacing(-0.035f);
         if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
         if (tab == Tab.IDENTIFY) {
-            TextView brand = caption("SONG SYNC", 12, ACCENT);
+            TextView brand = caption("songone", 12, ACCENT);
             brand.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
             brand.setLetterSpacing(0.08f);
             homeBrand = brand;

@@ -99,7 +99,7 @@ def export_completed_sessions(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Save Song Sync per-song logs to PC on song end.")
+    parser = argparse.ArgumentParser(description="Save songone per-song logs to PC on song end.")
     parser.add_argument("--serial", default=None, help="Optional ADB device serial.")
     parser.add_argument("--adb", default=None, help="Explicit path to adb executable.")
     parser.add_argument("--out", default="logs/songs", help="Directory to store per-song logs.")

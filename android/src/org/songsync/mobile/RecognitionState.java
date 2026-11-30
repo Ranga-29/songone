@@ -5,6 +5,10 @@ package org.songsync.mobile;
  * and adaptive low-volume normalization with soft limiting.
  */
 final class RecognitionState {
+    static boolean hasPositionHint(double offsetSec, long clipStartNs) {
+        return Double.isFinite(offsetSec) && offsetSec >= -15.0 && clipStartNs > 0L;
+    }
+
     static int lookupWindowStart(int capturedSamples, int captureRate, boolean fast) {
         return Math.max(0, capturedSamples - (fast ? 8 : 12) * captureRate);
     }

@@ -65,7 +65,7 @@ BOOL CALLBACK find_edge_window(HWND window, LPARAM context) {
     GetWindowTextW(window, caption, static_cast<int>(std::size(caption)));
     const std::wstring_view title(caption);
     const bool matches_launch_title = title.starts_with(search.title);
-    if (!matches_launch_title && title != L"Song Sync" && title != L"Song Sync - Microsoft Edge") return TRUE;
+    if (!matches_launch_title && title != L"songone" && title != L"songone - Microsoft Edge") return TRUE;
 
     DWORD process_id = 0;
     GetWindowThreadProcessId(window, &process_id);
@@ -109,7 +109,7 @@ bool wait_for_ui(const songsync::LocalServer& server) {
 }
 
 int launch_error(const wchar_t* message) {
-    MessageBoxW(nullptr, message, L"Song Sync", MB_OK | MB_ICONERROR);
+    MessageBoxW(nullptr, message, L"songone", MB_OK | MB_ICONERROR);
     return 1;
 }
 
@@ -117,7 +117,7 @@ int run_app() {
     songsync::SyncEngine engine;
     songsync::LocalServer server(engine);
     const int port = server.start();
-    if (port <= 0) return launch_error(L"Song Sync could not start its local interface. Close any other Song Sync windows and try again.");
+    if (port <= 0) return launch_error(L"songone could not start its local interface. Close any other songone windows and try again.");
 
     const std::wstring url = L"http://127.0.0.1:" + std::to_wstring(port);
     const auto edge = find_edge_exe();
@@ -130,7 +130,7 @@ int run_app() {
         if (connected) {
             // Each server has its own port. The temporary caption identifies its window
             // even if Edge hands the launch to a browser process that was already open.
-            const auto title = L"Song Sync (" + std::to_wstring(port) + L")";
+            const auto title = L"songone (" + std::to_wstring(port) + L")";
             EdgeWindowSearch window{edge, title, launched_process_id};
             const auto deadline = std::chrono::steady_clock::now() + 5s;
             do {
@@ -150,11 +150,11 @@ int run_app() {
             ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
         if (result <= 32) {
             server.stop();
-            return launch_error(L"Song Sync could not open a browser. Set a default browser in Windows and try again.");
+            return launch_error(L"songone could not open a browser. Set a default browser in Windows and try again.");
         }
         if (!wait_for_ui(server)) {
             server.stop();
-            return launch_error(L"The browser did not connect to Song Sync. Close its window and try again.");
+            return launch_error(L"The browser did not connect to songone. Close its window and try again.");
         }
     }
 

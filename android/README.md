@@ -1,4 +1,4 @@
-# Song Sync for Android
+# songone for Android
 
 Preview 0.19.7 runs on Android 8.0 or later on ARM64 and x86-64 devices. See the [project README](../README.md) for a quick start and sync diagrams.
 
@@ -13,9 +13,9 @@ Android Back first closes **Lyrics** or **Sync controls** when either is open. P
 
 ## Lyrics & Alignment
 
-Tap **Lyrics** in Now Playing. Song Sync performs acoustic and speech-rate forced alignment against the downloaded or local audio track to refine line and word/syllable timings automatically. Untimed lyrics auto-align when vocal activity permits or remain readable as plain text. Tap **Ver** to cycle alternate lyric timings, or **Diag** to inspect alignment telemetry for both the current track and all previously played songs (saved persistently across sessions and included in **Export sync log**).
+Tap **Lyrics** in Now Playing. songone performs acoustic and speech-rate forced alignment against the downloaded or local audio track to refine line and word/syllable timings automatically. Untimed lyrics auto-align when vocal activity permits or remain readable as plain text. Tap **Ver** to cycle alternate lyric timings, or **Diag** to inspect alignment telemetry for both the current track and all previously played songs (saved persistently across sessions and included in **Export sync log**).
 
-For supported scripts, tap the guide above the lyrics and choose **Pronunciation**, **English translation** when available, or **Original only**. Song Sync remembers your preference. Tamil pronunciation works offline. Additional script readings use Android’s transliterator on Android 10 and later.
+For supported scripts, tap the guide above the lyrics and choose **Pronunciation**, **English translation** when available, or **Original only**. songone remembers your preference. Tamil pronunciation works offline. Additional script readings use Android’s transliterator on Android 10 and later.
 
 ## Normal, Fast Concert & Clean Modes
 
@@ -37,7 +37,7 @@ The app needs an internet connection for lookup and downloads. The downloader ru
 1. Install `song-sync-preview.apk` on your Android device.
 2. Open **Library**, tap **Choose audio file**, and select a local recording between 6 seconds and 12 minutes.
 3. Play the same recording on another device. Tap **Listen** and allow microphone access.
-4. Use headphones for best results, or open **Settings** and tap **Calibrate speaker** once in a quiet room when syncing through the phone's built-in speakers. Keep Song Sync open. In **Sync controls**, **Play earlier (+25 ms)** and **Play later (−25 ms)** change the manual offset. Tap **Timing offset** to return to 0 ms.
+4. Use headphones for best results, or open **Settings** and tap **Calibrate speaker** once in a quiet room when syncing through the phone's built-in speakers. Keep songone open. In **Sync controls**, **Play earlier (+25 ms)** and **Play later (−25 ms)** change the manual offset. Tap **Timing offset** to return to 0 ms.
 
 Microphone and playback timing still need testing on physical Android devices, especially with Bluetooth headphones.
 

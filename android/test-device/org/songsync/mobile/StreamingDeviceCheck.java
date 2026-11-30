@@ -214,7 +214,7 @@ public final class StreamingDeviceCheck extends Instrumentation {
         try {
             if (uiError.get() != null) throw uiError.get();
             Object player = playerField.get(activity);
-            check(player != null, "Song Sync did not start its player from the verified buffer");
+            check(player != null, "songone did not start its player from the verified buffer");
             Method positionMs = player.getClass().getDeclaredMethod("positionMs");
             positionMs.setAccessible(true);
             Thread.sleep(400);

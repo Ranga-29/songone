@@ -171,9 +171,9 @@ public final class PlaybackKeepAliveService extends Service {
     private void ensureChannel() {
         if (Build.VERSION.SDK_INT >= 26) {
             NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-            if (nm != null && nm.getNotificationChannel(CHANNEL_ID) == null) {
+            if (nm != null) {
                 NotificationChannel ch = new NotificationChannel(
-                    CHANNEL_ID, "Song Sync Playback", NotificationManager.IMPORTANCE_LOW);
+                    CHANNEL_ID, "songone Playback", NotificationManager.IMPORTANCE_LOW);
                 ch.setDescription("Keeps synced playback active when you switch apps.");
                 ch.setShowBadge(false);
                 nm.createNotificationChannel(ch);
@@ -182,7 +182,7 @@ public final class PlaybackKeepAliveService extends Service {
     }
 
     private Notification buildNotification(String title, String statusText) {
-        String safeTitle = (title == null || title.trim().isEmpty()) ? "Song Sync" : title.trim();
+        String safeTitle = (title == null || title.trim().isEmpty()) ? "songone" : title.trim();
         String safeStatus = (statusText == null || statusText.trim().isEmpty())
             ? "Synced playback active" : statusText.trim();
 

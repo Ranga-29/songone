@@ -1399,7 +1399,7 @@ public final class MainActivity extends Activity {
         mobile.append(diagnostics, devPanel, 10);
         mobile.append(content, diagnostics, 8);
 
-        mobile.append(content, mobile.caption("Song Sync " + versionName, 12, MobileUi.MUTED), 14);
+        mobile.append(content, mobile.caption("songone " + versionName, 12, MobileUi.MUTED), 14);
         status.addTextChangedListener(textWatcher(this::refreshUiStatus));
     }
 
@@ -1501,7 +1501,7 @@ public final class MainActivity extends Activity {
         mobile.setPlayerPlaying(active != null && !calibrating
             && (lookingUp || (started && !active.paused && !active.sourcePaused)));
         if (active != null && !calibrating) {
-            String notifTitle = (title == null || title.equals(NO_RECORDING)) ? "Song Sync" : title;
+            String notifTitle = (title == null || title.equals(NO_RECORDING)) ? "songone" : title;
             String notifStatus = message == null ? "" : message.toString();
             if (!notifTitle.equals(lastNotifTitle) || !notifStatus.equals(lastNotifStatus)) {
                 lastNotifTitle = notifTitle;
@@ -3265,7 +3265,7 @@ public final class MainActivity extends Activity {
     private void requestMicPermission() {
         new AlertDialog.Builder(this)
             .setTitle("Microphone access needed")
-            .setMessage("Song Sync uses the microphone to hear music playing nearby and match playback timing. Audio is processed live and is not stored.")
+            .setMessage("songone uses the microphone to hear music playing nearby and match playback timing. Audio is processed live and is not stored.")
             .setPositiveButton("Continue", (d, w) ->
                 requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, MIC_PERMISSION))
             .setNegativeButton("Not now", (d, w) -> {
@@ -3310,7 +3310,7 @@ public final class MainActivity extends Activity {
                 if (!shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
                     new AlertDialog.Builder(this)
                         .setTitle("Allow microphone in Settings")
-                        .setMessage("Microphone access is turned off for Song Sync. Open Settings -> Permissions to allow microphone access.")
+                        .setMessage("Microphone access is turned off for songone. Open Settings -> Permissions to allow microphone access.")
                         .setPositiveButton("Open settings", (d, w) -> {
                             try {
                                 startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
@@ -3741,8 +3741,13 @@ public final class MainActivity extends Activity {
                 active.shazamClipStartNs = confirmedClipStartNs;
                 active.hqTrackTitle = discovered.title;
                 active.hqTrackArtist = discovered.artist;
-                final boolean hasPositionHint = canStreamFromHint(confirmedOffsetSec, confirmedClipStartNs);
+                final boolean hasPositionHint = RecognitionState.hasPositionHint(confirmedOffsetSec, confirmedClipStartNs);
                 final boolean streamFirst = isStreamingPreview() && hasPositionHint;
+                final boolean verifyAgainstHint = hasPositionHint && (streamFirst || confirmedOffsetSec >= 0.0);
+                if (isStreamingPreview() && !streamFirst) {
+                    devLog("stream_skipped", "No usable song position from recognition (offset_sec=" + confirmedOffsetSec + ")",
+                        active, System.nanoTime(), null, null, 0L);
+                }
                 OnlineService.Track cachedTrack = cachedDownloadedTrack;
                 File cachedFile = cachedDownloadedFile;
                 boolean sameCached = cacheRecentSongsEnabled && cachedTrack != null && discovered.sameSong(cachedTrack)
@@ -3756,7 +3761,7 @@ public final class MainActivity extends Activity {
                         sameCached = true;
                     }
                 }
-                boolean useCached = sameCached && ((!isStreamingPreview() && !hasPositionHint)
+                boolean useCached = sameCached && ((!isStreamingPreview() && !verifyAgainstHint)
                     || (cachedHasIntroShift && mayTryAudio(discovered.key, cachedHqVideoUrl)));
                 if (useCached && discovered.video == null && !cachedHqVideoUrl.isEmpty()) {
                     discovered = discovered.withVideo(cachedHqVideoUrl);
@@ -3836,7 +3841,7 @@ public final class MainActivity extends Activity {
                     new java.util.concurrent.ConcurrentHashMap<>();
                 final java.util.Map<String, Integer> verifiedIntroShiftByLink =
                     new java.util.concurrent.ConcurrentHashMap<>();
-                downloadRecording(active, discovered.displayName(), ".audio", file -> {
+                downloadRecording(active, discovered.displayName(), ".audio", (file, quickRecovery) -> {
                     LyricsService.Lyrics preLyrics = rawFetchedLyrics;
                     final int expectedDurationSec = preLyrics != null && preLyrics.durationSec > 0
                         ? preLyrics.durationSec : 0;
@@ -3847,6 +3852,9 @@ public final class MainActivity extends Activity {
                                 this, Uri.fromFile(candFile), () -> session == active);
                             if (candDecoded.matching.length < MIN_RECORDING_SAMPLES) {
                                 return "reject:too_short";
+                            }
+                            if (AudioInput.detectAnomalousRepeat(candDecoded.matching)) {
+                                return "reject:duplicated_audio_segments";
                             }
                             LyricsService.Lyrics liveLrc = rawFetchedLyrics;
                             int activeExpectedDur = liveLrc != null && liveLrc.durationSec > 0
@@ -3886,9 +3894,16 @@ public final class MainActivity extends Activity {
                                 }
                             }
                             double rawAlignedHint = verOffsetHint;
-                            if (Double.isFinite(rawAlignedHint) && rawAlignedHint >= -15.0
-                                && verClipStartNs > 0L && capturedFromNs > 0L) {
+                            if (hasPositionHint && capturedFromNs > 0L) {
                                 rawAlignedHint += (capturedFromNs - verClipStartNs) / 1_000_000_000.0;
+                            }
+                            if (hasPositionHint && captured != null && rawAlignedHint < 0.0) {
+                                int preRoll = PlaybackTiming.samplesBeforeTrackStart(
+                                    rawAlignedHint * 1000.0, captured.length, Matcher.RATE);
+                                if (captured.length - preRoll >= 3 * Matcher.RATE) {
+                                    captured = Arrays.copyOfRange(captured, preRoll, captured.length);
+                                    rawAlignedHint += preRoll / (double) Matcher.RATE;
+                                }
                             }
                             double alignedHint = Double.isFinite(rawAlignedHint) && rawAlignedHint >= -15.0
                                 ? Math.max(0.0, rawAlignedHint) : Double.NaN;
@@ -3914,7 +3929,7 @@ public final class MainActivity extends Activity {
                             double minSectionScore = longTrack ? 0.65 : 0.55;
                             boolean provableMismatch = ("MISMATCH_TEMPO".equals(verdict.status) && verdict.score >= 0.40)
                                 || ("MISMATCH_SECTION".equals(verdict.status) && verdict.score >= minSectionScore);
-                            boolean noMatchWithUsableAudio = hasPositionHint
+                            boolean noMatchWithUsableAudio = verifyAgainstHint && rawAlignedHint >= 0.0
                                 && "MISMATCH_AUDIO".equals(verdict.status)
                                 && active.syncTracker.lastIdConfidence >= 0.95
                                 && captured != null && captured.length >= 4 * Matcher.RATE && micDbfs >= -54.0
@@ -3922,7 +3937,7 @@ public final class MainActivity extends Activity {
                             if (!verdict.compatible && (noMatchWithUsableAudio
                                 || (provableMismatch && verifierRejections[0] < 3))) {
                                 verifierRejections[0]++;
-                                if (hasPositionHint) rememberRejectedAudio(dlTrack.key, link);
+                                if (verifyAgainstHint) rememberRejectedAudio(dlTrack.key, link);
                                 String rej = link + " -> " + verdict.status + ":" + verdict.reason;
                                 active.syncTracker.lastRejectionReason = rej;
                                 devLogStructured("candidate_rejected", "WARNING", rej, active,
@@ -4011,7 +4026,9 @@ public final class MainActivity extends Activity {
                                 }
                                 return found;
                             }, audioVerifier, cleanOnly, trackIsExplicit, fast, shortTrackHint,
-                            resolvedExpectedDur, streamVerifier, hasPositionHint ? link -> mayTryAudio(dlTrack.key, link) : null);
+                            resolvedExpectedDur, streamVerifier,
+                            verifyAgainstHint ? link -> mayTryAudio(dlTrack.key, link) : null, quickRecovery,
+                            timings -> devLog("fetch_timings", timings, active, System.nanoTime(), null, null, 0L));
                     } finally {
                         synchronized (streamResult) {
                             acceptingStream[0] = false;
@@ -4090,10 +4107,6 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private static boolean canStreamFromHint(double offsetSec, long clipStartNs) {
-        return Double.isFinite(offsetSec) && offsetSec >= 0.0 && clipStartNs > 0L;
-    }
-
     private boolean isStreamingPreview() {
         String packageName = getPackageName();
         return "org.songsync.mobile.streaming".equals(packageName)
@@ -4157,26 +4170,46 @@ public final class MainActivity extends Activity {
             source.close();
             return null;
         }
-        devLog("stream_candidate", video, lookup, now, null, null, 0L);
+        int estimatedMs = (int) Math.max(0L, Math.round(PlaybackTiming.positionAt(offsetSec * 1000.0, hintStartNs, 1, now)));
+        devLog("stream_candidate", video + " · recognition_offset_sec=" + offsetSec + " projected_ms=" + estimatedMs,
+            lookup, now, null, null, 0L);
         update(lookup, () -> status.setText("Buffering audio at the detected position…"));
-        int estimatedMs = (int) Math.round(offsetSec * 1000.0 + (now - hintStartNs) / 1_000_000.0);
         AudioInput.Stream stream = new AudioInput.Stream(source, Math.max(0L, (estimatedMs - 11_000L) * 1000L));
         boolean accepted = false;
         try {
-            AudioInput.Decoded audio = stream.awaitBuffer(estimatedMs + 4500, now + 6_000_000_000L,
+            long deadlineNs = now + 6_000_000_000L;
+            AudioInput.Decoded audio = stream.awaitBuffer(estimatedMs + 4500, deadlineNs,
                 () -> session == lookup && mic.active);
             if (session != lookup || !mic.active) return null;
             if (audio == null) throw new IOException("The first audio buffer timed out while " + stream.phase + ".");
-            Snapshot snap = mic.window.snapshotInitial(4 * Matcher.RATE, 6 * Matcher.RATE, TRACKING_SAMPLES);
-            if (snap == null) throw new IOException("Not enough microphone audio to verify the stream.");
+            int minQuery = 4 * Matcher.RATE;
+            long enoughAudioNs = hintStartNs + Math.round((4.0 - offsetSec) * 1_000_000_000L);
+            Snapshot snap;
+            while (true) {
+                if (session != lookup || !mic.active) return null;
+                snap = mic.window.snapshotInitial(minQuery, 6 * Matcher.RATE, TRACKING_SAMPLES);
+                if (snap != null && snap.endNs >= enoughAudioNs) break;
+                if (System.nanoTime() >= deadlineNs) {
+                    throw new IOException("Not enough microphone audio after the start of the song.");
+                }
+                mic.window.waitForUpdate(50L);
+            }
             long queryStartNs = clipStartNs(snap);
-            double hintedSec = offsetSec + (queryStartNs - hintStartNs) / 1_000_000_000.0;
+            double hintedMs = PlaybackTiming.positionAt(offsetSec * 1000.0, hintStartNs, 1, queryStartNs);
+            int preRoll = PlaybackTiming.samplesBeforeTrackStart(hintedMs, snap.query.length, Matcher.RATE);
+            float[] query = snap.query;
+            if (preRoll > 0) {
+                query = Arrays.copyOfRange(query, preRoll, query.length);
+                long preRollNs = Math.round(preRoll * 1_000_000_000.0 / Matcher.RATE);
+                queryStartNs += preRollNs;
+                hintedMs += preRollNs / 1_000_000.0;
+            }
             Matcher matcher = new Matcher(audio.matching);
-            Matcher.Hit hit = AudioInput.findStreamingLock(audio, matcher, snap.query, hintedSec);
+            Matcher.Hit hit = AudioInput.findStreamingLock(audio, matcher, query, hintedMs / 1000.0);
             if (hit == null) {
                 throw new IOException(String.format(Locale.ROOT,
                     "No alignment in the initial buffer (hint_ms=%.0f buffer_end_ms=%d mic_dbfs=%.1f).",
-                    hintedSec * 1000, audio.bufferedEndMs(), AudioInput.captureDbfs(snap.query)));
+                    hintedMs, audio.bufferedEndMs(), AudioInput.captureDbfs(query)));
             }
             Observation observation = new Observation(hit.start, queryStartNs, snap.endNs,
                 hit.score, snap.timestamped, hit.method);
@@ -4454,7 +4487,7 @@ public final class MainActivity extends Activity {
         if (!initKey.isEmpty()) {
             active.identityTracker.confirm(initKey, System.currentTimeMillis());
         }
-        new Thread(() -> downloadRecording(active, picked.displayName(), ".audio", file -> {
+        new Thread(() -> downloadRecording(active, picked.displayName(), ".audio", (file, quickRecovery) -> {
             boolean cleanOnly = cleanModeEnabled;
             boolean trackIsExplicit = cleanOnly && (picked.explicit
                 || LyricsService.containsProfanity(picked.fallbackLyrics)
@@ -4467,7 +4500,9 @@ public final class MainActivity extends Activity {
             String video = EmbeddedDownloader.fetch(
                 this, picked, file, () -> session == active,
                 stage -> update(active, () -> status.setText(stage)),
-                null, null, cleanOnly, trackIsExplicit, active.fastMode, active.shortTrack, expectedDur);
+                null, null, cleanOnly, trackIsExplicit, active.fastMode, active.shortTrack, expectedDur,
+                null, null, quickRecovery,
+                timings -> devLog("fetch_timings", timings, active, System.nanoTime(), null, null, 0L));
             if (video != null) {
                 active.hqVideoUrl = video;
                 active.discoveredTrack = picked.withVideo(video);
@@ -4478,11 +4513,7 @@ public final class MainActivity extends Activity {
     }
 
     private interface Transfer {
-        void get(File target) throws IOException;
-    }
-
-    private void downloadRecording(Session active, String title, String suffix, Transfer transfer) {
-        downloadRecording(active, title, suffix, transfer, null);
+        void get(File target, boolean quickRecovery) throws IOException;
     }
 
     private void downloadRecording(
@@ -4502,9 +4533,12 @@ public final class MainActivity extends Activity {
                 }
                 File f = File.createTempFile("song-sync-", suffix, getCacheDir());
                 holder[0] = f;
-                transfer.get(f);
+                transfer.get(f, attempt > 1);
             }, (failedAttempt, maxAttempts, delayMs, err) -> {
-                String waitMsg = isNetworkConnected()
+                if (delayMs == 0L) {
+                    devLog("download_retry", err.getMessage(), active, System.nanoTime(), null, null, 0L);
+                }
+                String waitMsg = delayMs == 0L ? "Trying a fresh audio connection…" : isNetworkConnected()
                     ? "Download stalled · retrying (" + (failedAttempt + 1) + "/" + maxAttempts
                         + ") in " + Math.max(1, Math.round(delayMs / 1000.0)) + "s…"
                     : "Waiting for connection… (retry " + (failedAttempt + 1) + "/" + maxAttempts + ")";
@@ -4548,8 +4582,6 @@ public final class MainActivity extends Activity {
                 Matcher reusedMatcher = active.preMatcher;
                 boolean reusedHasShift = active.hasPreVerifiedIntroShift;
                 int reusedIntroShift = active.preVerifiedIntroShiftMs;
-                active.preDecoded = null;
-                active.preMatcher = null;
                 clearDownload();
                 File activeFile = completed;
                 if (cacheRecentSongsEnabled && recentAudioCache != null && doneTrack != null) {
@@ -4742,6 +4774,14 @@ public final class MainActivity extends Activity {
         Session previous = session;
         if (previous != null) {
             active.shortTrack = previous.shortTrack;
+            active.cleanMode = previous.cleanMode;
+            active.trackIsExplicit = previous.trackIsExplicit;
+            if (stream == null) {
+                active.preDecoded = previous.preDecoded;
+                active.preMatcher = previous.preMatcher;
+                previous.preDecoded = null;
+                previous.preMatcher = null;
+            }
             active.discoveredTrack = previous.discoveredTrack;
             active.lockedRecordingKey = previous.lockedRecordingKey;
             active.preVerifiedIntroShiftMs = previous.preVerifiedIntroShiftMs;
@@ -5279,6 +5319,11 @@ public final class MainActivity extends Activity {
                         decoded = active.decoded;
                         built = active.preMatcher;
                         active.preMatcher = null;
+                    } else if (active.preDecoded != null && active.preMatcher != null) {
+                        decoded = active.preDecoded;
+                        built = active.preMatcher;
+                        active.preDecoded = null;
+                        active.preMatcher = null;
                     } else if (cachedFile != null && active.file != null
                         && active.file.equals(Uri.fromFile(cachedFile))
                         && reusableAudio != null && reusableMatcher != null) {
@@ -5676,7 +5721,8 @@ public final class MainActivity extends Activity {
             }
             boolean quiet = sigQuality.isSilence || rms < 4e-5
                 || (!sigQuality.usable && rms < active.noiseFloorRms * 1.25);
-            boolean weakMusic = !quiet && rms < 0.015 && rms < 4.0 * active.noiseFloorRms;
+            boolean weakMusic = !quiet && rms < 0.015 && (rms < 4.0 * active.noiseFloorRms
+                || (last == null && !sigQuality.usable && active.lastMicDbfs < -60.0));
             if (quiet) {
                 if (active.continuousQuietStartNs == 0L) active.continuousQuietStartNs = end;
                 active.weakMusicStartNs = 0L;

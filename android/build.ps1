@@ -75,9 +75,9 @@ if ($StreamingPreview -or $StreamingQa) {
     [xml] $preview = Get-Content -LiteralPath $manifest -Raw
     $androidNs = 'http://schemas.android.com/apk/res/android'
     $preview.manifest.SetAttribute('package', $(if ($StreamingQa) { 'org.songsync.mobile.streaming.qa' } else { 'org.songsync.mobile.streaming' }))
-    [void] $preview.manifest.SetAttribute('versionCode', $androidNs, '48')
-    [void] $preview.manifest.SetAttribute('versionName', $androidNs, '0.26.4-streaming')
-    [void] $preview.manifest.application.SetAttribute('label', $androidNs, $(if ($StreamingQa) { 'Song Sync Streaming Test' } else { 'Song Sync Streaming' }))
+    $baseVersionName = $preview.manifest.GetAttribute('versionName', $androidNs)
+    [void] $preview.manifest.SetAttribute('versionName', $androidNs, "$baseVersionName-streaming")
+    [void] $preview.manifest.application.SetAttribute('label', $androidNs, $(if ($StreamingQa) { 'songone Streaming Test' } else { 'songone Streaming' }))
     [void] $preview.manifest.application.activity.SetAttribute('name', $androidNs, 'org.songsync.mobile.MainActivity')
     [void] $preview.manifest.application.service.SetAttribute('name', $androidNs, 'org.songsync.mobile.PlaybackKeepAliveService')
     $preview.Save($previewManifest)

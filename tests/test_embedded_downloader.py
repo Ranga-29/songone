@@ -888,6 +888,100 @@ def test_stream_first_reuses_the_extracted_source_for_a_file_fallback(tmp_path, 
         assert calls == expected_calls
 
 
+def test_stream_first_checks_direct_music_video_while_studio_search_is_pending(tmp_path, monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    url = "https://www.youtube.com/watch?v=04tYkKUPPv4"
+    release_search = threading.Event()
+    search_started = threading.Event()
+    search_finished = threading.Event()
+    monkeypatch.setattr(ed, "STREAM_FILE_FALLBACK_HEAD_START_S", 0.08)
+
+    def slow_studio_search(*_args, **_kwargs):
+        search_started.set()
+        release_search.wait(timeout=2.0)
+        search_finished.set()
+        return iter(())
+
+    class YoutubeDL:
+        def __init__(self, options):
+            self.options = options
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def extract_info(self, link, download):
+            assert link == url and not download and search_started.wait(timeout=1.0)
+            return {
+                "webpage_url": url,
+                "title": "Artist - Song (Official Music Video)",
+                "channel": "Artist",
+                "duration": 214,
+                "url": "https://example.invalid/silence.m4a",
+                "protocol": "https",
+                "ext": "m4a",
+                "vcodec": "none",
+            }
+
+        def process_info(self, _info):
+            assert not search_finished.is_set()
+            hook = self.options["progress_hooks"][0]
+            hook({"status": "downloading", "downloaded_bytes": 12, "total_bytes": 13})
+            hook({"status": "finished", "downloaded_bytes": 13, "total_bytes": 13})
+            Path(self.options["outtmpl"].replace("%(ext)s", "m4a")).write_bytes(b"fallback-file")
+
+    class State(_FakeState):
+        def __init__(self, accepts_stream):
+            super().__init__()
+            self.accepts_stream = accepts_stream
+            self.reports = []
+
+        def verifyStream(self, link, *_args):
+            assert link == url and not search_finished.is_set()
+            return self.accepts_stream
+
+        def verifyCandidate(self, path, link, kind, _title):
+            assert not self.accepts_stream and link == url and kind == "music_video"
+            assert Path(path).read_bytes() == b"fallback-file"
+            return "ok"
+
+        def fetchTimings(self, report):
+            assert not search_finished.is_set()
+            self.reports.append(json.loads(report))
+
+    monkeypatch.setattr(ed, "YoutubeDL", YoutubeDL)
+    monkeypatch.setattr(ed, "_iter_search", slow_studio_search)
+    for accepts_stream in (True, False):
+        release_search.clear()
+        search_started.clear()
+        search_finished.clear()
+        state = State(accepts_stream)
+        target = tmp_path / f"fast-direct-{accepts_stream}.audio"
+        try:
+            result = ed.fetch(url, "Song", "Artist", target, tmp_path / "qjs", state,
+                expected_duration_s=214, stream_first=True)
+            assert len(state.reports) == 1
+            report = state.reports[0]
+            phases = report["workers"]["direct"]
+            assert "extract" in phases and "buffer" in phases
+            assert "search" in report["workers"]["search"]
+            if accepts_stream:
+                assert json.loads(result) == {"video": url, "streamed": True}
+                assert report["outcome"] == "stream" and not target.exists()
+                assert "prefer_studio" not in phases and "transfer" not in phases
+            else:
+                assert json.loads(result) == {"video": url}
+                assert report["outcome"] == "download"
+                assert phases["prefer_studio"] >= 60
+                assert "transfer" in phases and "verify" in phases
+                assert target.read_bytes() == b"fallback-file"
+        finally:
+            release_search.set()
+            assert search_finished.wait(timeout=2.0)
+
+
 def test_stream_first_skips_a_recording_rejected_by_the_file_matcher(tmp_path, monkeypatch):
     ed = _load_embedded_downloader(monkeypatch)
     wrong = "https://www.youtube.com/watch?v=wrong000001"
@@ -934,15 +1028,15 @@ def test_stream_first_skips_a_recording_rejected_by_the_file_matcher(tmp_path, m
             return "reject:no_matching_audio_section"
 
     monkeypatch.setattr(ed, "YoutubeDL", YoutubeDL)
-    monkeypatch.setattr(ed, "_iter_search", lambda *_args, **_kwargs: iter([wrong, correct]))
+    monkeypatch.setattr(ed, "_iter_search", lambda *_args, **_kwargs: iter([wrong, wrong, wrong, correct]))
     state = State()
     target = tmp_path / "alternate.audio"
-    result = ed.fetch(None, "Song", "Artist", target, tmp_path / "qjs", state, stream_first=True)
+    result = ed.fetch(None, "Song", "Artist", target, tmp_path / "qjs", state, fast_mode=True, stream_first=True)
     assert json.loads(result) == {"video": correct, "streamed": True}
     assert attempts == [wrong, correct]
     assert not target.exists()
 
-    retry = ed.fetch(wrong, "Song", "Artist", target, tmp_path / "qjs", state, stream_first=True)
+    retry = ed.fetch(wrong, "Song", "Artist", target, tmp_path / "qjs", state, fast_mode=True, stream_first=True)
     assert json.loads(retry) == {"video": correct, "streamed": True}
     assert attempts == [wrong, correct, correct]
 
@@ -1016,11 +1110,53 @@ def test_fetch_does_not_publish_a_candidate_after_verification_times_out(tmp_pat
     url = "https://www.youtube.com/watch?v=verify00001"
     try:
         raw = ed.fetch(url, "Song", "Artist", target, tmp_path / "qjs", State(), fast_mode=True)
-        assert "timed out at verify:verify00001" in json.loads(raw)["error"]
+        failure = json.loads(raw)
+        assert "timed out at verify:verify00001" in failure["error"]
+        assert "retryable" not in failure
     finally:
         released.set()
     assert not worker_done.wait(timeout=0.2)
     assert not target.exists()
+
+
+def test_fetch_marks_extraction_timeout_for_immediate_recovery(tmp_path, monkeypatch):
+    ed = _load_embedded_downloader(monkeypatch)
+    monkeypatch.setattr(ed, "FAST_FETCH_BUDGET_S", 0.25)
+    url = "https://www.youtube.com/watch?v=retry000001"
+    target = tmp_path / "recovered.audio"
+    release = threading.Event()
+    attempts = []
+
+    class YoutubeDL:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def download(self, _links):
+            attempts.append(1)
+            if len(attempts) == 1:
+                release.wait(timeout=3.0)
+                return
+            Path(self.opts["outtmpl"].replace("%(ext)s", "m4a")).write_bytes(b"recovered-audio")
+
+    monkeypatch.setattr(ed, "YoutubeDL", YoutubeDL)
+    monkeypatch.setattr(ed, "_iter_search", lambda *_args, **_kwargs: iter([]))
+    args = (url, "Song", "Artist", target, tmp_path / "qjs", _FakeState())
+    try:
+        failure = json.loads(ed.fetch(*args, fast_mode=True))
+        assert failure["retryable"] is True
+        assert "timed out at dl:retry000001:extract" in failure["error"]
+        assert not target.exists()
+        assert json.loads(ed.fetch(*args, quick_recovery=True)) == {"video": url}
+        assert target.read_bytes() == b"recovered-audio"
+        assert len(attempts) == 2
+    finally:
+        release.set()
 
 
 def test_fetch_does_not_abort_during_post_download_verification(tmp_path, monkeypatch):
