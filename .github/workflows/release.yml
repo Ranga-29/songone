@@ -64,10 +64,10 @@ jobs:
           ("y`n" * 10) | & $sdkmanager --licenses | Out-Null
           & $sdkmanager "platforms;android-35" "build-tools;35.0.1"
           if ($LASTEXITCODE -ne 0) { throw "sdkmanager failed ($LASTEXITCODE)" }
-      - name: Run Android JVM Tests
-        run: pwsh -NoProfile -File scripts/run_android_tests.ps1
       - name: Build Android APK
         run: pwsh -NoProfile -File android/build.ps1
+      - name: Run Android JVM Tests
+        run: pwsh -NoProfile -File scripts/run_android_tests.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: song-sync-android-apk

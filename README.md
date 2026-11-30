@@ -1,6 +1,6 @@
-# Melodia
+# songsync
 
-Melodia, also called **Song Sync**, plays a recording through your headphones in time with music playing nearby. It uses your microphone to find the current position in the recording, then starts playback at that point.
+**songsync** (Song Sync) plays a recording through your headphones in time with music playing nearby. It uses your microphone to find the current position in the recording, then starts playback at that point.
 
 ## Android
 
@@ -27,8 +27,8 @@ See the [Android guide](android/README.md) for playback settings, lyrics options
 On Windows, install PowerShell 7, Python 3.11 or later, JDK 17 or later, and Android SDK **Platform 35** with **Build-Tools 35.0.1**. Set `JAVA_HOME` and `ANDROID_HOME` to the JDK and SDK directories.
 
 ```powershell
-git clone https://github.com/Ranga-29/Melodia.git
-cd Melodia
+git clone https://github.com/Ranga-29/songsync.git
+cd songsync
 pwsh -NoProfile -File android/build.ps1
 ```
 
@@ -36,7 +36,7 @@ The script creates a locally signed APK at `dist/android/song-sync-preview.apk`.
 
 ## Desktop
 
-Download `song-sync.exe` from [GitHub Releases](https://github.com/Ranga-29/Melodia/releases) and run it on Windows. Song Sync opens in a dedicated Edge app window or falls back to your default browser. The interface connects to the app running on your PC.
+Download `song-sync.exe` from [GitHub Releases](https://github.com/Ranga-29/songsync/releases) and run it on Windows. Song Sync opens in a dedicated Edge app window or falls back to your default browser. The interface connects to the app running on your PC.
 
 With music playing nearby, use **Identify & sync** or search by title or artist on **Home**. To sync offline, use **Add audio file**, then select the recording from **Library** while the same recording plays nearby. **Now Playing** includes lyrics and timing controls.
 
@@ -71,4 +71,4 @@ python -m pytest
 
 ## License
 
-Melodia is [MIT licensed](LICENSE). See the [Android third-party notices](android/notices/) for APK dependencies.
+songsync is [MIT licensed](LICENSE). See the [Android third-party notices](android/notices/) for APK dependencies.
